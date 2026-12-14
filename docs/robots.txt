@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://mn1356.github.io/MessengerX/sitemap.xml

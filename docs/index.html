@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MessengerX — Native Facebook Messenger App for BlackBerry 10</title>
+  <meta name="description" content="Download MessengerX, a free open-source native Facebook Messenger client for BlackBerry 10 (Q10, Classic, Passport, Z10, Z30) with E2EE chats, voice &amp; video calls, Meta AI, polls, and BlackBerry Hub.">
+  <meta name="keywords" content="MessengerX, BlackBerry 10 Messenger, BB10 Facebook Messenger, BlackBerry Q10 Messenger, BlackBerry Classic Messenger, BlackBerry Passport Messenger, BB10 BAR app, Cascades, QNX, E2EE">
+  <meta name="theme-color" content="#0084FF">
+  <link rel="canonical" href="https://mn1356.github.io/MessengerX/">
+  <link rel="icon" type="image/png" href="assets/icon-144.png">
+  <link rel="apple-touch-icon" href="assets/icon-144.png">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="MessengerX">
+  <meta property="og:title" content="MessengerX — Native Facebook Messenger App for BlackBerry 10">
+  <meta property="og:description" content="Free open-source native Facebook Messenger client for BlackBerry 10 (Q10, Classic, Passport, Z10, Z30) with E2EE chats, voice &amp; video calls, Meta AI, polls, and BlackBerry Hub.">
+  <meta property="og:url" content="https://mn1356.github.io/MessengerX/">
+  <meta property="og:image" content="https://mn1356.github.io/MessengerX/assets/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="MessengerX — Native Facebook Messenger App for BlackBerry 10">
+  <meta name="twitter:description" content="Free open-source native Facebook Messenger client for BlackBerry 10 with E2EE chats, voice &amp; video calls, Meta AI, polls, and BlackBerry Hub.">
+  <meta name="twitter:image" content="https://mn1356.github.io/MessengerX/assets/og-image.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "MessengerX",
+    "operatingSystem": "BlackBerry 10 (OS 10.3.1+, QNX 6.6 ARMv7)",
+    "applicationCategory": "CommunicationApplication",
+    "softwareVersion": "0.1.2",
+    "url": "https://mn1356.github.io/MessengerX/",
+    "downloadUrl": "https://github.com/MN1356/MessengerX/releases/latest/download/MessengerX-release.bar",
+    "image": "https://mn1356.github.io/MessengerX/assets/og-image.png",
+    "license": "https://www.gnu.org/licenses/agpl-3.0.html",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "author": {
+      "@type": "Person",
+      "name": "MN1356",
+      "url": "https://github.com/MN1356"
+    }
+  }
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "How do I install MessengerX (.bar) on BlackBerry 10?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Download MessengerX-release.bar from the latest GitHub release (or install directly via BAR Installer), enable Development Mode on your BlackBerry 10 device, and sideload the .bar file using Sachesi, Darcy's BlackBerry Tools (DBBT), or blackberry-deploy."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Which BlackBerry 10 devices are supported?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "MessengerX supports all BlackBerry 10 devices running OS 10.3.1 or later, including Q10, Q5, Classic (Q20), Passport, Z10, Z30, Z3, Leap, and Porsche Design P'9982 and P'9983."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Does MessengerX support end-to-end encrypted (E2EE) chats and voice/video calls?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. MessengerX supports both standard and E2EE Messenger threads, 6-digit PIN encrypted history restore, and incoming/outgoing E2EE voice and H.264 video calls via its native Go daemon."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Is MessengerX free and open source?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. MessengerX is completely free and open source under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later), and runs natively on QNX ARMv7 without requiring the Android runtime."
+        }
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #000000;
+      --surface: #0b1018;
+      --surface-2: #111824;
+      --border: #1e2a3b;
+      --text: #f3f6fb;
+      --muted: #9eb0c7;
+      --primary: #0084ff;
+      --primary-hover: #2196ff;
+      --primary-glow: rgba(0, 132, 255, 0.2);
+      --radius: 14px;
+      --max: 1080px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: radial-gradient(circle at 50% -10%, #091d36 0%, var(--bg) 48%);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--primary-hover); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .container {
+      width: 100%;
+      max-width: var(--max);
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    header.topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(0, 0, 0, 0.82);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 62px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 1.08rem;
+      letter-spacing: -0.01em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand img {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+    }
+
+    nav.nav {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+    nav.nav a {
+      color: var(--muted);
+      font-size: 0.94rem;
+      font-weight: 500;
+    }
+    nav.nav a:hover { color: var(--text); text-decoration: none; }
+
+    .hero {
+      padding: 68px 0 48px;
+      text-align: center;
+    }
+
+    .hero-icon {
+      width: 96px;
+      height: 96px;
+      border-radius: 22px;
+      box-shadow: 0 12px 40px var(--primary-glow);
+      margin-bottom: 18px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(0, 132, 255, 0.14);
+      border: 1px solid rgba(0, 132, 255, 0.45);
+      color: #8cc9ff;
+      font-size: 0.86rem;
+      font-weight: 600;
+      margin-bottom: 18px;
+    }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(2.2rem, 5vw, 3.35rem);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+    }
+
+    .hero-sub {
+      max-width: 720px;
+      margin: 0 auto 28px;
+      color: var(--muted);
+      font-size: clamp(1.03rem, 2.2vw, 1.2rem);
+    }
+
+    .cta-row {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 13px 22px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.98rem;
+      border: 1px solid transparent;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+    }
+    .btn:hover { text-decoration: none; transform: translateY(-1px); }
+    .btn-primary {
+      background: var(--primary);
+      color: #ffffff;
+      box-shadow: 0 8px 24px rgba(0, 132, 255, 0.35);
+    }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-secondary:hover { border-color: #354a66; }
+
+    .hero-links {
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+
+    section {
+      padding: 46px 0;
+    }
+
+    h2 {
+      margin: 0 0 10px;
+      font-size: clamp(1.5rem, 3vw, 2rem);
+      letter-spacing: -0.02em;
+    }
+
+    .section-lead {
+      margin: 0 0 26px;
+      color: var(--muted);
+      max-width: 700px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1.08rem;
+      color: var(--text);
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    .device-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    .device-pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 8px 16px;
+      font-size: 0.93rem;
+      color: var(--text);
+    }
+
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      counter-reset: step;
+    }
+
+    .step {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      counter-increment: step;
+    }
+
+    .step::before {
+      content: "Step " counter(step);
+      display: inline-block;
+      font-size: 0.8rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--primary-hover);
+      margin-bottom: 8px;
+    }
+
+    .step h3 { margin: 0 0 8px; font-size: 1.05rem; }
+    .step p { margin: 0; color: var(--muted); font-size: 0.94rem; }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1px 6px;
+      color: #c5e2ff;
+    }
+
+    .faq-list {
+      display: grid;
+      gap: 12px;
+    }
+
+    details {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 20px;
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--text);
+      list-style: none;
+    }
+    summary::-webkit-details-marker { display: none; }
+    details p {
+      margin: 10px 0 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      margin-top: 32px;
+      padding: 32px 0 44px;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      margin-bottom: 12px;
+    }
+
+    @media (max-width: 640px) {
+      .hero { padding: 48px 0 32px; }
+      nav.nav { gap: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <img src="assets/icon-144.png" alt="MessengerX icon" width="32" height="32">
+        <span>MessengerX</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#devices">Devices</a>
+        <a href="#install">Install</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/MN1356/MessengerX">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <section class="hero">
+      <img class="hero-icon" src="assets/icon-144.png" alt="MessengerX for BlackBerry 10 icon" width="96" height="96">
+      <div>
+        <span class="badge" id="release-badge">Latest Release: v0.1.2 • QNX ARMv7 Native</span>
+      </div>
+      <h1>MessengerX</h1>
+      <p class="hero-sub">
+        Native BlackBerry 10 Facebook Messenger client built with Cascades (Qt 4.8) and an embedded Go daemon (<code>messagix</code> + <code>whatsmeow</code>) running natively on QNX ARMv7.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" id="download-btn" href="https://github.com/MN1356/MessengerX/releases/latest/download/MessengerX-release.bar">Download Latest .bar</a>
+        <a class="btn btn-secondary" href="https://github.com/MN1356/MessengerX">View on GitHub</a>
+      </div>
+      <div class="hero-links">
+        <a href="https://github.com/MN1356/MessengerX/releases">All Releases &amp; Changelogs</a>
+        &nbsp;•&nbsp;
+        <span>Free &amp; Open Source (AGPL-3.0-or-later)</span>
+      </div>
+    </section>
+
+    <section id="features">
+      <h2>Key Features</h2>
+      <p class="section-lead">Designed specifically for BlackBerry 10 hardware, physical keyboards, and background Hub integration — without Android runtime bloat.</p>
+      <div class="grid">
+        <article class="card">
+          <h3>Native Cascades UI</h3>
+          <p>AMOLED Dark, Light, and Compact modes with 12 UI languages, tuned for physical keyboards as well as square and 16:9 BB10 screens.</p>
+        </article>
+        <article class="card">
+          <h3>Standard &amp; E2EE Chats</h3>
+          <p>6-digit PIN encrypted history restore, edit and forward messages, interactive polls, Noto Color Emoji picker, replies, reactions, unsend, and typing indicators.</p>
+        </article>
+        <article class="card">
+          <h3>Voice &amp; Video Calls</h3>
+          <p>Incoming and outgoing E2EE calls powered by Opus and SpeexDSP audio, bidirectional H.264 video, mid-call camera switch, and swappable PiP preview.</p>
+        </article>
+        <article class="card">
+          <h3>Meta AI &amp; Rich Media</h3>
+          <p>Dedicated Meta AI ActionBar tab, photos, videos, audio, and files up to 25 MB, embedded video player, camera capture, voice notes, and GPS location sharing.</p>
+        </article>
+        <article class="card">
+          <h3>BlackBerry Hub &amp; Headless Service</h3>
+          <p>Native BlackBerry Hub notifications with monochrome icon pack, automatic background headless daemon, Active Frame live preview, and system Share target.</p>
+        </article>
+        <article class="card">
+          <h3>Native QNX ARMv7 Architecture</h3>
+          <p>Runs directly on QNX 6.6 ARMv7 using an embedded Go <code>messagix</code> + <code>whatsmeow</code> daemon — fast startup, low RAM footprint, and better battery life than Android APKs.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="devices">
+      <h2>Supported BlackBerry 10 Devices</h2>
+      <p class="section-lead">Requires BlackBerry 10 OS 10.3.1 or later (<code>armle-v7</code>).</p>
+      <ul class="device-list">
+        <li class="device-pill">BlackBerry Q10</li>
+        <li class="device-pill">BlackBerry Q5</li>
+        <li class="device-pill">BlackBerry Classic (Q20)</li>
+        <li class="device-pill">BlackBerry Passport</li>
+        <li class="device-pill">BlackBerry Z10</li>
+        <li class="device-pill">BlackBerry Z30</li>
+        <li class="device-pill">BlackBerry Z3</li>
+        <li class="device-pill">BlackBerry Leap</li>
+        <li class="device-pill">Porsche Design P'9982 &amp; P'9983</li>
+      </ul>
+    </section>
+
+    <section id="install">
+      <h2>How to Install</h2>
+      <p class="section-lead">Get MessengerX running on your BlackBerry 10 phone in three quick steps.</p>
+      <div class="steps">
+        <div class="step">
+          <h3>Download MessengerX-release.bar</h3>
+          <p>Download <code>MessengerX-release.bar</code> from <a href="https://github.com/MN1356/MessengerX/releases/latest">GitHub Releases</a>, or install directly from <strong>BAR Installer</strong> on your phone.</p>
+        </div>
+        <div class="step">
+          <h3>Sideload to Your Device</h3>
+          <p>Enable Development Mode on BlackBerry 10 and sideload the <code>.bar</code> using <strong>Sachesi</strong>, <strong>Darcy's BlackBerry Tools (DBBT)</strong>, or <code>blackberry-deploy</code>.</p>
+        </div>
+        <div class="step">
+          <h3>Sign In &amp; Restore E2EE</h3>
+          <p>Open MessengerX, sign in to your Facebook account, and enter your 6-digit PIN if prompted to restore encrypted E2EE chat history.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq">
+      <h2>Frequently Asked Questions</h2>
+      <div class="faq-list">
+        <details open>
+          <summary>How do I install MessengerX (.bar) on BlackBerry 10?</summary>
+          <p>Download <code>MessengerX-release.bar</code> from the latest GitHub release (or install via BAR Installer), enable Development Mode on your BlackBerry 10 device, and sideload with Sachesi, Darcy's BlackBerry Tools (DBBT), or <code>blackberry-deploy</code>.</p>
+        </details>
+        <details>
+          <summary>Which BlackBerry 10 devices are supported?</summary>
+          <p>All BlackBerry 10 smartphones running OS 10.3.1 or newer are supported: Q10, Q5, Classic (Q20), Passport, Z10, Z30, Z3, Leap, and Porsche Design P'9982 / P'9983.</p>
+        </details>
+        <details>
+          <summary>Does MessengerX support end-to-end encrypted (E2EE) chats and voice/video calls?</summary>
+          <p>Yes. MessengerX supports both standard and E2EE threads, 6-digit PIN encrypted backup recovery, and incoming/outgoing E2EE voice and H.264 video calls.</p>
+        </details>
+        <details>
+          <summary>Is MessengerX free and open source?</summary>
+          <p>Yes. MessengerX is free and open source under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later), built natively for QNX ARMv7 without the Android runtime.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container">
+    <div class="footer-links">
+      <a href="https://github.com/MN1356/MessengerX">GitHub Repository</a>
+      <a href="https://github.com/MN1356/MessengerX/releases/latest">Latest Release</a>
+      <a href="https://github.com/MN1356/MessengerX/issues">Report an Issue</a>
+      <a href="https://github.com/MN1356/MessengerX/blob/main/LICENSE">AGPL-3.0 License</a>
+    </div>
+    <p style="margin:0;">Independent open-source community project for BlackBerry 10 — not affiliated with Meta Platforms, Inc.</p>
+  </footer>
+
+  <script>
+    fetch('https://api.github.com/repos/MN1356/MessengerX/releases/latest')
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (data && data.tag_name) {
+          var badge = document.getElementById('release-badge');
+          if (badge) badge.textContent = 'Latest Release: ' + data.tag_name + ' • QNX ARMv7 Native';
+        }
+      })
+      .catch(function () {});
+  </script>
+</body>
+</html>

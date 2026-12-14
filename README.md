@@ -1,5 +1,7 @@
 # MessengerX
 
+**[Official Site & Download](https://mn1356.github.io/MessengerX/)** · **[Latest Release (.bar)](https://github.com/MN1356/MessengerX/releases/latest)**
+
 Native BlackBerry 10 (Cascades / Qt 4.8) client for Facebook Messenger, powered by an embedded Go (`messagix` + `whatsmeow`) daemon running natively on QNX ARMv7.
 
 ## Features
