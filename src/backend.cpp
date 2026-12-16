@@ -15,6 +15,7 @@
 #include <bb/device/HardwareInfo>
 #include <bb/platform/Notification>
 #include <bb/platform/NotificationDialog>
+#include <bb/platform/NotificationType>
 #include <bb/system/CardDoneMessage>
 #include <bb/system/Clipboard>
 #include <bb/system/InvokeManager>
@@ -55,6 +56,9 @@ static QByteArray readDaemonAuthToken()
     return f.readAll().trimmed();
 }
 
+static QString threadInitials(const QString &name);
+static QString threadColorHex(qint64 id);
+
 static void sendSyncLoopbackHangup()
 {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -92,6 +96,9 @@ static QString toFileUri(const QString &path);
 using namespace bb::cascades;
 using namespace bb::data;
 
+static QString toFileUri(const QString &path);
+static QString formatFileSize(qint64 bytes);
+
 Backend::Backend(QObject *parent)
     : QObject(parent)
     , m_daemon(new QProcess(this))
@@ -99,6 +106,7 @@ Backend::Backend(QObject *parent)
     , m_healthTimer(new QTimer(this))
     , m_eventsReply(0)
     , m_nativeReply(0)
+    , m_nativeCancelReply(0)
     , m_callAudio(new CallAudioPlayer(this))
     , m_callVideo(new CallVideoPlayer(this))
     , m_hub(new HubIntegration(this))
@@ -121,6 +129,12 @@ Backend::Backend(QObject *parent)
     , m_compactMode(false)
     , m_fontSizeLevel(1)
     , m_showArchived(false)
+    , m_showRequests(false)
+    , m_showUnreadOnly(false)
+    , m_requestsCount(0)
+    , m_compressImages(false)
+    , m_activeStatusVisible(true)
+    , m_cacheFileCount(0)
     , m_unreadTotal(0)
     , m_shuttingDown(false)
     , m_daemonReady(false)
@@ -128,8 +142,14 @@ Backend::Backend(QObject *parent)
     , m_connected(false)
     , m_e2eeConnected(false)
     , m_historyEnrolled(false)
+    , m_pinBusy(false)
     , m_busy(false)
     , m_polling(false)
+    , m_threadsRefreshing(false)
+    , m_threadsRefreshPending(false)
+    , m_threadsRefreshTimer(new QTimer(this))
+    , m_threadsRebuildTimer(new QTimer(this))
+    , m_globalSearchTimer(new QTimer(this))
     , m_sinceSeq(0)
     , m_baseUrl("http://127.0.0.1:18080")
     , m_statusText("Starting local Messenger engine...")
@@ -137,6 +157,13 @@ Backend::Backend(QObject *parent)
     , m_activeThreadLastActiveMs(0)
     , m_activeThreadEncrypted(false)
     , m_activeThreadCanCall(false)
+    , m_activeThreadIsGroup(false)
+    , m_activeThreadIsRequest(false)
+    , m_activeThreadThemeFbid(0)
+    , m_activeThreadDisappearingTtl(0)
+    , m_highlightTimer(new QTimer(this))
+    , m_activeThreadReadWatermarkMs(0)
+    , m_activeThreadDeliveredWatermarkMs(0)
     , m_hasMoreHistory(false)
     , m_autoLoginTried(false)
     , m_appFullscreen(true)
@@ -144,6 +171,12 @@ Backend::Backend(QObject *parent)
     , m_healthMissCount(0)
     , m_pendingCallAccept(false)
     , m_eventsPrimed(false)
+    , m_updateChecking(false)
+    , m_updateAvailable(false)
+    , m_updateDownloading(false)
+    , m_updateProgress(0)
+    , m_updateManualCheck(false)
+    , m_autoUpdateChecked(false)
     , m_voiceRecorder(new VoiceRecorder(this))
     , m_voiceTimer(new QTimer(this))
     , m_voiceRecording(false)
@@ -151,16 +184,35 @@ Backend::Backend(QObject *parent)
     , m_waitingCameraPhoto(false)
     , m_geoLocator(0)
     , m_geoTimeout(0)
+    , m_messagePopupVisible(false)
+    , m_messagePopupTimer(new QTimer(this))
+    , m_gifReply(0)
+    , m_gifLoading(false)
     , m_nativeCanCancel(false)
     , m_threadsModel(new ArrayDataModel(this))
     , m_messagesModel(new ArrayDataModel(this))
     , m_contactsModel(new ArrayDataModel(this))
+    , m_contactSearchTimer(new QTimer(this))
+    , m_contactSearchSeq(0)
+    , m_contactSearching(false)
 {
     QSettings settings("Nhatu3rn", "Messenger10");
     m_savedXs = settings.value("cookies/xs").toString();
     m_savedCUser = settings.value("cookies/c_user").toString();
     m_savedDatr = settings.value("cookies/datr").toString();
     m_savedRaw = settings.value("cookies/raw").toString();
+    m_dismissedUpdateVersion = settings.value("update/dismissedVersion").toString();
+    {
+        const QVariantMap savedColors = settings.value("ui/threadThemeColors").toMap();
+        for (QVariantMap::const_iterator it = savedColors.constBegin(); it != savedColors.constEnd(); ++it) {
+            const QString val = it.value().toString().trimmed();
+            if (!it.key().isEmpty() && val.startsWith("#")) {
+                m_threadAccentColors.insert(it.key(), val);
+            }
+        }
+        m_savedAccounts = settings.value("ui/savedAccounts").toList();
+        m_giphyApiKey = settings.value("ui/giphyApiKey").toString().trimmed();
+    }
 
     connect(m_daemon, SIGNAL(readyReadStandardOutput()), this, SLOT(onDaemonOutput()));
     connect(m_daemon, SIGNAL(readyReadStandardError()), this, SLOT(onDaemonOutput()));
@@ -184,6 +236,30 @@ Backend::Backend(QObject *parent)
     m_voiceTimer->setInterval(1000);
     connect(m_voiceTimer, SIGNAL(timeout()), this, SLOT(onVoiceTick()));
 
+    m_messagePopupTimer->setSingleShot(true);
+    m_messagePopupTimer->setInterval(4000);
+    connect(m_messagePopupTimer, SIGNAL(timeout()), this, SLOT(onMessagePopupTimeout()));
+
+    m_highlightTimer->setSingleShot(true);
+    m_highlightTimer->setInterval(1800);
+    connect(m_highlightTimer, SIGNAL(timeout()), this, SLOT(onHighlightTimeout()));
+
+    m_threadsRefreshTimer->setSingleShot(true);
+    m_threadsRefreshTimer->setInterval(300);
+    connect(m_threadsRefreshTimer, SIGNAL(timeout()), this, SLOT(doRefreshThreads()));
+
+    m_threadsRebuildTimer->setSingleShot(true);
+    m_threadsRebuildTimer->setInterval(150);
+    connect(m_threadsRebuildTimer, SIGNAL(timeout()), this, SLOT(flushThreadsModelRebuild()));
+
+    m_globalSearchTimer->setSingleShot(true);
+    m_globalSearchTimer->setInterval(250);
+    connect(m_globalSearchTimer, SIGNAL(timeout()), this, SLOT(runGlobalSearch()));
+
+    m_contactSearchTimer->setSingleShot(true);
+    m_contactSearchTimer->setInterval(280);
+    connect(m_contactSearchTimer, SIGNAL(timeout()), this, SLOT(onContactSearchTimeout()));
+
     m_darkPageBg = "#000000";
 
     {
@@ -201,12 +277,24 @@ Backend::Backend(QObject *parent)
 
     m_lightMode = settings.value("ui/lightMode", false).toBool();
     m_compactMode = settings.value("ui/compactMode", false).toBool();
+    m_compressImages = settings.value("ui/compressImages", false).toBool();
+    m_activeStatusVisible = settings.value("ui/activeStatusVisible", true).toBool();
     m_fontSizeLevel = qBound(0, settings.value("ui/fontSizeLevel", 1).toInt(), 4);
     const QString savedLang = settings.value("ui/language").toString();
     m_language = normalizeLanguageCode(savedLang.isEmpty() ? QLocale::system().name() : savedLang);
     m_i18n = buildI18nMap(m_language);
     m_mutedThreads = QSet<QString>::fromList(settings.value("ui/mutedThreads").toStringList());
     m_archivedThreads = QSet<QString>::fromList(settings.value("ui/archivedThreads").toStringList());
+    m_pinnedThreads = QSet<QString>::fromList(settings.value("ui/pinnedThreads").toStringList());
+    {
+        const QVariantMap draftMap = settings.value("ui/drafts").toMap();
+        for (QVariantMap::const_iterator it = draftMap.constBegin(); it != draftMap.constEnd(); ++it) {
+            const QString val = it.value().toString();
+            if (!it.key().isEmpty() && !val.trimmed().isEmpty()) {
+                m_drafts.insert(it.key(), val);
+            }
+        }
+    }
     if (m_lightMode) {
         applyTheme();
     }
@@ -218,14 +306,24 @@ Backend::Backend(QObject *parent)
     }
     connect(m_invoke, SIGNAL(invoked(const bb::system::InvokeRequest &)), this, SLOT(onInvoked(const bb::system::InvokeRequest &)));
     connect(m_invoke, SIGNAL(childCardDone(const bb::system::CardDoneMessage &)), this, SLOT(onChildCardDone(const bb::system::CardDoneMessage &)));
-    m_hub->init();
     connect(m_callVideo, SIGNAL(frameReady()), this, SLOT(onRemoteVideoFrameReady()));
     connect(m_callVideo, SIGNAL(localFrameReady()), this, SLOT(onLocalVideoFrameReady()));
 
     acquireUiForegroundLock();
-    invokeHeadlessStart();
     probeHealth();
     m_healthTimer->start();
+    QTimer::singleShot(0, this, SLOT(deferredStartupInit()));
+}
+
+void Backend::deferredStartupInit()
+{
+    if (m_shuttingDown) {
+        return;
+    }
+    if (!isHeadlessRunning()) {
+        invokeHeadlessStart();
+    }
+    m_hub->init();
 }
 
 Backend::~Backend()
@@ -240,6 +338,17 @@ void Backend::shutdown()
     }
     m_shuttingDown = true;
     m_healthTimer->stop();
+    m_threadsRefreshTimer->stop();
+    m_threadsRebuildTimer->stop();
+    m_globalSearchTimer->stop();
+    if (m_nativeReply) {
+        m_nativeReply->abort();
+        m_nativeReply = 0;
+    }
+    if (m_nativeCancelReply) {
+        m_nativeCancelReply->abort();
+        m_nativeCancelReply = 0;
+    }
     releaseUiForegroundLock();
     dismissIncomingCallDialog();
     cancelVoiceRecord();
@@ -282,14 +391,14 @@ void Backend::startDaemon()
     const QString curDir = QDir::currentPath();
 
     m_daemonExePath = firstExistingPath(QStringList()
-        << (appDir + "/messenger-daemon")
         << (curDir + "/app/native/messenger-daemon")
-        << QString("app/native/messenger-daemon"));
+        << QString("app/native/messenger-daemon")
+        << (appDir + "/messenger-daemon"));
 
     const QString certPath = firstExistingPath(QStringList()
-        << (appDir + "/assets/cacert.pem")
         << (curDir + "/app/native/assets/cacert.pem")
-        << QString("app/native/assets/cacert.pem"));
+        << QString("app/native/assets/cacert.pem")
+        << (appDir + "/assets/cacert.pem"));
 
     const QFileInfo exeInfo(m_daemonExePath);
     qDebug() << "Starting daemon:" << m_daemonExePath
@@ -320,7 +429,7 @@ void Backend::onDaemonOutput()
 void Backend::onDaemonError(QProcess::ProcessError err)
 {
     const QFileInfo fi(m_daemonExePath);
-    const QStringList entries = QDir(QCoreApplication::applicationDirPath())
+    const QStringList entries = QDir(QDir::currentPath() + "/app/native")
         .entryList(QDir::NoDotAndDotDot | QDir::AllEntries);
     qWarning() << "Daemon process error:" << err << m_daemon->errorString()
                << m_daemonExePath << "exists=" << fi.exists()
@@ -350,6 +459,11 @@ QString Backend::e2eeStatus() const { return m_e2eeStatus; }
 bool Backend::historyEnrolled() const { return m_historyEnrolled; }
 QString Backend::historyStatus() const { return m_historyStatus; }
 QString Backend::pinError() const { return m_pinError; }
+bool Backend::pinBusy() const { return m_pinBusy; }
+bool Backend::messagePopupVisible() const { return m_messagePopupVisible; }
+QString Backend::messagePopupTitle() const { return m_messagePopupTitle; }
+QString Backend::messagePopupBody() const { return m_messagePopupBody; }
+QString Backend::messagePopupThreadId() const { return m_messagePopupThreadId; }
 bool Backend::busy() const { return m_busy; }
 QString Backend::userName() const { return m_userName; }
 QString Backend::userId() const { return m_userId; }
@@ -358,6 +472,16 @@ QString Backend::userAvatarUrl() const { return m_userAvatarUrl; }
 QString Backend::userInitials() const { return m_userInitials; }
 QString Backend::appVersion() const { return m_appVersion; }
 QString Backend::deviceModel() const { return m_deviceModel; }
+bool Backend::updateChecking() const { return m_updateChecking; }
+bool Backend::updateAvailable() const { return m_updateAvailable; }
+bool Backend::updateBannerVisible() const { return m_updateAvailable && !m_updateVersion.isEmpty() && m_updateVersion != m_dismissedUpdateVersion; }
+QString Backend::updateVersion() const { return m_updateVersion; }
+QString Backend::updateChangelog() const { return m_updateChangelog; }
+QString Backend::updateReleaseUrl() const { return m_updateReleaseUrl; }
+bool Backend::updateDownloading() const { return m_updateDownloading; }
+int Backend::updateProgress() const { return m_updateProgress; }
+QString Backend::updateDownloadedPath() const { return m_updateDownloadedPath; }
+QString Backend::updateStatusText() const { return m_updateStatusText; }
 QString Backend::statusText() const { return m_statusText; }
 QString Backend::lastError() const { return m_lastError; }
 QString Backend::activeThreadId() const { return m_activeThreadId; }
@@ -404,6 +528,187 @@ bool Backend::activeThreadMuted() const
     return !m_activeThreadId.isEmpty() && m_mutedThreads.contains(m_activeThreadId);
 }
 
+bool Backend::activeThreadPinned() const
+{
+    return !m_activeThreadId.isEmpty() && m_pinnedThreads.contains(m_activeThreadId);
+}
+
+bool Backend::activeThreadArchived() const
+{
+    return !m_activeThreadId.isEmpty() && m_archivedThreads.contains(m_activeThreadId);
+}
+
+bool Backend::activeThreadIsGroup() const
+{
+    return m_activeThreadIsGroup;
+}
+
+bool Backend::activeThreadIsRequest() const
+{
+    return m_activeThreadIsRequest;
+}
+
+QVariantList Backend::activeThreadParticipants() const
+{
+    return m_activeThreadParticipants;
+}
+
+QString Backend::activeThreadPinnedId() const
+{
+    return m_activeThreadPinnedId;
+}
+
+QString Backend::activeThreadPinnedText() const
+{
+    return m_activeThreadPinnedText;
+}
+
+QString Backend::activeThreadPinnedSender() const
+{
+    return m_activeThreadPinnedSender;
+}
+
+QString Backend::activeThreadCustomEmoji() const
+{
+    const QString ce = m_activeThreadCustomEmoji.trimmed();
+    return ce.isEmpty() ? QString::fromUtf8("\xF0\x9F\x91\x8D") : ce;
+}
+
+bool Backend::activeThreadHasCustomEmoji() const
+{
+    const QString ce = m_activeThreadCustomEmoji.trimmed();
+    return !ce.isEmpty() && ce != QString::fromUtf8("\xF0\x9F\x91\x8D");
+}
+
+QString Backend::activeThreadInviteLink() const
+{
+    return m_activeThreadInviteLink;
+}
+
+QString Backend::activeThreadDisappearingText() const
+{
+    if (m_activeThreadDisappearingTtl <= 0) {
+        return QString();
+    }
+    if (m_activeThreadDisappearingTtl >= 86400) {
+        const qint64 days = m_activeThreadDisappearingTtl / 86400;
+        return trKey("disappearingMessages") + QString(" · %1d").arg(days);
+    }
+    if (m_activeThreadDisappearingTtl >= 3600) {
+        const qint64 hrs = m_activeThreadDisappearingTtl / 3600;
+        return trKey("disappearingMessages") + QString(" · %1h").arg(hrs);
+    }
+    const qint64 mins = qMax<qint64>(1, m_activeThreadDisappearingTtl / 60);
+    return trKey("disappearingMessages") + QString(" · %1m").arg(mins);
+}
+
+QString Backend::activeThreadAccentColor() const
+{
+    if (!m_activeThreadId.isEmpty() && m_threadAccentColors.contains(m_activeThreadId)) {
+        return m_threadAccentColors.value(m_activeThreadId);
+    }
+    if (m_activeThreadThemeFbid > 0) {
+        static const char *const kPalette[] = {
+            "#0084FF", "#7C3AED", "#E11D48", "#10B981", "#F59E0B", "#0EA5E9"
+        };
+        return QLatin1String(kPalette[qAbs(m_activeThreadThemeFbid) % 6]);
+    }
+    return QString("#0084FF");
+}
+
+QString Backend::highlightedMessageId() const
+{
+    return m_highlightedMessageId;
+}
+
+static QString resolveEmojiAssetUrl(const QString &emoji)
+{
+    const QString trimmed = emoji.trimmed();
+    if (trimmed.isEmpty()) {
+        return QString();
+    }
+    QStringList hexParts;
+    const int n = trimmed.length();
+    for (int i = 0; i < n; ++i) {
+        const ushort c = trimmed.at(i).unicode();
+        uint cp = c;
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n) {
+            const ushort c2 = trimmed.at(i + 1).unicode();
+            if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+                cp = 0x10000U + (((uint)(c - 0xD800) << 10) | (uint)(c2 - 0xDC00));
+                ++i;
+            }
+        }
+        if (cp == 0xFE0FU || cp == 0x200DU) {
+            continue;
+        }
+        hexParts.append(QString::number(cp, 16).toLower());
+    }
+    if (hexParts.isEmpty()) {
+        return QString();
+    }
+    const QString key = hexParts.join("_");
+    if (QFile::exists(QString("app/native/assets/emoji/%1.png").arg(key))) {
+        return QString("asset:///emoji/%1.png").arg(key);
+    }
+    if (hexParts.size() > 1 && QFile::exists(QString("app/native/assets/emoji/%1.png").arg(hexParts.first()))) {
+        return QString("asset:///emoji/%1.png").arg(hexParts.first());
+    }
+    return QString();
+}
+
+QString Backend::emojiAssetUrl(const QString &emoji) const
+{
+    return resolveEmojiAssetUrl(emoji);
+}
+
+void Backend::setThreadAccentColor(const QString &threadId, const QString &hexColor)
+{
+    const QString tid = threadId.trimmed();
+    const QString hex = hexColor.trimmed();
+    if (tid.isEmpty() || !hex.startsWith("#")) {
+        return;
+    }
+    m_threadAccentColors.insert(tid, hex);
+    QSettings settings("Nhatu3rn", "Messenger10");
+    QVariantMap out;
+    for (QHash<QString, QString>::const_iterator it = m_threadAccentColors.constBegin(); it != m_threadAccentColors.constEnd(); ++it) {
+        out.insert(it.key(), it.value());
+    }
+    settings.setValue("ui/threadThemeColors", out);
+    settings.sync();
+    if (tid == m_activeThreadId) {
+        emit activeThreadChanged();
+    }
+}
+
+int Backend::findMessageRowIndex(const QString &messageId)
+{
+    const QString target = messageId.trimmed();
+    if (target.isEmpty() || !m_messagesModel) {
+        return -1;
+    }
+    const int n = m_messagesModel->size();
+    for (int i = 0; i < n; ++i) {
+        const QVariantMap row = m_messagesModel->value(i).toMap();
+        if (row.value("id").toString() == target) {
+            m_highlightedMessageId = target;
+            emit highlightedMessageChanged();
+            m_highlightTimer->start();
+            return i;
+        }
+    }
+    return -1;
+}
+
+void Backend::onHighlightTimeout()
+{
+    if (!m_highlightedMessageId.isEmpty()) {
+        m_highlightedMessageId.clear();
+        emit highlightedMessageChanged();
+    }
+}
+
 QString Backend::activeThreadMediaSummary() const
 {
     int photos = 0;
@@ -442,19 +747,52 @@ void Backend::toggleActiveThreadMuted()
     if (m_activeThreadId.isEmpty()) {
         return;
     }
-    bool muted = false;
-    if (m_mutedThreads.contains(m_activeThreadId)) {
-        m_mutedThreads.remove(m_activeThreadId);
-        muted = false;
-    } else {
+    muteActiveThread(activeThreadMuted() ? 0 : -1);
+}
+
+void Backend::muteActiveThread(int durationMinutes)
+{
+    if (m_activeThreadId.isEmpty()) {
+        return;
+    }
+    const bool muting = (durationMinutes != 0);
+    if (muting) {
         m_mutedThreads.insert(m_activeThreadId);
-        muted = true;
+    } else {
+        m_mutedThreads.remove(m_activeThreadId);
     }
     QSettings settings("Nhatu3rn", "Messenger10");
     settings.setValue("ui/mutedThreads", QStringList(m_mutedThreads.toList()));
     settings.sync();
     emit activeThreadChanged();
-    emit toast(muted ? trKey("toastMuted") : trKey("toastUnmuted"));
+
+    qint64 expireMs = 0;
+    if (durationMinutes < 0) {
+        expireMs = -1;
+    } else if (durationMinutes > 0) {
+        expireMs = QDateTime::currentMSecsSinceEpoch() + static_cast<qint64>(durationMinutes) * 60LL * 1000LL;
+    }
+    if (m_loggedIn && m_daemonReady) {
+        QVariantMap body;
+        body.insert("expire_ms", expireMs);
+        QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/mute", body);
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    }
+    emit toast(trKey(muting ? "toastMuted" : "toastUnmuted"));
+}
+
+void Backend::toggleActiveThreadPinned()
+{
+    if (!m_activeThreadId.isEmpty()) {
+        togglePinThread(m_activeThreadId);
+    }
+}
+
+void Backend::toggleActiveThreadArchived()
+{
+    if (!m_activeThreadId.isEmpty()) {
+        toggleArchiveThread(m_activeThreadId);
+    }
 }
 
 void Backend::openActiveThreadProfile()
@@ -677,8 +1015,888 @@ void Backend::setShowArchived(bool on)
         return;
     }
     m_showArchived = on;
+    if (on && m_showRequests) {
+        m_showRequests = false;
+        emit requestsChanged();
+    }
+    if (on && m_showUnreadOnly) {
+        m_showUnreadOnly = false;
+        emit unreadFilterChanged();
+    }
     emit archivedChanged();
     rebuildThreadsModel();
+}
+
+bool Backend::showRequests() const
+{
+    return m_showRequests;
+}
+
+int Backend::requestsCount() const
+{
+    return m_requestsCount;
+}
+
+void Backend::setShowRequests(bool on)
+{
+    if (m_showRequests == on) {
+        return;
+    }
+    m_showRequests = on;
+    if (on && m_showArchived) {
+        m_showArchived = false;
+        emit archivedChanged();
+    }
+    if (on && m_showUnreadOnly) {
+        m_showUnreadOnly = false;
+        emit unreadFilterChanged();
+    }
+    emit requestsChanged();
+    rebuildThreadsModel();
+}
+
+bool Backend::showUnreadOnly() const
+{
+    return m_showUnreadOnly;
+}
+
+QVariantList Backend::onlineThreads() const
+{
+    return m_onlineThreads;
+}
+
+QVariantList Backend::callHistory() const
+{
+    return m_callHistory;
+}
+
+QVariantList Backend::savedAccounts() const
+{
+    return m_savedAccounts;
+}
+
+QString Backend::giphyApiKey() const
+{
+    return m_giphyApiKey;
+}
+
+QVariantList Backend::gifResults() const
+{
+    return m_gifResults;
+}
+
+bool Backend::gifLoading() const
+{
+    return m_gifLoading;
+}
+
+QString Backend::gifError() const
+{
+    return m_gifError;
+}
+
+void Backend::setGiphyApiKey(const QString &key)
+{
+    const QString clean = key.trimmed();
+    if (clean == m_giphyApiKey) {
+        return;
+    }
+    m_giphyApiKey = clean;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    if (clean.isEmpty()) {
+        settings.remove("ui/giphyApiKey");
+    } else {
+        settings.setValue("ui/giphyApiKey", clean);
+    }
+    settings.sync();
+    emit giphyChanged();
+    emit toast(trKey("done"));
+}
+
+void Backend::searchGifs(const QString &query)
+{
+    if (!m_daemonReady) {
+        return;
+    }
+    if (m_gifReply) {
+        m_gifReply->abort();
+        m_gifReply = 0;
+    }
+    m_gifLoading = true;
+    m_gifError.clear();
+    emit gifResultsChanged();
+
+    const QString q = query.trimmed();
+    QString path = "/gifs?limit=18";
+    if (!q.isEmpty()) {
+        path += "&q=" + QString::fromUtf8(QUrl::toPercentEncoding(q));
+    }
+    QNetworkRequest req(QUrl(m_baseUrl + path));
+    const QByteArray tok = readDaemonAuthToken();
+    if (!tok.isEmpty()) {
+        req.setRawHeader("X-MessengerX-Token", tok);
+    }
+    if (!m_giphyApiKey.isEmpty()) {
+        req.setRawHeader("X-Giphy-Key", m_giphyApiKey.toUtf8());
+    }
+    m_gifReply = m_nam->get(req);
+    connect(m_gifReply, SIGNAL(finished()), this, SLOT(onGifsFinished()));
+}
+
+void Backend::onGifsFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    const bool isCurrent = (reply == m_gifReply);
+    if (isCurrent) {
+        m_gifReply = 0;
+    }
+    reply->deleteLater();
+    if (!isCurrent) {
+        return;
+    }
+    m_gifLoading = false;
+
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        m_gifResults.clear();
+        if (err.contains("not configured", Qt::CaseInsensitive)
+            || reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 400) {
+            m_gifError = trKey("giphyNoKeyHint");
+        } else {
+            m_gifError = err.isEmpty() ? QString("GIF search failed") : err;
+        }
+        emit gifResultsChanged();
+        return;
+    }
+    const QVariantList rawList = v.toMap().value("gifs").toList();
+    QVariantList out;
+    for (int i = 0; i < rawList.size(); ++i) {
+        const QVariantMap g = rawList.at(i).toMap();
+        const QString prevUri = toFileUri(g.value("preview_path").toString());
+        const QString gifUrl = g.value("gif_url").toString().trimmed();
+        if (prevUri.isEmpty() || gifUrl.isEmpty()) {
+            continue;
+        }
+        QVariantMap row;
+        row.insert("id", g.value("id").toString());
+        row.insert("title", g.value("title").toString());
+        row.insert("preview_url", prevUri);
+        row.insert("gif_url", gifUrl);
+        out.append(row);
+    }
+    m_gifResults = out;
+    m_gifError.clear();
+    emit gifResultsChanged();
+}
+
+void Backend::sendGif(const QString &gifUrl)
+{
+    const QString url = gifUrl.trimmed();
+    if (url.isEmpty() || m_activeThreadId.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    setBusy(true);
+    m_chatError.clear();
+    emit activeThreadChanged();
+    QVariantMap body;
+    body.insert("gif_url", url);
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/send-gif", body);
+    connect(reply, SIGNAL(finished()), this, SLOT(onSendGifFinished()));
+}
+
+void Backend::onSendGifFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    setBusy(false);
+
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        m_chatError = trKey("toastSendFailed");
+        emit activeThreadChanged();
+        emit toast(m_chatError);
+        return;
+    }
+    clearReplyTarget();
+    appendOrPrependMessage(v.toMap(), true);
+    emit messageSent();
+}
+
+void Backend::fetchCallHistory()
+{
+    if (!m_daemonReady || !m_loggedIn) {
+        return;
+    }
+    QNetworkReply *reply = getRequest("/calls?limit=50");
+    connect(reply, SIGNAL(finished()), this, SLOT(onCallHistoryFinished()));
+}
+
+void Backend::onCallHistoryFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        return;
+    }
+    const QVariantList rawCalls = v.toMap().value("calls").toList();
+    QVariantList out;
+    for (int i = 0; i < rawCalls.size(); ++i) {
+        const QVariantMap c = rawCalls.at(i).toMap();
+        QVariantMap row;
+        const QString tid = QString::number(c.value("thread_id").toLongLong());
+        const QString tname = c.value("thread_name").toString().trimmed();
+        const qint64 ts = c.value("timestamp_ms").toLongLong();
+        row.insert("id", c.value("id").toString());
+        row.insert("thread_id", tid);
+        row.insert("thread_name", tname.isEmpty() ? tid : tname);
+        row.insert("initials", tname.isEmpty() ? QString("?") : tname.left(1).toUpper());
+        row.insert("avatar_url", toFileUri(c.value("avatar_path").toString()));
+        row.insert("call_type", c.value("call_type").toString());
+        row.insert("call_missed", c.value("call_missed").toBool());
+        row.insert("is_self", c.value("is_self").toBool());
+        row.insert("encrypted", c.value("encrypted").toBool());
+        row.insert("text", c.value("text").toString());
+        row.insert("timeLabel", formatTimestamp(ts, true));
+        out.append(row);
+    }
+    m_callHistory = out;
+    emit callHistoryChanged();
+}
+
+void Backend::startCallToThread(const QString &threadId, const QString &threadName, bool encrypted, const QString &callType)
+{
+    const QString tid = threadId.trimmed();
+    if (tid.isEmpty()) {
+        return;
+    }
+    const QVariantMap th = findThreadById(tid);
+    const QString tname = !threadName.trimmed().isEmpty() ? threadName.trimmed() : th.value("name").toString();
+    const bool enc = encrypted || th.value("encrypted").toBool();
+    emit openThreadRequested(tid, tname, enc);
+    openThread(tid, tname, enc);
+    startCall(callType);
+}
+
+void Backend::upsertSavedAccount()
+{
+    if (!m_loggedIn || m_userId.isEmpty() || (m_savedXs.isEmpty() && m_savedRaw.isEmpty())) {
+        return;
+    }
+    QVariantMap entry;
+    entry.insert("id", m_userId);
+    entry.insert("name", m_userName.isEmpty() ? m_userId : m_userName);
+    entry.insert("email", m_userEmail);
+    entry.insert("xs", m_savedXs);
+    entry.insert("c_user", m_savedCUser);
+    entry.insert("datr", m_savedDatr);
+    entry.insert("raw", m_savedRaw);
+
+    QVariantList next;
+    next.append(entry);
+    for (int i = 0; i < m_savedAccounts.size(); ++i) {
+        const QVariantMap existing = m_savedAccounts.at(i).toMap();
+        if (existing.value("id").toString() != m_userId) {
+            next.append(existing);
+        }
+    }
+    while (next.size() > 5) {
+        next.removeLast();
+    }
+    m_savedAccounts = next;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("ui/savedAccounts", m_savedAccounts);
+    settings.sync();
+    emit savedAccountsChanged();
+}
+
+void Backend::switchAccount(const QString &userId)
+{
+    const QString target = userId.trimmed();
+    if (target.isEmpty() || target == m_userId) {
+        return;
+    }
+    for (int i = 0; i < m_savedAccounts.size(); ++i) {
+        const QVariantMap acc = m_savedAccounts.at(i).toMap();
+        if (acc.value("id").toString() == target) {
+            if (acc.value("source").toString() == "daemon"
+                || (acc.value("xs").toString().isEmpty() && acc.value("raw").toString().isEmpty())) {
+                if (!m_daemonReady) {
+                    return;
+                }
+                setBusy(true);
+                QVariantMap body;
+                body.insert("user_id", target);
+                QNetworkReply *reply = postJson("/accounts/switch", body);
+                connect(reply, SIGNAL(finished()), this, SLOT(onSwitchAccountFinished()));
+                return;
+            }
+            loginBundle(
+                acc.value("xs").toString(),
+                acc.value("c_user").toString(),
+                acc.value("datr").toString(),
+                acc.value("raw").toString()
+            );
+            return;
+        }
+    }
+}
+
+void Backend::fetchSavedAccounts()
+{
+    if (!m_daemonReady) {
+        return;
+    }
+    QNetworkReply *reply = getRequest("/accounts");
+    connect(reply, SIGNAL(finished()), this, SLOT(onAccountsFinished()));
+}
+
+void Backend::onAccountsFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        return;
+    }
+    const QVariantList rawList = v.toMap().value("accounts").toList();
+    QVariantList merged;
+    QSet<QString> seen;
+    for (int i = 0; i < rawList.size(); ++i) {
+        const QVariantMap a = rawList.at(i).toMap();
+        const QString uid = QString::number(a.value("user_id").toLongLong());
+        if (uid.isEmpty() || uid == "0") {
+            continue;
+        }
+        seen.insert(uid);
+        QVariantMap entry;
+        entry.insert("id", uid);
+        const QString nm = a.value("user_name").toString().trimmed();
+        entry.insert("name", nm.isEmpty() ? uid : nm);
+        entry.insert("email", a.value("user_email").toString());
+        entry.insert("source", QString("daemon"));
+        merged.append(entry);
+    }
+    for (int i = 0; i < m_savedAccounts.size(); ++i) {
+        const QVariantMap local = m_savedAccounts.at(i).toMap();
+        const QString uid = local.value("id").toString();
+        if (!uid.isEmpty() && !seen.contains(uid)
+            && (!local.value("xs").toString().isEmpty() || !local.value("raw").toString().isEmpty())) {
+            seen.insert(uid);
+            merged.append(local);
+        }
+    }
+    m_savedAccounts = merged;
+    emit savedAccountsChanged();
+}
+
+void Backend::onSwitchAccountFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    setBusy(false);
+
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        m_lastError = err.isEmpty() ? trKey("toastLoginFailed") : err;
+        emit stateChanged();
+        emit toast(m_lastError);
+        return;
+    }
+    closeThread();
+    m_allThreads.clear();
+    m_threadsModel->clear();
+    m_lastError.clear();
+    applyStatusMap(v.toMap());
+    emit loginSucceeded();
+    refreshThreads();
+    fetchSavedAccounts();
+}
+
+void Backend::removeSavedAccount(const QString &userId)
+{
+    const QString target = userId.trimmed();
+    if (target.isEmpty()) {
+        return;
+    }
+    if (m_daemonReady) {
+        QNetworkRequest req(QUrl(m_baseUrl + "/accounts/" + target));
+        const QByteArray tok = readDaemonAuthToken();
+        if (!tok.isEmpty()) {
+            req.setRawHeader("X-MessengerX-Token", tok);
+        }
+        QNetworkReply *reply = m_nam->deleteResource(req);
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    }
+    QVariantList next;
+    for (int i = 0; i < m_savedAccounts.size(); ++i) {
+        const QVariantMap acc = m_savedAccounts.at(i).toMap();
+        if (acc.value("id").toString() != target) {
+            next.append(acc);
+        }
+    }
+    if (next.size() != m_savedAccounts.size()) {
+        m_savedAccounts = next;
+        QSettings settings("Nhatu3rn", "Messenger10");
+        settings.setValue("ui/savedAccounts", m_savedAccounts);
+        settings.sync();
+        emit savedAccountsChanged();
+    }
+}
+
+void Backend::setShowUnreadOnly(bool on)
+{
+    if (m_showUnreadOnly == on) {
+        return;
+    }
+    m_showUnreadOnly = on;
+    if (on && m_showArchived) {
+        m_showArchived = false;
+        emit archivedChanged();
+    }
+    if (on && m_showRequests) {
+        m_showRequests = false;
+        emit requestsChanged();
+    }
+    emit unreadFilterChanged();
+    rebuildThreadsModel();
+}
+
+void Backend::acceptMessageRequest(const QString &threadId)
+{
+    const QString tid = threadId.trimmed();
+    if (tid.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    for (int i = 0; i < m_allThreads.size(); ++i) {
+        QVariantMap item = m_allThreads.at(i).toMap();
+        if (item.value("id").toString() == tid) {
+            item.insert("folder", "inbox");
+            item.insert("is_request", false);
+            m_allThreads.replace(i, item);
+            break;
+        }
+    }
+    if (tid == m_activeThreadId && m_activeThreadIsRequest) {
+        m_activeThreadIsRequest = false;
+        emit activeThreadChanged();
+    }
+    rebuildThreadsModel();
+    QNetworkReply *reply = postJson("/threads/" + tid + "/accept", QVariantMap());
+    connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    emit toast(trKey("toastRequestAccepted"));
+}
+
+void Backend::deleteThread(const QString &threadId)
+{
+    const QString tid = threadId.trimmed();
+    if (tid.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    for (int i = m_allThreads.size() - 1; i >= 0; --i) {
+        if (m_allThreads.at(i).toMap().value("id").toString() == tid) {
+            m_allThreads.removeAt(i);
+        }
+    }
+    m_drafts.remove(tid);
+    if (m_hub) {
+        m_hub->removeThreadItem(tid);
+    }
+    if (tid == m_activeThreadId) {
+        closeThread();
+    }
+    rebuildThreadsModel();
+    QNetworkReply *reply = postJson("/threads/" + tid + "/delete", QVariantMap());
+    connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    emit toast(trKey("toastChatDeleted"));
+}
+
+void Backend::markThreadUnread(const QString &threadId)
+{
+    const QString tid = threadId.trimmed();
+    if (tid.isEmpty()) {
+        return;
+    }
+    for (int i = 0; i < m_allThreads.size(); ++i) {
+        QVariantMap item = m_allThreads.at(i).toMap();
+        if (item.value("id").toString() == tid) {
+            int cnt = item.value("unread_count").toInt();
+            if (cnt <= 0) {
+                cnt = 1;
+            }
+            item.insert("unread_count", cnt);
+            item.insert("unread_label", QString::number(cnt));
+            m_allThreads.replace(i, item);
+            break;
+        }
+    }
+    if (m_hub) {
+        m_hub->markThreadUnread(tid);
+    }
+    rebuildThreadsModel();
+    emit toast(trKey("toastMarkedUnread"));
+}
+
+void Backend::blockUser(const QString &userId, bool block)
+{
+    const QString uid = userId.trimmed();
+    if (uid.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    QVariantMap body;
+    body.insert("block", block);
+    QNetworkReply *reply = postJson("/users/" + uid + "/block", body);
+    reply->setProperty("block_action", block);
+    connect(reply, SIGNAL(finished()), this, SLOT(onBlockUserFinished()));
+}
+
+void Backend::onBlockUserFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    const bool blocked = reply->property("block_action").toBool();
+    reply->deleteLater();
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid()) {
+        if (!err.isEmpty()) {
+            emit toast(err);
+        }
+        return;
+    }
+    emit toast(trKey(blocked ? "toastUserBlocked" : "toastUserUnblocked"));
+}
+
+void Backend::saveDraft(const QString &threadId, const QString &text)
+{
+    const QString tid = threadId.trimmed();
+    if (tid.isEmpty()) {
+        return;
+    }
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
+        if (!m_drafts.contains(tid)) {
+            return;
+        }
+        m_drafts.remove(tid);
+    } else {
+        if (m_drafts.value(tid) == text) {
+            return;
+        }
+        m_drafts.insert(tid, text);
+    }
+    QVariantMap draftMap;
+    for (QHash<QString, QString>::const_iterator it = m_drafts.constBegin(); it != m_drafts.constEnd(); ++it) {
+        draftMap.insert(it.key(), it.value());
+    }
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("ui/drafts", draftMap);
+    settings.sync();
+    scheduleThreadsModelRebuild();
+}
+
+QString Backend::draftForThread(const QString &threadId) const
+{
+    return m_drafts.value(threadId.trimmed());
+}
+
+void Backend::fetchActiveThreadParticipants()
+{
+    if (m_activeThreadId.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    QNetworkReply *reply = getRequest("/threads/" + m_activeThreadId + "/participants");
+    reply->setProperty("thread_id", m_activeThreadId);
+    connect(reply, SIGNAL(finished()), this, SLOT(onParticipantsFinished()));
+}
+
+void Backend::onParticipantsFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    const QString reqTid = reply->property("thread_id").toString();
+    reply->deleteLater();
+    if (reqTid != m_activeThreadId) {
+        return;
+    }
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        return;
+    }
+    QVariantList out;
+    const QVariantList rawList = v.toMap().value("participants").toList();
+    for (int i = 0; i < rawList.size(); ++i) {
+        const QVariantMap p = rawList.at(i).toMap();
+        QVariantMap item;
+        const QString pid = QString::number(p.value("id").toLongLong());
+        const QString pname = p.value("name").toString().trimmed();
+        item.insert("id", pid);
+        item.insert("name", pname);
+        item.insert("nickname", p.value("nickname").toString().trimmed());
+        item.insert("avatar_url", toFileUri(p.value("avatar_path").toString()));
+        item.insert("is_admin", p.value("is_admin").toBool());
+        item.insert("read_ms", p.value("read_ms").toLongLong());
+        item.insert("is_self", pid == m_userId);
+        out.append(item);
+    }
+    m_activeThreadParticipants = out;
+    if (m_activeThreadIsGroup && !m_rawMessages.isEmpty()) {
+        rebuildMessagesModel();
+    }
+    emit activeThreadChanged();
+}
+
+void Backend::renameActiveThread(const QString &name)
+{
+    const QString clean = name.trimmed();
+    if (m_activeThreadId.isEmpty() || clean.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    m_activeThreadName = clean;
+    emit activeThreadChanged();
+    QVariantMap body;
+    body.insert("name", clean);
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/rename", body);
+    reply->setProperty("refresh_participants", false);
+    connect(reply, SIGNAL(finished()), this, SLOT(onThreadActionFinished()));
+}
+
+void Backend::setActiveThreadImage(const QString &filePath)
+{
+    const QString clean = filePath.trimmed();
+    if (m_activeThreadId.isEmpty() || clean.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    QVariantMap body;
+    body.insert("path", clean);
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/image", body);
+    reply->setProperty("refresh_participants", false);
+    connect(reply, SIGNAL(finished()), this, SLOT(onThreadActionFinished()));
+}
+
+void Backend::addActiveThreadParticipants(const QStringList &participantIds)
+{
+    if (m_activeThreadId.isEmpty() || participantIds.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    QVariantList ids;
+    for (int i = 0; i < participantIds.size(); ++i) {
+        const QString pid = participantIds.at(i).trimmed();
+        if (!pid.isEmpty()) {
+            ids.append(pid);
+        }
+    }
+    if (ids.isEmpty()) {
+        return;
+    }
+    QVariantMap body;
+    body.insert("participant_ids", ids);
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/participants/add", body);
+    reply->setProperty("refresh_participants", true);
+    connect(reply, SIGNAL(finished()), this, SLOT(onThreadActionFinished()));
+}
+
+void Backend::removeActiveThreadParticipant(const QString &contactId)
+{
+    const QString cid = contactId.trimmed();
+    if (m_activeThreadId.isEmpty() || cid.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    QVariantMap body;
+    body.insert("contact_id", cid);
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/participants/remove", body);
+    reply->setProperty("refresh_participants", true);
+    connect(reply, SIGNAL(finished()), this, SLOT(onThreadActionFinished()));
+}
+
+void Backend::leaveActiveGroup()
+{
+    if (m_activeThreadId.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    const QString tid = m_activeThreadId;
+    QVariantMap body;
+    body.insert("contact_id", m_userId);
+    QNetworkReply *reply = postJson("/threads/" + tid + "/participants/remove", body);
+    connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    for (int i = m_allThreads.size() - 1; i >= 0; --i) {
+        if (m_allThreads.at(i).toMap().value("id").toString() == tid) {
+            m_allThreads.removeAt(i);
+        }
+    }
+    if (m_hub) {
+        m_hub->removeThreadItem(tid);
+    }
+    closeThread();
+    rebuildThreadsModel();
+}
+
+void Backend::setActiveThreadAdmin(const QString &contactId, bool isAdmin)
+{
+    const QString cid = contactId.trimmed();
+    if (m_activeThreadId.isEmpty() || cid.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    QVariantMap body;
+    body.insert("contact_id", cid);
+    body.insert("is_admin", isAdmin);
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/admin", body);
+    reply->setProperty("refresh_participants", true);
+    connect(reply, SIGNAL(finished()), this, SLOT(onThreadActionFinished()));
+}
+
+void Backend::onThreadActionFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    const bool refreshParts = reply->property("refresh_participants").toBool();
+    reply->deleteLater();
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid()) {
+        if (!err.isEmpty()) {
+            emit toast(err);
+        }
+        return;
+    }
+    if (refreshParts && m_activeThreadIsGroup) {
+        fetchActiveThreadParticipants();
+    }
+    refreshThreads();
+}
+
+bool Backend::compressImages() const
+{
+    return m_compressImages;
+}
+
+void Backend::setCompressImages(bool on)
+{
+    if (m_compressImages == on) {
+        return;
+    }
+    m_compressImages = on;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("ui/compressImages", m_compressImages);
+    settings.sync();
+    emit compressImagesChanged();
+}
+
+bool Backend::activeStatusVisible() const
+{
+    return m_activeStatusVisible;
+}
+
+void Backend::setActiveStatusVisible(bool on)
+{
+    if (m_activeStatusVisible != on) {
+        m_activeStatusVisible = on;
+        QSettings settings("Nhatu3rn", "Messenger10");
+        settings.setValue("ui/activeStatusVisible", m_activeStatusVisible);
+        settings.sync();
+        emit activeStatusChanged();
+    }
+    if (m_daemonReady) {
+        QVariantMap body;
+        body.insert("visible", m_activeStatusVisible);
+        QNetworkReply *reply = postJson("/settings/presence", body);
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    }
+}
+
+QString Backend::cacheSizeText() const
+{
+    return m_cacheSizeText;
+}
+
+int Backend::cacheFileCount() const
+{
+    return m_cacheFileCount;
+}
+
+void Backend::refreshCacheStats()
+{
+    if (!m_daemonReady) {
+        return;
+    }
+    QNetworkReply *reply = getRequest("/cache/stats");
+    connect(reply, SIGNAL(finished()), this, SLOT(onCacheStatsFinished()));
+}
+
+void Backend::onCacheStatsFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        return;
+    }
+    const qint64 bytes = v.toMap().value("total_bytes").toLongLong();
+    m_cacheFileCount = v.toMap().value("file_count").toInt();
+    m_cacheSizeText = bytes <= 0 ? QString("0 B") : formatFileSize(bytes);
+    emit cacheStatsChanged();
+}
+
+void Backend::clearMediaCache()
+{
+    if (!m_daemonReady) {
+        return;
+    }
+    QNetworkReply *reply = postJson("/cache/clear", QVariantMap());
+    connect(reply, SIGNAL(finished()), this, SLOT(onClearCacheFinished()));
+}
+
+void Backend::onClearCacheFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid()) {
+        if (!err.isEmpty()) {
+            emit toast(err);
+        }
+        return;
+    }
+    m_cacheFileCount = 0;
+    m_cacheSizeText = QString("0 B");
+    emit cacheStatsChanged();
+    emit toast(trKey("toastCacheCleared"));
+    refreshThreads();
 }
 
 void Backend::toggleArchiveThread(const QString &threadId)
@@ -697,8 +1915,33 @@ void Backend::toggleArchiveThread(const QString &threadId)
     settings.setValue("ui/archivedThreads", QStringList(m_archivedThreads.toList()));
     settings.sync();
     emit archivedChanged();
+    if (!m_activeThreadId.isEmpty() && tid == m_activeThreadId) {
+        emit activeThreadChanged();
+    }
     rebuildThreadsModel();
     emit toast(trKey(archiving ? "toastArchived" : "toastUnarchived"));
+}
+
+void Backend::togglePinThread(const QString &threadId)
+{
+    const QString tid = threadId.trimmed();
+    if (tid.isEmpty()) {
+        return;
+    }
+    const bool pinning = !m_pinnedThreads.contains(tid);
+    if (pinning) {
+        m_pinnedThreads.insert(tid);
+    } else {
+        m_pinnedThreads.remove(tid);
+    }
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("ui/pinnedThreads", QStringList(m_pinnedThreads.toList()));
+    settings.sync();
+    if (!m_activeThreadId.isEmpty() && tid == m_activeThreadId) {
+        emit activeThreadChanged();
+    }
+    rebuildThreadsModel();
+    emit toast(trKey(pinning ? "toastPinned" : "toastUnpinned"));
 }
 
 void Backend::bulkArchiveThreads(const QStringList &threadIds, bool archive)
@@ -759,6 +2002,11 @@ void Backend::bulkMarkReadThreads(const QStringList &threadIds)
 bb::cascades::DataModel *Backend::contactsModel() const
 {
     return m_contactsModel;
+}
+
+bool Backend::contactSearching() const
+{
+    return m_contactSearching;
 }
 
 QVariantList Backend::allThreadsList() const
@@ -940,12 +2188,18 @@ void Backend::onHealthFinished()
     }
     if (!wasReady && !m_polling) {
         pollEvents();
+        fetchSavedAccounts();
     }
-    if (!m_loggedIn && !m_autoLoginTried && m_lastError.isEmpty()
-        && (!m_savedRaw.isEmpty() || (!m_savedXs.isEmpty() && !m_savedCUser.isEmpty() && !m_savedDatr.isEmpty()))) {
-        m_autoLoginTried = true;
-        loginBundle(m_savedXs, m_savedCUser, m_savedDatr, m_savedRaw);
-    } else if (m_loggedIn && !wasLoggedIn) {
+    if (!wasReady && !m_autoUpdateChecked) {
+        m_autoUpdateChecked = true;
+        QSettings settings("Nhatu3rn", "Messenger10");
+        qint64 lastCheck = settings.value("update/lastCheckEpoch", 0).toLongLong();
+        qint64 nowSec = QDateTime::currentMSecsSinceEpoch() / 1000;
+        if (nowSec - lastCheck >= 86400) {
+            checkForUpdates(false);
+        }
+    }
+    if (m_loggedIn && !wasLoggedIn) {
         refreshThreads();
     }
 }
@@ -953,6 +2207,7 @@ void Backend::onHealthFinished()
 void Backend::applyStatusMap(const QVariantMap &m)
 {
     bool wasLoggedIn = m_loggedIn;
+    bool wasConnected = m_connected;
     m_loggedIn = m.value("logged_in").toBool();
     m_connected = m.value("connected").toBool();
     m_e2eeConnected = m.value("e2ee_connected").toBool();
@@ -990,6 +2245,30 @@ void Backend::applyStatusMap(const QVariantMap &m)
         m_lastError.clear();
     }
 
+    if (m.contains("active_call") && m.value("active_call").type() == QVariant::Map && m_callState.isEmpty()) {
+        const QVariantMap c = m.value("active_call").toMap();
+        const QString st = c.value("state").toString();
+        if (st == "ringing" || st == "calling" || st == "ringing_out" || st == "connected") {
+            m_callState = st;
+            m_callCallerName = c.value("caller_name").toString().trimmed();
+            if (m_callCallerName.isEmpty()) {
+                m_callCallerName = c.value("caller_id").toString().trimmed();
+            }
+            m_callType = c.value("call_type").toString().trimmed();
+            if (m_callType.isEmpty()) {
+                m_callType = "voice";
+            }
+            m_callCallerAvatarUrl = findThreadById(c.value("caller_id").toString()).value("avatar_url").toString();
+            m_callMinimized = false;
+            emit callChanged();
+            if (st == "ringing" && m_appFullscreen) {
+                m_callAudio->startTone(true);
+            } else if (st == "calling" || st == "ringing_out") {
+                m_callAudio->startTone(false);
+            }
+        }
+    }
+
     if (!m_daemonReady) {
         m_statusText = "Starting local Messenger engine...";
     } else if (!m_loggedIn) {
@@ -1008,7 +2287,17 @@ void Backend::applyStatusMap(const QVariantMap &m)
     emit stateChanged();
 
     if (m_loggedIn && !wasLoggedIn) {
+        upsertSavedAccount();
+        fetchSavedAccounts();
         refreshThreads();
+    } else if (m_loggedIn && !m_userId.isEmpty() && m_savedAccounts.isEmpty()) {
+        upsertSavedAccount();
+    }
+    if (m_connected && !wasConnected && !m_activeStatusVisible) {
+        QVariantMap body;
+        body.insert("visible", false);
+        QNetworkReply *presReply = postJson("/settings/presence", body);
+        connect(presReply, SIGNAL(finished()), presReply, SLOT(deleteLater()));
     }
 }
 
@@ -1073,18 +2362,8 @@ void Backend::loginBundle(const QString &xs, const QString &cUser, const QString
     connect(reply, SIGNAL(finished()), this, SLOT(onLoginFinished()));
 }
 
-void Backend::resetNativeLogin()
+void Backend::clearNativeLoginState()
 {
-    bool wasWaitingOrPending = (m_nativeReply != 0) || (m_nativeStepType == "display_and_wait");
-    if (m_nativeReply) {
-        m_nativeReply->abort();
-        m_nativeReply = 0;
-    }
-    setBusy(false);
-    if (wasWaitingOrPending && m_daemonReady) {
-        QNetworkReply *cancelReply = postJson("/login/native/cancel", QVariantMap());
-        connect(cancelReply, SIGNAL(finished()), cancelReply, SLOT(deleteLater()));
-    }
     m_nativeStepType.clear();
     m_nativeStepId.clear();
     m_nativeInstructions.clear();
@@ -1094,7 +2373,38 @@ void Backend::resetNativeLogin()
     m_nativeFields.clear();
     m_nativeSelectFieldId.clear();
     m_nativeSelectOptions.clear();
+}
+
+void Backend::resetNativeLogin()
+{
+    bool wasWaitingOrPending = (m_nativeReply != 0) || (m_nativeStepType == "display_and_wait");
+    if (m_nativeReply) {
+        m_nativeReply->abort();
+        m_nativeReply = 0;
+    }
+    if (m_nativeCancelReply) {
+        m_nativeCancelReply->abort();
+        m_nativeCancelReply = 0;
+    }
+    setBusy(false);
+    if (wasWaitingOrPending && m_daemonReady) {
+        m_nativeCancelReply = postJson("/login/native/cancel", QVariantMap());
+        connect(m_nativeCancelReply, SIGNAL(finished()), this, SLOT(onNativeCancelFinished()));
+    }
+    clearNativeLoginState();
     emit nativeLoginChanged();
+}
+
+void Backend::onNativeCancelFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    if (reply == m_nativeCancelReply) {
+        m_nativeCancelReply = 0;
+    }
+    reply->deleteLater();
 }
 
 void Backend::startNativeLogin(const QString &platform)
@@ -1104,20 +2414,16 @@ void Backend::startNativeLogin(const QString &platform)
         emit stateChanged();
         return;
     }
+    if (m_nativeCancelReply) {
+        m_nativeCancelReply->abort();
+        m_nativeCancelReply = 0;
+    }
     if (m_nativeReply) {
         m_nativeReply->abort();
         m_nativeReply = 0;
     }
     m_lastError.clear();
-    m_nativeStepType.clear();
-    m_nativeStepId.clear();
-    m_nativeInstructions.clear();
-    m_nativeCanCancel = false;
-    m_nativeImageUrl.clear();
-    m_nativeWebviewUrl.clear();
-    m_nativeFields.clear();
-    m_nativeSelectFieldId.clear();
-    m_nativeSelectOptions.clear();
+    clearNativeLoginState();
     emit stateChanged();
     emit nativeLoginChanged();
     setBusy(true);
@@ -1192,7 +2498,13 @@ void Backend::onNativeLoginFinished()
         if (!err.isEmpty()) {
             qWarning() << "[login/native] failed:" << err;
         }
-        m_lastError = err.isEmpty() ? trKey("toastLoginFailed") : err;
+        if (err.contains("native login session is not active", Qt::CaseInsensitive)) {
+            clearNativeLoginState();
+            emit nativeLoginChanged();
+            m_lastError = trKey("toastNativeSessionExpired");
+        } else {
+            m_lastError = err.isEmpty() ? trKey("toastLoginFailed") : err;
+        }
         emit stateChanged();
         emit toast(m_lastError);
         return;
@@ -1200,14 +2512,7 @@ void Backend::onNativeLoginFinished()
 
     QVariantMap m = v.toMap();
     if (m.value("completed").toBool()) {
-        m_nativeStepType.clear();
-        m_nativeStepId.clear();
-        m_nativeInstructions.clear();
-        m_nativeCanCancel = false;
-        m_nativeImageUrl.clear();
-        m_nativeFields.clear();
-        m_nativeSelectFieldId.clear();
-        m_nativeSelectOptions.clear();
+        clearNativeLoginState();
         m_savedXs.clear();
         m_savedRaw.clear();
         QSettings settings("Nhatu3rn", "Messenger10");
@@ -1411,6 +2716,13 @@ void Backend::onLogoutFinished()
     m_historyEnrolled = false;
     m_historyStatus.clear();
     m_pinError.clear();
+    if (m_pinBusy) {
+        m_pinBusy = false;
+    }
+    m_threadsRefreshing = false;
+    m_threadsRefreshPending = false;
+    m_threadsRefreshTimer->stop();
+    m_threadsRebuildTimer->stop();
     m_userName.clear();
     m_userId.clear();
     m_userEmail.clear();
@@ -1437,6 +2749,29 @@ void Backend::onLogoutFinished()
     m_activeThreadTypingText.clear();
     m_peerTypingTimer->stop();
     m_activeThreadEncrypted = false;
+    m_activeThreadCanCall = false;
+    m_activeThreadIsGroup = false;
+    m_activeThreadIsRequest = false;
+    m_activeThreadParticipants.clear();
+    m_activeThreadPinnedId.clear();
+    m_activeThreadPinnedText.clear();
+    m_activeThreadPinnedSender.clear();
+    m_activeThreadCustomEmoji.clear();
+    m_activeThreadThemeFbid = 0;
+    m_activeThreadDisappearingTtl = 0;
+    m_activeThreadInviteLink.clear();
+    m_highlightedMessageId.clear();
+    m_highlightTimer->stop();
+    m_activeThreadReadWatermarkMs = 0;
+    m_activeThreadDeliveredWatermarkMs = 0;
+    m_mediaBatchQueue.clear();
+    m_showRequests = false;
+    m_showUnreadOnly = false;
+    m_onlineThreads.clear();
+    m_requestsCount = 0;
+    m_drafts.clear();
+    settings.remove("ui/drafts");
+    settings.sync();
     m_allThreads.clear();
     m_threadFilter.clear();
     m_threadsModel->clear();
@@ -1458,6 +2793,21 @@ void Backend::refreshThreads()
     if (!m_loggedIn) {
         return;
     }
+    if (m_threadsRefreshing) {
+        m_threadsRefreshPending = true;
+        return;
+    }
+    if (!m_threadsRefreshTimer->isActive()) {
+        m_threadsRefreshTimer->start();
+    }
+}
+
+void Backend::doRefreshThreads()
+{
+    if (!m_loggedIn || m_threadsRefreshing) {
+        return;
+    }
+    m_threadsRefreshing = true;
     QNetworkReply *reply = getRequest("/threads");
     connect(reply, SIGNAL(finished()), this, SLOT(onThreadsFinished()));
 }
@@ -1469,6 +2819,7 @@ void Backend::onThreadsFinished()
         return;
     }
     reply->deleteLater();
+    m_threadsRefreshing = false;
 
     QString err;
     QVariant v = parseJsonReply(reply, &err);
@@ -1477,10 +2828,30 @@ void Backend::onThreadsFinished()
             qWarning() << "[threads] failed:" << err;
             emit toast(trKey("toastThreadsFailed"));
         }
+        if (m_threadsRefreshPending) {
+            m_threadsRefreshPending = false;
+            refreshThreads();
+        }
         return;
     }
     QVariantList list = v.toMap().value("threads").toList();
     setThreadsList(list);
+    if (m_threadsRefreshPending) {
+        m_threadsRefreshPending = false;
+        refreshThreads();
+    }
+}
+
+void Backend::scheduleThreadsModelRebuild()
+{
+    if (!m_threadsRebuildTimer->isActive()) {
+        m_threadsRebuildTimer->start();
+    }
+}
+
+void Backend::flushThreadsModelRebuild()
+{
+    rebuildThreadsModel();
 }
 
 void Backend::loadMoreThreads()
@@ -1522,21 +2893,84 @@ void Backend::setThreadFilter(const QString &filter)
         return;
     }
     m_threadFilter = clean;
+    if (clean.length() < 2) {
+        m_globalSearchTimer->stop();
+        m_lastGlobalSearchQuery.clear();
+        m_searchHitSnippets.clear();
+    } else {
+        m_globalSearchTimer->start();
+    }
     emit threadFilterChanged();
+    rebuildThreadsModel();
+}
+
+void Backend::runGlobalSearch()
+{
+    if (m_shuttingDown || !m_daemonReady || !m_loggedIn) {
+        return;
+    }
+    const QString q = m_threadFilter.trimmed();
+    if (q.length() < 2) {
+        return;
+    }
+    m_lastGlobalSearchQuery = q;
+    QNetworkReply *reply = getRequest("/search?q=" + QString::fromUtf8(QUrl::toPercentEncoding(q)));
+    connect(reply, SIGNAL(finished()), this, SLOT(onGlobalSearchFinished()));
+}
+
+void Backend::onGlobalSearchFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        return;
+    }
+    if (m_threadFilter.trimmed() != m_lastGlobalSearchQuery) {
+        return;
+    }
+    m_searchHitSnippets.clear();
+    const QVariantList results = v.toMap().value("results").toList();
+    for (int i = 0; i < results.size(); ++i) {
+        const QVariantMap r = results.at(i).toMap();
+        const QString tid = QString::number(r.value("thread_id").toLongLong());
+        const QString txt = r.value("text").toString().trimmed();
+        if (!tid.isEmpty() && !txt.isEmpty() && !m_searchHitSnippets.contains(tid)) {
+            m_searchHitSnippets.insert(tid, txt);
+        }
+    }
     rebuildThreadsModel();
 }
 
 void Backend::setThreadsList(const QVariantList &rawList)
 {
     m_allThreads.clear();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    bool muteChanged = false;
     for (int i = 0; i < rawList.size(); ++i) {
         const QVariantMap norm = normalizeThread(rawList.at(i).toMap());
+        const QString tid = norm.value("id").toString();
+        const qint64 muteExp = norm.value("mute_expire_ms").toLongLong();
+        if ((muteExp == -1 || muteExp > nowMs) && !m_mutedThreads.contains(tid)) {
+            m_mutedThreads.insert(tid);
+            muteChanged = true;
+        }
         m_allThreads.append(norm);
         if (m_hub) {
-            m_hub->updateThreadTitle(norm.value("id").toString(), norm.value("name").toString());
+            m_hub->updateThreadTitle(tid, norm.value("name").toString());
         }
     }
-    rebuildThreadsModel();
+    if (muteChanged) {
+        QSettings settings("Nhatu3rn", "Messenger10");
+        settings.setValue("ui/mutedThreads", QStringList(m_mutedThreads.toList()));
+        settings.sync();
+    }
+    scheduleThreadsModelRebuild();
     tryOpenPendingThread();
 }
 
@@ -1544,43 +2978,107 @@ void Backend::rebuildThreadsModel()
 {
     m_threadsModel->clear();
     QString q = m_threadFilter.toLower();
-    QVariantList filtered;
+    QVariantList pinned;
+    QVariantList normal;
     int totalUnread = 0;
+    int reqCount = 0;
     QString topName;
     QString topSnippet;
+    QVariantList nextOnline;
     for (int i = 0; i < m_allThreads.size(); ++i) {
         QVariantMap item = m_allThreads.at(i).toMap();
         const QString tid = item.value("id").toString();
         const bool isArchived = m_archivedThreads.contains(tid);
+        const bool isPinned = m_pinnedThreads.contains(tid);
+        const bool isRequest = item.value("is_request").toBool();
+        const QString draft = m_drafts.value(tid).trimmed();
+        const bool hasDraft = !draft.isEmpty();
         item.insert("archived", isArchived);
-        if (!isArchived) {
+        item.insert("pinned", isPinned);
+        item.insert("has_draft", hasDraft);
+        item.insert("draft_text", draft);
+        if (hasDraft) {
+            item.insert("snippet", trKey("draftPrefix") + draft);
+        }
+        if (isRequest && !isArchived) {
+            ++reqCount;
+        }
+        if (!isArchived && !isRequest) {
             totalUnread += item.value("unread_count").toInt();
             if (topName.isEmpty()) {
                 topName = item.value("name").toString();
                 topSnippet = item.value("snippet").toString();
             }
+            if (item.value("online").toBool() && nextOnline.size() < 16) {
+                const QString fullName = item.value("name").toString().trimmed();
+                const int spIdx = fullName.indexOf(' ');
+                QVariantMap onItem;
+                onItem.insert("id", tid);
+                onItem.insert("name", fullName);
+                onItem.insert("short_name", spIdx > 0 ? fullName.left(spIdx) : fullName);
+                onItem.insert("initials", item.value("initials").toString());
+                onItem.insert("avatar_url", item.value("avatar_url").toString());
+                onItem.insert("avatar_bg", item.value("avatar_bg").toString());
+                onItem.insert("encrypted", item.value("encrypted").toBool());
+                nextOnline.append(onItem);
+            }
         }
-        if (isArchived != m_showArchived) {
-            continue;
+        if (m_showRequests) {
+            if (!isRequest || isArchived) {
+                continue;
+            }
+        } else if (m_showArchived) {
+            if (!isArchived) {
+                continue;
+            }
+        } else if (m_showUnreadOnly) {
+            if (isArchived || isRequest || item.value("unread_count").toInt() <= 0) {
+                continue;
+            }
+        } else {
+            if (isArchived || isRequest) {
+                continue;
+            }
         }
-        if (q.isEmpty()
+        const bool directMatch = q.isEmpty()
             || item.value("name").toString().toLower().contains(q)
-            || item.value("snippet").toString().toLower().contains(q)) {
-            filtered.append(item);
+            || item.value("snippet").toString().toLower().contains(q);
+        const bool msgMatch = !q.isEmpty() && m_searchHitSnippets.contains(tid);
+        if (directMatch || msgMatch) {
+            if (!directMatch && msgMatch) {
+                item.insert("snippet", trKey("matchPrefix") + m_searchHitSnippets.value(tid));
+            }
+            if (isPinned) {
+                pinned.append(item);
+            } else {
+                normal.append(item);
+            }
         }
     }
+    QVariantList filtered;
+    filtered.reserve(pinned.size() + normal.size());
+    filtered.append(pinned);
+    filtered.append(normal);
     m_threadsModel->append(filtered);
 
-    if (totalUnread != m_unreadTotal || topName != m_latestThreadName || topSnippet != m_latestThreadSnippet) {
+    if (reqCount != m_requestsCount) {
+        m_requestsCount = reqCount;
+        emit requestsChanged();
+    }
+    if (totalUnread != m_unreadTotal || topName != m_latestThreadName || topSnippet != m_latestThreadSnippet || nextOnline != m_onlineThreads) {
         m_unreadTotal = totalUnread;
         m_latestThreadName = topName;
         m_latestThreadSnippet = topSnippet;
+        m_onlineThreads = nextOnline;
         emit threadsSummaryChanged();
     }
 }
 
 void Backend::openThread(const QString &threadId, const QString &threadName, bool encrypted)
 {
+    if (m_messagePopupVisible && threadId == m_messagePopupThreadId) {
+        dismissMessagePopup();
+    }
     clearThreadNotification(threadId);
     m_activeThreadId = threadId;
     m_activeThreadName = threadName;
@@ -1597,10 +3095,36 @@ void Backend::openThread(const QString &threadId, const QString &threadName, boo
     m_peerTypingTimer->stop();
     m_activeThreadEncrypted = encrypted;
     m_activeThreadCanCall = (threadId != QString("156025504001094"));
+    m_activeThreadIsGroup = false;
+    m_activeThreadIsRequest = false;
+    m_activeThreadParticipants.clear();
+    m_activeThreadPinnedId.clear();
+    m_activeThreadPinnedText.clear();
+    m_activeThreadPinnedSender.clear();
+    m_activeThreadCustomEmoji.clear();
+    m_activeThreadThemeFbid = 0;
+    m_activeThreadDisappearingTtl = 0;
+    m_activeThreadInviteLink.clear();
+    m_highlightedMessageId.clear();
+    m_highlightTimer->stop();
+    m_activeThreadReadWatermarkMs = 0;
+    m_activeThreadDeliveredWatermarkMs = 0;
     for (int i = 0; i < m_allThreads.size(); ++i) {
         QVariantMap t = m_allThreads.at(i).toMap();
         if (t.value("id").toString() == threadId) {
-            m_activeThreadCanCall = (threadId != QString("156025504001094")) && t.value("is_one_to_one", true).toBool();
+            const bool oneToOne = t.value("is_one_to_one", true).toBool();
+            m_activeThreadCanCall = (threadId != QString("156025504001094")) && oneToOne;
+            m_activeThreadIsGroup = (threadId != QString("156025504001094")) && !oneToOne;
+            m_activeThreadIsRequest = t.value("is_request").toBool();
+            m_activeThreadPinnedId = t.value("pinned_message_id").toString();
+            m_activeThreadPinnedText = t.value("pinned_message_text").toString();
+            m_activeThreadPinnedSender = t.value("pinned_message_sender").toString();
+            m_activeThreadCustomEmoji = t.value("custom_emoji").toString();
+            m_activeThreadThemeFbid = t.value("theme_fbid").toLongLong();
+            m_activeThreadDisappearingTtl = t.value("disappearing_ttl").toLongLong();
+            m_activeThreadInviteLink = t.value("invite_link").toString();
+            m_activeThreadReadWatermarkMs = t.value("read_watermark_ms").toLongLong();
+            m_activeThreadDeliveredWatermarkMs = t.value("delivered_watermark_ms").toLongLong();
             m_activeThreadOnline = t.value("online").toBool();
             m_activeThreadLastActiveMs = t.value("last_active_ms").toLongLong();
             m_activeThreadAvatarUrl = t.value("avatar_url").toString();
@@ -1629,8 +3153,13 @@ void Backend::openThread(const QString &threadId, const QString &threadName, boo
     QNetworkReply *reply = getRequest("/threads/" + threadId + "/messages");
     connect(reply, SIGNAL(finished()), this, SLOT(onMessagesFinished()));
 
-    QNetworkReply *readReply = postJson("/threads/" + threadId + "/read", QVariantMap());
-    connect(readReply, SIGNAL(finished()), readReply, SLOT(deleteLater()));
+    if (m_activeThreadIsGroup) {
+        fetchActiveThreadParticipants();
+    }
+    if (!m_activeThreadIsRequest) {
+        QNetworkReply *readReply = postJson("/threads/" + threadId + "/read", QVariantMap());
+        connect(readReply, SIGNAL(finished()), readReply, SLOT(deleteLater()));
+    }
 }
 
 void Backend::loadOlderMessages()
@@ -1656,7 +3185,7 @@ void Backend::reconnectE2EE()
 
 void Backend::restoreHistoryPin(const QString &pin)
 {
-    if (m_busy) {
+    if (m_pinBusy) {
         return;
     }
     if (!m_loggedIn) {
@@ -1677,8 +3206,8 @@ void Backend::restoreHistoryPin(const QString &pin)
         return;
     }
     m_pinError.clear();
+    m_pinBusy = true;
     emit stateChanged();
-    setBusy(true);
     QVariantMap body;
     body.insert("pin", trimmed);
     QNetworkReply *reply = postJson("/e2ee/pin", body);
@@ -1692,7 +3221,8 @@ void Backend::onPinFinished()
         return;
     }
     reply->deleteLater();
-    setBusy(false);
+    m_pinBusy = false;
+    emit stateChanged();
 
     QString err;
     QVariant v = parseJsonReply(reply, &err);
@@ -1700,7 +3230,19 @@ void Backend::onPinFinished()
         if (!err.isEmpty()) {
             qWarning() << "[e2ee/pin] failed:" << err;
         }
-        m_pinError = trKey("toastPinFailed");
+        const QString lower = err.toLower();
+        if (lower.contains("wait until e2ee") || lower.contains("not connected")) {
+            m_pinError = trKey("toastPinNotReady");
+        } else if (lower.contains("wrong pin")
+                   || lower.contains("pin backup locked")
+                   || lower.contains("too many requests")
+                   || lower.contains("security check")
+                   || lower.contains("no encrypted backup")
+                   || lower.contains("already unlocked")) {
+            m_pinError = err;
+        } else {
+            m_pinError = trKey("toastPinFailed");
+        }
         emit stateChanged();
         emit toast(m_pinError);
         return;
@@ -1759,6 +3301,122 @@ void Backend::onLogsFinished()
     emit logsChanged();
 }
 
+void Backend::checkForUpdates(bool manual)
+{
+    if (!m_daemonReady || m_updateChecking) {
+        return;
+    }
+    m_updateChecking = true;
+    m_updateManualCheck = manual;
+    if (manual) {
+        m_updateStatusText = trKey("checkingUpdates");
+    }
+    emit updateChanged();
+
+    const QString encVer = QString::fromUtf8(QUrl::toPercentEncoding(m_appVersion));
+    const QString path = QString("/update/check?current=%1&force=%2").arg(encVer, manual ? "1" : "0");
+    QNetworkReply *reply = getRequest(path);
+    connect(reply, SIGNAL(finished()), this, SLOT(onUpdateCheckFinished()));
+}
+
+void Backend::onUpdateCheckFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    m_updateChecking = false;
+
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        if (m_updateManualCheck) {
+            m_updateStatusText = err.isEmpty() ? "Update check failed" : err;
+            emit toast(m_updateStatusText);
+        }
+        emit updateChanged();
+        return;
+    }
+
+    const QVariantMap map = v.toMap();
+    m_updateVersion = map.value("latest_version").toString();
+    m_updateAvailable = map.value("has_update").toBool();
+    m_updateChangelog = map.value("changelog").toString();
+    m_updateReleaseUrl = map.value("release_url").toString();
+    m_updateDownloadedPath = map.value("downloaded_path").toString();
+
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("update/lastCheckEpoch", qint64(QDateTime::currentMSecsSinceEpoch() / 1000));
+
+    if (!m_updateDownloadedPath.isEmpty()) {
+        m_updateStatusText = trKey("updateSaved") + ": " + m_updateDownloadedPath;
+    } else if (m_updateAvailable) {
+        m_updateStatusText = trKey("updateAvailableTitle") + " v" + m_updateVersion;
+    } else {
+        m_updateStatusText = trKey("upToDate") + " (v" + m_appVersion + ")";
+    }
+    emit updateChanged();
+}
+
+void Backend::downloadUpdate()
+{
+    if (!m_daemonReady || m_updateDownloading) {
+        return;
+    }
+    m_updateDownloading = true;
+    m_updateProgress = 0;
+    m_updateStatusText = trKey("updateDownloading");
+    emit updateChanged();
+
+    QVariantMap body;
+    body.insert("current", m_appVersion);
+    QNetworkReply *reply = postJson("/update/download", body);
+    connect(reply, SIGNAL(finished()), this, SLOT(onUpdateDownloadFinished()));
+}
+
+void Backend::onUpdateDownloadFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        m_updateDownloading = false;
+        if (!err.isEmpty()) {
+            m_updateStatusText = err;
+            emit toast(err);
+        }
+        emit updateChanged();
+        return;
+    }
+
+    const QVariantMap map = v.toMap();
+    const QString saved = map.value("downloaded_path").toString();
+    if (!saved.isEmpty()) {
+        m_updateDownloading = false;
+        m_updateProgress = 100;
+        m_updateDownloadedPath = saved;
+        m_updateStatusText = trKey("updateSaved") + ": " + saved;
+        emit updateChanged();
+    }
+}
+
+void Backend::dismissUpdateBanner()
+{
+    if (m_updateVersion.isEmpty()) {
+        return;
+    }
+    m_dismissedUpdateVersion = m_updateVersion;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("update/dismissedVersion", m_dismissedUpdateVersion);
+    emit updateChanged();
+}
+
 void Backend::closeThread()
 {
     cancelVoiceRecord();
@@ -1783,6 +3441,21 @@ void Backend::closeThread()
     m_chatError.clear();
     m_activeThreadEncrypted = false;
     m_activeThreadCanCall = false;
+    m_activeThreadIsGroup = false;
+    m_activeThreadIsRequest = false;
+    m_activeThreadParticipants.clear();
+    m_activeThreadPinnedId.clear();
+    m_activeThreadPinnedText.clear();
+    m_activeThreadPinnedSender.clear();
+    m_activeThreadCustomEmoji.clear();
+    m_activeThreadThemeFbid = 0;
+    m_activeThreadDisappearingTtl = 0;
+    m_activeThreadInviteLink.clear();
+    m_highlightedMessageId.clear();
+    m_highlightTimer->stop();
+    m_activeThreadReadWatermarkMs = 0;
+    m_activeThreadDeliveredWatermarkMs = 0;
+    m_mediaBatchQueue.clear();
     m_hasMoreHistory = false;
     m_rawMessages.clear();
     m_expandedSystemRuns.clear();
@@ -1883,6 +3556,169 @@ void Backend::sendMessage(const QString &text)
         body.insert("reply_to_id", m_replyToId);
     }
     QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/send", body);
+    reply->setProperty("send_thread_id", m_activeThreadId);
+    reply->setProperty("send_text", trimmed);
+    reply->setProperty("send_reply_to", m_replyToId);
+    connect(reply, SIGNAL(finished()), this, SLOT(onSendFinished()));
+}
+
+void Backend::sendQuickEmoji(const QString &emoji, int hotSize)
+{
+    const QString trimmed = emoji.trimmed();
+    if (trimmed.isEmpty() || m_activeThreadId.isEmpty()) {
+        return;
+    }
+    m_typingTimer->stop();
+    m_typingActive = false;
+    m_chatError.clear();
+    emit activeThreadChanged();
+    QVariantMap body;
+    body.insert("text", trimmed);
+    if (hotSize > 0) {
+        body.insert("hot_emoji_size", hotSize);
+    }
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/send", body);
+    reply->setProperty("send_thread_id", m_activeThreadId);
+    reply->setProperty("send_text", trimmed);
+    connect(reply, SIGNAL(finished()), this, SLOT(onSendFinished()));
+}
+
+QVariantList Backend::messageReactionDetails(const QString &messageId) const
+{
+    const QString target = messageId.trimmed();
+    QVariantList out;
+    if (target.isEmpty()) {
+        return out;
+    }
+    QVariantMap rmap;
+    for (int i = 0; i < m_rawMessages.size(); ++i) {
+        if (m_rawMessages.at(i).value("id").toString() == target) {
+            rmap = m_rawMessages.at(i).value("reactions_map").toMap();
+            break;
+        }
+    }
+    if (rmap.isEmpty()) {
+        return out;
+    }
+    for (QVariantMap::const_iterator it = rmap.constBegin(); it != rmap.constEnd(); ++it) {
+        const QString uid = it.key();
+        const QString emoji = it.value().toString();
+        if (emoji.isEmpty()) {
+            continue;
+        }
+        const bool isSelf = (!m_userId.isEmpty() && uid == m_userId);
+        QString name;
+        if (isSelf) {
+            name = m_userName.isEmpty() ? QString("You") : m_userName;
+        } else {
+            for (int pi = 0; pi < m_activeThreadParticipants.size(); ++pi) {
+                const QVariantMap pm = m_activeThreadParticipants.at(pi).toMap();
+                if (pm.value("id").toString() == uid) {
+                    name = pm.value("nickname").toString().trimmed();
+                    if (name.isEmpty()) {
+                        name = pm.value("name").toString().trimmed();
+                    }
+                    break;
+                }
+            }
+            if (name.isEmpty() && !m_activeThreadIsGroup && !m_activeThreadName.isEmpty()) {
+                name = m_activeThreadName;
+            }
+            if (name.isEmpty()) {
+                name = uid;
+            }
+        }
+        QVariantMap row;
+        row.insert("sender_id", uid);
+        row.insert("sender_name", name);
+        row.insert("emoji", emoji);
+        row.insert("is_self", isSelf);
+        if (isSelf) {
+            out.prepend(row);
+        } else {
+            out.append(row);
+        }
+    }
+    return out;
+}
+
+QVariantMap Backend::nextAudioMessage(const QString &currentPath) const
+{
+    const QString cur = currentPath.trimmed();
+    if (cur.isEmpty()) {
+        return QVariantMap();
+    }
+    int foundIdx = -1;
+    for (int i = 0; i < m_rawMessages.size(); ++i) {
+        if (m_rawMessages.at(i).value("file_path").toString().trimmed() == cur) {
+            foundIdx = i;
+            break;
+        }
+    }
+    if (foundIdx <= 0) {
+        return QVariantMap();
+    }
+    for (int j = foundIdx - 1; j >= 0; --j) {
+        const QVariantMap &msg = m_rawMessages.at(j);
+        const QString fp = msg.value("file_path").toString().trimmed();
+        if (fp.isEmpty()) {
+            continue;
+        }
+        const QString kind = msg.value("kind").toString().toLower();
+        const QString mime = msg.value("file_mime").toString().toLower();
+        const QString name = msg.value("file_name").toString().toLower();
+        const QString lowerPath = fp.toLower();
+        const bool isAudio = (kind == "audio" || kind == "voice" || mime.startsWith("audio/")
+            || name.endsWith(".m4a") || name.endsWith(".ogg") || name.endsWith(".mp3")
+            || name.endsWith(".wav") || name.endsWith(".aac") || name.endsWith(".opus")
+            || lowerPath.endsWith(".m4a") || lowerPath.endsWith(".ogg") || lowerPath.endsWith(".mp3")
+            || lowerPath.endsWith(".wav") || lowerPath.endsWith(".aac") || lowerPath.endsWith(".opus"));
+        if (isAudio) {
+            QVariantMap res;
+            res.insert("file_path", fp);
+            res.insert("file_name", msg.value("file_name").toString());
+            return res;
+        }
+    }
+    return QVariantMap();
+}
+
+void Backend::retryFailedMessage(const QString &localId)
+{
+    const QString id = localId.trimmed();
+    if (id.isEmpty() || m_activeThreadId.isEmpty()) {
+        return;
+    }
+    QString origText;
+    QString origReplyTo;
+    bool found = false;
+    for (int i = 0; i < m_rawMessages.size(); ++i) {
+        const QVariantMap &msg = m_rawMessages.at(i);
+        if (msg.value("id").toString() == id && msg.value("send_failed").toBool()) {
+            origText = msg.value("text").toString().trimmed();
+            origReplyTo = msg.value("reply_to_id").toString();
+            m_rawMessages.removeAt(i);
+            m_messageIds.remove(id);
+            found = true;
+            break;
+        }
+    }
+    if (!found || origText.isEmpty()) {
+        return;
+    }
+    rebuildMessagesModel();
+    m_chatError.clear();
+    emit activeThreadChanged();
+
+    QVariantMap body;
+    body.insert("text", origText);
+    if (!origReplyTo.isEmpty()) {
+        body.insert("reply_to_id", origReplyTo);
+    }
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/send", body);
+    reply->setProperty("send_thread_id", m_activeThreadId);
+    reply->setProperty("send_text", origText);
+    reply->setProperty("send_reply_to", origReplyTo);
     connect(reply, SIGNAL(finished()), this, SLOT(onSendFinished()));
 }
 
@@ -1899,6 +3735,28 @@ void Backend::onSendFinished()
     if (!v.isValid() || v.type() != QVariant::Map) {
         if (!err.isEmpty()) {
             qWarning() << "[send] failed:" << err;
+        }
+        const QString origTid = reply->property("send_thread_id").toString();
+        const QString origText = reply->property("send_text").toString();
+        const QString origReplyTo = reply->property("send_reply_to").toString();
+        if (!origText.isEmpty() && origTid == m_activeThreadId) {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            QVariantMap failedMsg;
+            failedMsg.insert("id", QString("failed_%1").arg(nowMs));
+            failedMsg.insert("thread_id", origTid.toLongLong());
+            failedMsg.insert("sender_id", m_userId.toLongLong());
+            failedMsg.insert("sender_name", m_userName);
+            failedMsg.insert("kind", QString("text"));
+            failedMsg.insert("text", origText);
+            if (!origReplyTo.isEmpty()) {
+                failedMsg.insert("reply_to_id", origReplyTo);
+            }
+            failedMsg.insert("is_self", true);
+            failedMsg.insert("send_failed", true);
+            failedMsg.insert("timestamp_ms", nowMs);
+            clearReplyTarget();
+            appendOrPrependMessage(failedMsg, true);
+            emit messageSent();
         }
         m_chatError = trKey("toastSendFailed");
         emit activeThreadChanged();
@@ -1927,8 +3785,33 @@ void Backend::sendMedia(const QString &filePath)
     emit activeThreadChanged();
     QVariantMap body;
     body.insert("path", path);
+    if (m_compressImages) {
+        body.insert("compress", true);
+    }
     QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/send-media", body);
     connect(reply, SIGNAL(finished()), this, SLOT(onSendMediaFinished()));
+}
+
+void Backend::sendMediaBatch(const QStringList &filePaths)
+{
+    if (m_activeThreadId.isEmpty() || filePaths.isEmpty()) {
+        return;
+    }
+    QStringList clean;
+    for (int i = 0; i < filePaths.size(); ++i) {
+        const QString p = filePaths.at(i).trimmed();
+        if (!p.isEmpty()) {
+            clean.append(p);
+        }
+    }
+    if (clean.isEmpty()) {
+        return;
+    }
+    const QString first = clean.takeFirst();
+    for (int i = 0; i < clean.size(); ++i) {
+        m_mediaBatchQueue.append(clean.at(i));
+    }
+    sendMedia(first);
 }
 
 void Backend::onSendMediaFinished()
@@ -1951,6 +3834,7 @@ void Backend::onSendMediaFinished()
         if (!err.isEmpty()) {
             qWarning() << "[send-media] failed:" << err;
         }
+        m_mediaBatchQueue.clear();
         m_chatError = trKey("toastSendMediaFailed");
         emit activeThreadChanged();
         emit toast(m_chatError);
@@ -1964,6 +3848,11 @@ void Backend::onSendMediaFinished()
             ? QString("[Photo]")
             : (fname.isEmpty() ? QString("[Attachment]") : (QString("[") + fname + QString("]")));
         m_hub->noteOutgoing(m_activeThreadId, preview, sentMedia.value("timestamp_ms").toLongLong());
+    }
+    if (!m_mediaBatchQueue.isEmpty() && !m_activeThreadId.isEmpty()) {
+        const QString nextPath = m_mediaBatchQueue.takeFirst();
+        sendMedia(nextPath);
+        return;
     }
     emit toast(trKey("toastSent"));
 }
@@ -2007,6 +3896,27 @@ void Backend::unsendMessage(const QString &msgId)
     body.insert("message_id", id);
     QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/unsend", body);
     connect(reply, SIGNAL(finished()), this, SLOT(onUnsendFinished()));
+}
+
+void Backend::deleteMessageForMe(const QString &msgId)
+{
+    const QString id = msgId.trimmed();
+    if (m_activeThreadId.isEmpty() || id.isEmpty()) {
+        return;
+    }
+    for (int i = m_rawMessages.size() - 1; i >= 0; --i) {
+        if (m_rawMessages.at(i).value("id").toString() == id) {
+            m_rawMessages.removeAt(i);
+        }
+    }
+    m_messageIds.remove(id);
+    rebuildMessagesModel();
+
+    QVariantMap body;
+    body.insert("message_id", id);
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/delete-for-me", body);
+    connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    emit toast(trKey("toastDeletedForMe"));
 }
 
 void Backend::bulkUnsendMessages(const QStringList &messageIds)
@@ -2198,8 +4108,43 @@ void Backend::searchContacts(const QString &query)
     if (!m_daemonReady || !m_loggedIn) {
         return;
     }
+    const QString trimmed = query.trimmed();
+    if (trimmed.isEmpty()) {
+        m_contactSearchTimer->stop();
+        m_pendingContactQuery.clear();
+        executeSearchContacts(QString());
+        return;
+    }
+    m_pendingContactQuery = trimmed;
+    if (!m_contactSearching) {
+        m_contactSearching = true;
+        emit contactSearchingChanged();
+    }
+    m_contactSearchTimer->start();
+}
+
+void Backend::onContactSearchTimeout()
+{
+    executeSearchContacts(m_pendingContactQuery);
+}
+
+void Backend::executeSearchContacts(const QString &query)
+{
+    if (!m_daemonReady || !m_loggedIn) {
+        if (m_contactSearching) {
+            m_contactSearching = false;
+            emit contactSearchingChanged();
+        }
+        return;
+    }
+    const int seq = ++m_contactSearchSeq;
+    if (!m_contactSearching) {
+        m_contactSearching = true;
+        emit contactSearchingChanged();
+    }
     const QString enc = QString::fromUtf8(QUrl::toPercentEncoding(query.trimmed()));
     QNetworkReply *reply = getRequest("/contacts?q=" + enc);
+    reply->setProperty("searchSeq", seq);
     connect(reply, SIGNAL(finished()), this, SLOT(onContactsFinished()));
 }
 
@@ -2210,6 +4155,13 @@ void Backend::onContactsFinished()
         return;
     }
     reply->deleteLater();
+    if (reply->property("searchSeq").toInt() != m_contactSearchSeq) {
+        return;
+    }
+    if (m_contactSearching) {
+        m_contactSearching = false;
+        emit contactSearchingChanged();
+    }
     QString err;
     QVariant v = parseJsonReply(reply, &err);
     if (!v.isValid() || v.type() != QVariant::Map) {
@@ -2217,6 +4169,7 @@ void Backend::onContactsFinished()
     }
     const QVariantList list = v.toMap().value("contacts").toList();
     QVariantList rows;
+    QString lastSection;
     for (int i = 0; i < list.size(); ++i) {
         const QVariantMap c = list.at(i).toMap();
         const qint64 idVal = c.value("id").toLongLong();
@@ -2224,12 +4177,35 @@ void Backend::onContactsFinished()
         if (idVal <= 0 || name.isEmpty()) {
             continue;
         }
+        const QString sec = c.value("section").toString().trimmed();
+        if (!sec.isEmpty() && sec != lastSection) {
+            lastSection = sec;
+            QVariantMap hdr;
+            hdr.insert("is_header", true);
+            if (sec == "suggested") {
+                hdr.insert("header_title", trKey("suggestedSection"));
+            } else if (sec == "more") {
+                hdr.insert("header_title", trKey("morePeopleSection"));
+            } else {
+                hdr.insert("header_title", trKey("allContactsSection"));
+            }
+            rows.append(hdr);
+        }
+        const bool online = c.value("online").toBool();
+        QString subtitle = c.value("subtitle").toString().trimmed();
+        if (subtitle.isEmpty() && online) {
+            subtitle = trKey("activeNow");
+        }
         QVariantMap item;
+        item.insert("is_header", false);
         item.insert("id", QString::number(idVal));
         item.insert("name", name);
         item.insert("avatar_url", toFileUri(c.value("avatar_path").toString()));
-        item.insert("initials", name.left(1).toUpper());
-        item.insert("avatar_bg", "#0084FF");
+        item.insert("initials", threadInitials(name));
+        item.insert("avatar_bg", threadColorHex(idVal));
+        item.insert("online", online);
+        item.insert("subtitle", subtitle);
+        item.insert("section", sec);
         rows.append(item);
     }
     m_contactsModel->clear();
@@ -2271,6 +4247,102 @@ void Backend::onVotePollFinished()
     }
 }
 
+void Backend::createPoll(const QString &question, const QStringList &options)
+{
+    const QString q = question.trimmed();
+    if (m_activeThreadId.isEmpty() || q.isEmpty()) {
+        return;
+    }
+    QVariantList opts;
+    for (int i = 0; i < options.size(); ++i) {
+        const QString o = options.at(i).trimmed();
+        if (!o.isEmpty()) {
+            opts.append(o);
+        }
+    }
+    if (opts.size() < 2) {
+        return;
+    }
+    QVariantMap body;
+    body.insert("question", q);
+    body.insert("options", opts);
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/poll", body);
+    connect(reply, SIGNAL(finished()), this, SLOT(onCreatePollFinished()));
+}
+
+void Backend::onCreatePollFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() && !err.isEmpty()) {
+        qWarning() << "[createPoll] failed:" << err;
+        emit toast(trKey("toastPollFailed"));
+        return;
+    }
+    emit toast(trKey("toastPollCreated"));
+}
+
+void Backend::createGroup(const QStringList &participantIds, const QString &name)
+{
+    if (!m_daemonReady || !m_loggedIn) {
+        return;
+    }
+    QVariantList ids;
+    for (int i = 0; i < participantIds.size(); ++i) {
+        const QString pid = participantIds.at(i).trimmed();
+        if (!pid.isEmpty()) {
+            ids.append(pid);
+        }
+    }
+    if (ids.size() < 2) {
+        return;
+    }
+    setBusy(true);
+    QVariantMap body;
+    body.insert("participant_ids", ids);
+    if (!name.trimmed().isEmpty()) {
+        body.insert("name", name.trimmed());
+    }
+    QNetworkReply *reply = postJson("/groups", body);
+    connect(reply, SIGNAL(finished()), this, SLOT(onCreateGroupFinished()));
+}
+
+void Backend::onCreateGroupFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    setBusy(false);
+
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        if (!err.isEmpty()) {
+            qWarning() << "[createGroup] failed:" << err;
+        }
+        emit toast(trKey("toastGroupFailed"));
+        return;
+    }
+    const QVariantMap th = v.toMap();
+    const QString tid = QString::number(th.value("id").toLongLong());
+    QString name = th.value("name").toString().trimmed();
+    if (name.isEmpty()) {
+        name = QString("Group");
+    }
+    emit toast(trKey("toastGroupCreated"));
+    refreshThreads();
+    if (!tid.isEmpty() && tid != "0") {
+        emit openThreadRequested(tid, name, false);
+    }
+}
+
 void Backend::expandSystemRun(const QString &runKey)
 {
     const QString key = runKey.trimmed();
@@ -2279,321 +4351,6 @@ void Backend::expandSystemRun(const QString &runKey)
     }
     m_expandedSystemRuns.insert(key);
     rebuildMessagesModel();
-}
-
-void Backend::startCall(const QString &callType)
-{
-    if (m_activeThreadId.isEmpty() || !m_activeThreadCanCall || callActive()) {
-        return;
-    }
-    const QString ct = (callType.trimmed().toLower() == "video") ? QString("video") : QString("voice");
-    m_callMuted = false;
-    m_callCameraEnabled = true;
-    m_callSpeaker = false;
-    m_callMinimized = false;
-    m_callSeconds = 0;
-    m_callDurationTimer->stop();
-    m_callAudio->setMuted(false);
-    m_callAudio->setSpeaker(false);
-    m_callState = "calling";
-    m_callCallerName = m_activeThreadName;
-    m_callCallerAvatarUrl = m_activeThreadAvatarUrl;
-    m_callType = ct;
-    emit callChanged();
-    if (ct == "video") {
-        m_callVideo->startPreview();
-    }
-
-    QVariantMap body;
-    body.insert("thread_id", m_activeThreadId);
-    body.insert("call_type", ct);
-    QNetworkReply *reply = postJson("/call/start", body);
-    connect(reply, SIGNAL(finished()), this, SLOT(onStartCallFinished()));
-}
-
-void Backend::onStartCallFinished()
-{
-    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
-    if (!reply) {
-        return;
-    }
-    reply->deleteLater();
-
-    QString err;
-    QVariant v = parseJsonReply(reply, &err);
-    if (!v.isValid() || v.type() != QVariant::Map) {
-        if (!err.isEmpty()) {
-            qWarning() << "[call/start] failed:" << err;
-        }
-        stopCallMedia();
-        m_callState.clear();
-        m_callCallerName.clear();
-        m_callCallerAvatarUrl.clear();
-        m_callType.clear();
-        emit callChanged();
-        emit toast(trKey("toastCallFailed"));
-        return;
-    }
-
-    QVariantMap m = v.toMap();
-    QString st = m.value("state").toString();
-    if (!st.isEmpty() && m_callState == "calling") {
-        m_callState = st;
-        emit callChanged();
-    }
-}
-
-void Backend::acceptCall()
-{
-    dismissIncomingCallDialog();
-    m_callMuted = false;
-    m_callCameraEnabled = true;
-    m_callSpeaker = false;
-    m_callMinimized = false;
-    m_callSeconds = 0;
-    m_callDurationTimer->stop();
-    m_callAudio->setMuted(false);
-    m_callAudio->setSpeaker(false);
-    m_callState = "connecting";
-    emit callChanged();
-    QNetworkReply *reply = postJson("/call/accept", QVariantMap());
-    connect(reply, SIGNAL(finished()), this, SLOT(onAcceptCallFinished()));
-}
-
-void Backend::onAcceptCallFinished()
-{
-    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
-    if (!reply) {
-        return;
-    }
-    reply->deleteLater();
-
-    QString err;
-    QVariant v = parseJsonReply(reply, &err);
-    if (!v.isValid() || v.type() != QVariant::Map) {
-        if (!err.isEmpty()) {
-            qWarning() << "[call/accept] failed:" << err;
-        }
-        stopCallMedia();
-        m_callState.clear();
-        m_callCallerName.clear();
-        m_callCallerAvatarUrl.clear();
-        m_callType.clear();
-        emit callChanged();
-        emit toast(trKey("toastAnswerFailed"));
-        return;
-    }
-
-    QVariantMap m = v.toMap();
-    m_callState = m.value("state").toString();
-    if (m_callState.isEmpty()) {
-        m_callState = "connected";
-    }
-    if (m_callCallerName.isEmpty()) {
-        m_callCallerName = m.value("caller_name").toString().trimmed();
-        if (m_callCallerName.isEmpty()) {
-            m_callCallerName = m.value("caller_id").toString().trimmed();
-        }
-    }
-    if (m_callType.isEmpty()) {
-        m_callType = m.value("call_type").toString().trimmed();
-        if (m_callType.isEmpty()) {
-            m_callType = "voice";
-        }
-    }
-    if (m_callState == "connected" && !m_callDurationTimer->isActive()) {
-        m_callSeconds = 0;
-        m_callDurationTimer->start();
-    }
-    emit callChanged();
-    if (!m_callAudio->isRunning()) {
-        m_callAudio->startPlayback("127.0.0.1", 18080);
-    }
-    if (m_callType == "video" && !m_callVideo->isRunning()) {
-        m_callVideo->startVideo("127.0.0.1", 18080);
-    }
-}
-
-void Backend::hangupCall()
-{
-    dismissIncomingCallDialog();
-    stopCallMedia();
-    m_callDurationTimer->stop();
-    m_callSeconds = 0;
-    m_callMuted = false;
-    m_callCameraEnabled = true;
-    m_callSpeaker = false;
-    m_callMinimized = false;
-    m_callAudio->setMuted(false);
-    m_callAudio->setSpeaker(false);
-    m_callState.clear();
-    m_callCallerName.clear();
-    m_callCallerAvatarUrl.clear();
-    m_callType.clear();
-    emit callChanged();
-    QNetworkReply *reply = postJson("/call/hangup", QVariantMap());
-    connect(reply, SIGNAL(finished()), this, SLOT(onHangupCallFinished()));
-}
-
-void Backend::setCallMinimized(bool minimized)
-{
-    if (m_callMinimized != minimized) {
-        m_callMinimized = minimized;
-        emit callChanged();
-    }
-}
-
-void Backend::onCallTick()
-{
-    if (m_callState == "connected") {
-        ++m_callSeconds;
-        emit callChanged();
-    }
-}
-
-void Backend::stopCallMedia()
-{
-    if (m_callAudio) {
-        m_callAudio->stopPlayback();
-    }
-    if (m_callVideo) {
-        m_callVideo->stopVideo();
-    }
-    if (m_hasRemoteVideo || !m_remoteVideoImage.isNull()) {
-        m_remoteVideoImage = bb::cascades::Image();
-        m_hasRemoteVideo = false;
-        emit remoteVideoChanged();
-    }
-    if (m_hasLocalVideo || !m_localVideoImage.isNull()) {
-        m_localVideoImage = bb::cascades::Image();
-        m_hasLocalVideo = false;
-        emit localVideoChanged();
-    }
-}
-
-static bb::cascades::Image makeCallImageFromRgbx(const QByteArray &rgbx, int width, int height)
-{
-    if (width <= 0 || height <= 0 || width > 1280 || height > 720) {
-        return bb::cascades::Image();
-    }
-    const int rowBytes = width * 4;
-    if (rgbx.size() != rowBytes * height) {
-        return bb::cascades::Image();
-    }
-    bb::ImageData imgData(bb::PixelFormat::RGBX, width, height);
-    unsigned char *dst = imgData.pixels();
-    const int stride = imgData.bytesPerLine();
-    const char *src = rgbx.constData();
-    for (int y = 0; y < height; ++y) {
-        std::memcpy(dst + y * stride, src + y * rowBytes, static_cast<size_t>(rowBytes));
-    }
-    return bb::cascades::Image(imgData);
-}
-
-void Backend::onRemoteVideoFrameReady()
-{
-    if (!m_callVideo) {
-        return;
-    }
-    QByteArray rgbx;
-    int width = 0;
-    int height = 0;
-    if (!m_callVideo->takeLatestFrame(rgbx, width, height)) {
-        return;
-    }
-    bb::cascades::Image img = makeCallImageFromRgbx(rgbx, width, height);
-    if (!img.isNull()) {
-        m_remoteVideoImage = img;
-        m_hasRemoteVideo = true;
-        emit remoteVideoChanged();
-    }
-}
-
-void Backend::onLocalVideoFrameReady()
-{
-    if (!m_callVideo || !m_callCameraEnabled) {
-        return;
-    }
-    QByteArray rgbx;
-    int width = 0;
-    int height = 0;
-    if (!m_callVideo->takeLatestLocalFrame(rgbx, width, height)) {
-        return;
-    }
-    bb::cascades::Image img = makeCallImageFromRgbx(rgbx, width, height);
-    if (!img.isNull()) {
-        m_localVideoImage = img;
-        m_hasLocalVideo = true;
-        emit localVideoChanged();
-    }
-}
-
-void Backend::switchCallCamera()
-{
-    if (m_callVideo) {
-        m_callVideo->switchCamera();
-    }
-}
-
-void Backend::toggleMute()
-{
-    m_callMuted = !m_callMuted;
-    m_callAudio->setMuted(m_callMuted);
-    emit callChanged();
-    QVariantMap body;
-    body.insert("audio_enabled", !m_callMuted);
-    QNetworkReply *reply = postJson("/call/media", body);
-    connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
-}
-
-void Backend::toggleCamera()
-{
-    m_callCameraEnabled = !m_callCameraEnabled;
-    if (m_callVideo) {
-        m_callVideo->setCameraEnabled(m_callCameraEnabled);
-    }
-    if (!m_callCameraEnabled && (m_hasLocalVideo || !m_localVideoImage.isNull())) {
-        m_hasLocalVideo = false;
-        m_localVideoImage = bb::cascades::Image();
-        emit localVideoChanged();
-    }
-    emit callChanged();
-    QVariantMap body;
-    body.insert("video_enabled", m_callCameraEnabled);
-    QNetworkReply *reply = postJson("/call/media", body);
-    connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
-}
-
-void Backend::upgradeToVideoCall()
-{
-    if (m_callState != "connected" || m_callType == "video") {
-        return;
-    }
-    m_callType = "video";
-    m_callCameraEnabled = true;
-    emit callChanged();
-    if (m_callVideo && !m_callVideo->isRunning()) {
-        m_callVideo->startVideo("127.0.0.1", 18080);
-    }
-    QVariantMap body;
-    body.insert("video_enabled", true);
-    QNetworkReply *reply = postJson("/call/media", body);
-    connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
-}
-
-void Backend::toggleSpeaker()
-{
-    m_callSpeaker = !m_callSpeaker;
-    m_callAudio->setSpeaker(m_callSpeaker);
-    emit callChanged();
-}
-
-void Backend::onHangupCallFinished()
-{
-    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
-    if (reply) {
-        reply->deleteLater();
-    }
 }
 
 void Backend::pollEvents()
@@ -2640,6 +4397,8 @@ void Backend::onEventsFinished()
         m_sinceSeq = seq;
     }
 
+    bool threadsDirty = false;
+    bool needRefreshThreads = false;
     QVariantList evts = payload.value("events").toList();
     for (int i = 0; i < evts.size(); ++i) {
         QVariantMap ev = evts.at(i).toMap();
@@ -2647,7 +4406,37 @@ void Backend::onEventsFinished()
         if (type == "status" && ev.contains("status")) {
             applyStatusMap(ev.value("status").toMap());
         } else if (type == "thread_update" && ev.contains("thread")) {
-            upsertThreadMap(ev.value("thread").toMap());
+            upsertThreadMap(ev.value("thread").toMap(), true);
+            threadsDirty = true;
+        } else if (type == "thread_deleted") {
+            const QString tid = QString::number(ev.value("thread_id").toLongLong());
+            if (!tid.isEmpty()) {
+                for (int k = m_allThreads.size() - 1; k >= 0; --k) {
+                    if (m_allThreads.at(k).toMap().value("id").toString() == tid) {
+                        m_allThreads.removeAt(k);
+                    }
+                }
+                if (m_hub) {
+                    m_hub->removeThreadItem(tid);
+                }
+                if (tid == m_activeThreadId) {
+                    closeThread();
+                }
+                threadsDirty = true;
+            }
+        } else if (type == "message_deleted" && ev.contains("message")) {
+            const QVariantMap msg = ev.value("message").toMap();
+            const QString tid = QString::number(ev.value("thread_id").toLongLong());
+            const QString mid = msg.value("id").toString();
+            if (tid == m_activeThreadId && !mid.isEmpty()) {
+                for (int k = m_rawMessages.size() - 1; k >= 0; --k) {
+                    if (m_rawMessages.at(k).value("id").toString() == mid) {
+                        m_rawMessages.removeAt(k);
+                    }
+                }
+                m_messageIds.remove(mid);
+                rebuildMessagesModel();
+            }
         } else if (type == "message" && ev.contains("message")) {
             QVariantMap msg = ev.value("message").toMap();
             QString tid = QString::number(msg.value("thread_id").toLongLong());
@@ -2665,7 +4454,7 @@ void Backend::onEventsFinished()
             if (shouldNotify) {
                 postMessageNotification(tid, msg);
             }
-            refreshThreads();
+            needRefreshThreads = true;
         } else if (type == "typing" && ev.contains("typing")) {
             QVariantMap tp = ev.value("typing").toMap();
             QString tid = QString::number(tp.value("thread_id").toLongLong());
@@ -2716,8 +4505,14 @@ void Backend::onEventsFinished()
                     m_callType = "voice";
                 }
                 emit callChanged();
-                if (st == "ringing" && !m_appFullscreen && !headlessActive) {
-                    showIncomingCallDialog(m_callCallerName, m_callType);
+                if (st == "ringing") {
+                    if (m_appFullscreen) {
+                        m_callAudio->startTone(true);
+                    } else if (!headlessActive) {
+                        showIncomingCallDialog(m_callCallerName, m_callType);
+                    }
+                } else {
+                    m_callAudio->startTone(false);
                 }
             } else if (st == "connected") {
                 dismissIncomingCallDialog();
@@ -2731,7 +4526,7 @@ void Backend::onEventsFinished()
                     m_callSeconds = 0;
                     m_callDurationTimer->start();
                     emit callChanged();
-                    if (!m_callAudio->isRunning()) {
+                    if (!m_callAudio->isCallAudioRunning()) {
                         m_callAudio->startPlayback("127.0.0.1", 18080);
                     }
                     if (m_callType == "video" && !m_callVideo->isRunning()) {
@@ -2741,6 +4536,12 @@ void Backend::onEventsFinished()
                     emit callChanged();
                     if (!m_callVideo->isRunning()) {
                         m_callVideo->startVideo("127.0.0.1", 18080);
+                    }
+                    if (m_callCameraEnabled) {
+                        QVariantMap body;
+                        body.insert("video_enabled", true);
+                        QNetworkReply *mediaReply = postJson("/call/media", body);
+                        connect(mediaReply, SIGNAL(finished()), mediaReply, SLOT(deleteLater()));
                     }
                 }
             } else if (st == "dismissed" || st == "ended") {
@@ -2760,13 +4561,42 @@ void Backend::onEventsFinished()
                 m_callType.clear();
                 emit callChanged();
             }
+        } else if (type == "update" && ev.contains("update")) {
+            QVariantMap u = ev.value("update").toMap();
+            QString st = u.value("state").toString();
+            if (st == "downloading") {
+                m_updateDownloading = true;
+                m_updateProgress = u.value("percent").toInt();
+                m_updateStatusText = QString("%1 %2%").arg(trKey("updateDownloading")).arg(m_updateProgress);
+            } else if (st == "done") {
+                m_updateDownloading = false;
+                m_updateProgress = 100;
+                m_updateDownloadedPath = u.value("downloaded_path").toString();
+                m_updateStatusText = trKey("updateSaved") + ": " + m_updateDownloadedPath;
+                emit toast(trKey("updateSaved"));
+            } else if (st == "error") {
+                m_updateDownloading = false;
+                QString uErr = u.value("error").toString();
+                if (!uErr.isEmpty()) {
+                    m_updateStatusText = uErr;
+                    emit toast(uErr);
+                }
+            }
+            emit updateChanged();
         }
+    }
+
+    if (threadsDirty) {
+        scheduleThreadsModelRebuild();
+    }
+    if (needRefreshThreads) {
+        refreshThreads();
     }
 
     QTimer::singleShot(50, this, SLOT(pollEvents()));
 }
 
-void Backend::upsertThreadMap(const QVariantMap &rawThread)
+void Backend::upsertThreadMap(const QVariantMap &rawThread, bool deferRebuild)
 {
     QVariantMap norm = normalizeThread(rawThread);
     QString id = norm.value("id").toString();
@@ -2827,11 +4657,66 @@ void Backend::upsertThreadMap(const QVariantMap &rawThread)
             m_activeThreadLastActiveMs = newLastActive;
             activeChanged = true;
         }
+        const bool newIsReq = norm.value("is_request").toBool();
+        if (newIsReq != m_activeThreadIsRequest) {
+            m_activeThreadIsRequest = newIsReq;
+            activeChanged = true;
+        }
+        const QString newPinId = norm.value("pinned_message_id").toString();
+        const QString newPinText = norm.value("pinned_message_text").toString();
+        const QString newPinSender = norm.value("pinned_message_sender").toString();
+        if (newPinId != m_activeThreadPinnedId || newPinText != m_activeThreadPinnedText || newPinSender != m_activeThreadPinnedSender) {
+            m_activeThreadPinnedId = newPinId;
+            m_activeThreadPinnedText = newPinText;
+            m_activeThreadPinnedSender = newPinSender;
+            activeChanged = true;
+        }
+        const QString newEmoji = norm.value("custom_emoji").toString();
+        const qint64 newTheme = norm.value("theme_fbid").toLongLong();
+        const qint64 newDisappear = norm.value("disappearing_ttl").toLongLong();
+        const QString newInvite = norm.value("invite_link").toString();
+        if (newEmoji != m_activeThreadCustomEmoji || newTheme != m_activeThreadThemeFbid
+            || newDisappear != m_activeThreadDisappearingTtl || newInvite != m_activeThreadInviteLink) {
+            m_activeThreadCustomEmoji = newEmoji;
+            m_activeThreadThemeFbid = newTheme;
+            m_activeThreadDisappearingTtl = newDisappear;
+            m_activeThreadInviteLink = newInvite;
+            activeChanged = true;
+        }
+        const qint64 newReadWm = norm.value("read_watermark_ms").toLongLong();
+        const qint64 newDelivWm = norm.value("delivered_watermark_ms").toLongLong();
+        bool receiptChanged = false;
+        if (newReadWm > m_activeThreadReadWatermarkMs) {
+            m_activeThreadReadWatermarkMs = newReadWm;
+            receiptChanged = true;
+        }
+        if (newDelivWm > m_activeThreadDeliveredWatermarkMs) {
+            m_activeThreadDeliveredWatermarkMs = newDelivWm;
+            receiptChanged = true;
+        }
+        if (receiptChanged) {
+            rebuildMessagesModel();
+        }
         if (activeChanged) {
             emit activeThreadChanged();
         }
     }
-    rebuildThreadsModel();
+    {
+        const qint64 muteExp = norm.value("mute_expire_ms").toLongLong();
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if ((muteExp == -1 || muteExp > nowMs) && !m_mutedThreads.contains(id)) {
+            m_mutedThreads.insert(id);
+            QSettings settings("Nhatu3rn", "Messenger10");
+            settings.setValue("ui/mutedThreads", QStringList(m_mutedThreads.toList()));
+            settings.sync();
+            if (id == m_activeThreadId) {
+                emit activeThreadChanged();
+            }
+        }
+    }
+    if (!deferRebuild) {
+        scheduleThreadsModelRebuild();
+    }
 }
 
 static QString formatDateHeader(const QDate &d)
@@ -2877,6 +4762,7 @@ bool Backend::insertOrUpdateRawMessage(const QVariantMap &rawMsg)
                     || (norm.value("poll_options") != cur.value("poll_options"))
                     || (norm.value("suggestions") != cur.value("suggestions"))
                     || (norm.value("sender_name").toString() != cur.value("sender_name").toString())
+                    || (norm.value("audio_duration_ms").toLongLong() != cur.value("audio_duration_ms").toLongLong())
                     || (norm.value("text").toString() != cur.value("text").toString());
                 if (changed) {
                     m_rawMessages.replace(i, norm);
@@ -2905,6 +4791,7 @@ void Backend::rebuildMessagesModel()
     static const int kVisibleSystemRun = 3;
     QVariantList rows;
     int n = m_rawMessages.size();
+    bool receiptAssigned = false;
     for (int i = 0; i < n; ++i) {
         QVariantMap item = m_rawMessages.at(i);
         qint64 ts = item.value("timestamp_ms").toLongLong();
@@ -2993,6 +4880,44 @@ void Backend::rebuildMessagesModel()
         } else {
             item.insert("row_type", "msg");
             item.insert("show_time", !groupedBelow);
+            if (!receiptAssigned && item.value("is_self").toBool() && kind != "call" && kind != "unsent" && !item.value("send_failed").toBool()) {
+                receiptAssigned = true;
+                QString rStatus = trKey("receiptSent");
+                if (ts > 0 && m_activeThreadReadWatermarkMs >= ts) {
+                    rStatus = trKey("receiptSeen");
+                    if (m_activeThreadIsGroup && !m_activeThreadParticipants.isEmpty()) {
+                        QStringList seenNames;
+                        for (int pi = 0; pi < m_activeThreadParticipants.size(); ++pi) {
+                            const QVariantMap pm = m_activeThreadParticipants.at(pi).toMap();
+                            if (!pm.value("is_self").toBool() && pm.value("read_ms").toLongLong() >= ts) {
+                                QString nm = pm.value("nickname").toString().trimmed();
+                                if (nm.isEmpty()) {
+                                    nm = pm.value("name").toString().trimmed();
+                                }
+                                const int sp = nm.indexOf(' ');
+                                if (sp > 0) {
+                                    nm = nm.left(sp);
+                                }
+                                if (!nm.isEmpty()) {
+                                    seenNames.append(nm);
+                                }
+                            }
+                        }
+                        if (!seenNames.isEmpty()) {
+                            if (seenNames.size() > 2) {
+                                rStatus += QString(" · %1, %2 +%3").arg(seenNames.at(0), seenNames.at(1)).arg(seenNames.size() - 2);
+                            } else {
+                                rStatus += QString(" · ") + seenNames.join(", ");
+                            }
+                        }
+                    }
+                } else if (ts > 0 && m_activeThreadDeliveredWatermarkMs >= ts) {
+                    rStatus = trKey("receiptDelivered");
+                }
+                item.insert("receipt_status", rStatus);
+            } else {
+                item.insert("receipt_status", QString());
+            }
         }
         item.insert("grouped_above", groupedAbove);
         item.insert("grouped_below", groupedBelow);
@@ -3090,7 +5015,16 @@ QVariantMap Backend::normalizeThread(const QVariantMap &raw) const
     out.insert("name", name);
     out.insert("initials", threadInitials(name));
     out.insert("avatar_bg", threadColorHex(rawId));
-    out.insert("snippet", raw.value("snippet").toString());
+    {
+        QString snip = raw.value("snippet").toString();
+        const QString lowerSnip = snip.trimmed().toLower();
+        if (lowerSnip.startsWith("[file] voice_note") || lowerSnip.startsWith("[file] audio.")) {
+            snip = QString::fromUtf8("\xF0\x9F\x8E\xA4 ") + trKey("voiceMessage");
+        } else if (snip.startsWith(QString::fromUtf8("\xF0\x9F\x8E\xA4 Voice message"))) {
+            snip = QString::fromUtf8("\xF0\x9F\x8E\xA4 ") + trKey("voiceMessage") + snip.mid(QString::fromUtf8("\xF0\x9F\x8E\xA4 Voice message").length());
+        }
+        out.insert("snippet", snip);
+    }
     out.insert("unread_count", unread);
     out.insert("unread_label", unread > 99 ? QString("99+") : (unread > 0 ? QString::number(unread) : QString()));
     qint64 tt = raw.value("thread_type").toLongLong();
@@ -3099,6 +5033,20 @@ QVariantMap Backend::normalizeThread(const QVariantMap &raw) const
     out.insert("online", raw.value("online").toBool());
     out.insert("last_active_ms", raw.value("last_active_ms").toLongLong());
     out.insert("is_one_to_one", oneToOne);
+    const QString folder = raw.value("folder").toString().trimmed().toLower();
+    const bool isRequest = (folder == "pending" || folder == "other" || folder == "spam");
+    out.insert("folder", folder);
+    out.insert("is_request", isRequest);
+    out.insert("mute_expire_ms", raw.value("mute_expire_ms").toLongLong());
+    out.insert("pinned_message_id", raw.value("pinned_message_id").toString());
+    out.insert("pinned_message_text", raw.value("pinned_message_text").toString());
+    out.insert("pinned_message_sender", raw.value("pinned_message_sender").toString());
+    out.insert("read_watermark_ms", raw.value("read_watermark_ms").toLongLong());
+    out.insert("delivered_watermark_ms", raw.value("delivered_watermark_ms").toLongLong());
+    out.insert("custom_emoji", raw.value("custom_emoji").toString());
+    out.insert("theme_fbid", raw.value("theme_fbid").toLongLong());
+    out.insert("disappearing_ttl", raw.value("disappearing_ttl").toLongLong());
+    out.insert("invite_link", raw.value("invite_link").toString());
     out.insert("avatar_url", toFileUri(raw.value("avatar_path").toString()));
     out.insert("last_activity_ms", ts);
     out.insert("timeLabel", formatTimestamp(ts, true));
@@ -3150,6 +5098,56 @@ static QString formatReactions(const QVariantMap &reactionsMap)
         }
     }
     return parts.join("  ");
+}
+
+static qint64 probeOggOpusDurationMs(const QString &filePath, qint64 fallbackBytes)
+{
+    QString local = filePath.trimmed();
+    if (local.startsWith("file://")) {
+        local = local.mid(7);
+    }
+    if (!local.isEmpty()) {
+        QFile f(local);
+        if (f.open(QIODevice::ReadOnly)) {
+            const qint64 sz = f.size();
+            if (fallbackBytes <= 0 && sz > 0) {
+                fallbackBytes = sz;
+            }
+            const qint64 tailLen = qMin<qint64>(sz, 8192);
+            if (tailLen >= 27 && f.seek(sz - tailLen)) {
+                const QByteArray tail = f.read(tailLen);
+                const unsigned char *b = reinterpret_cast<const unsigned char *>(tail.constData());
+                const int n = tail.size();
+                for (int i = n - 27; i >= 0; --i) {
+                    if (b[i] == 'O' && b[i + 1] == 'g' && b[i + 2] == 'g' && b[i + 3] == 'S') {
+                        quint64 gran = 0;
+                        for (int k = 7; k >= 0; --k) {
+                            gran = (gran << 8) | static_cast<quint64>(b[i + 6 + k]);
+                        }
+                        if (gran > 0 && gran != Q_UINT64_C(0xFFFFFFFFFFFFFFFF)) {
+                            // Opus RFC 7845 always counts granules at 48 kHz (48 samples/ms).
+                            return qMax<qint64>(1000, static_cast<qint64>(gran / 48ULL));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (fallbackBytes > 0) {
+        return qMax<qint64>(1000, (fallbackBytes * 1000) / 3400);
+    }
+    return 0;
+}
+
+static QString formatAudioDurationLabel(qint64 ms)
+{
+    if (ms <= 0) {
+        return QString("0:00");
+    }
+    const int totalSec = qMax(1, static_cast<int>((ms + 500) / 1000));
+    const int mins = totalSec / 60;
+    const int secs = totalSec % 60;
+    return QString("%1:%2").arg(mins).arg(secs, 2, 10, QLatin1Char('0'));
 }
 
 static QString formatFileSize(qint64 bytes)
@@ -3318,6 +5316,19 @@ QVariantMap Backend::normalizeMessage(const QVariantMap &raw) const
         || lowerPath.endsWith(".mp4") || lowerPath.endsWith(".mov")
         || lowerPath.endsWith(".m4v") || lowerPath.endsWith(".3gp")
         || lowerPath.endsWith(".webm") || lowerPath.endsWith(".mkv");
+    const bool isAudio = !isVideo && (kindVal == "audio" || kindVal == "voice"
+        || fileMimeVal.startsWith("audio/", Qt::CaseInsensitive)
+        || lowerName.startsWith("voice_note") || lowerName.startsWith("voicenote")
+        || lowerName.endsWith(".ogg") || lowerName.endsWith(".opus")
+        || lowerName.endsWith(".m4a") || lowerName.endsWith(".mp3")
+        || lowerName.endsWith(".wav") || lowerName.endsWith(".aac")
+        || lowerPath.endsWith(".ogg") || lowerPath.endsWith(".opus")
+        || lowerPath.endsWith(".m4a") || lowerPath.endsWith(".mp3")
+        || lowerPath.endsWith(".wav") || lowerPath.endsWith(".aac"));
+    qint64 audioDurMs = raw.value("audio_duration_ms").toLongLong();
+    if (isAudio && audioDurMs <= 0 && (!filePathVal.isEmpty() || fileSize > 0)) {
+        audioDurMs = probeOggOpusDurationMs(filePathVal, fileSize);
+    }
     const bool photoOnly = !imgPath.isEmpty()
         && !isVideo
         && textVal.trimmed().isEmpty()
@@ -3375,6 +5386,9 @@ QVariantMap Backend::normalizeMessage(const QVariantMap &raw) const
     out.insert("file_mime", fileMimeVal);
     out.insert("file_path", filePathVal);
     out.insert("is_video", isVideo);
+    out.insert("is_audio", isAudio);
+    out.insert("audio_duration_ms", audioDurMs);
+    out.insert("audio_duration_label", formatAudioDurationLabel(audioDurMs));
     out.insert("image_url", toFileUri(imgPath));
     out.insert("image_w", imgW);
     out.insert("image_h", imgH);
@@ -3387,10 +5401,47 @@ QVariantMap Backend::normalizeMessage(const QVariantMap &raw) const
     out.insert("reply_to_sender", raw.value("reply_to_sender").toString());
     out.insert("reply_to_text", replyVal);
     out.insert("suggestions", raw.value("suggestions").toList());
-    out.insert("reactionsText", formatReactions(raw.value("reactions").toMap()));
+    const QVariantMap reactMap = raw.value("reactions").toMap();
+    out.insert("reactions_map", reactMap);
+    out.insert("reactionsText", formatReactions(reactMap));
+    {
+        QStringList distinctOrder;
+        int totalReactCount = 0;
+        for (QVariantMap::const_iterator it = reactMap.constBegin(); it != reactMap.constEnd(); ++it) {
+            const QString em = it.value().toString().trimmed();
+            if (em.isEmpty()) {
+                continue;
+            }
+            ++totalReactCount;
+            if (!distinctOrder.contains(em)) {
+                distinctOrder.append(em);
+            }
+        }
+        QStringList imgUrls;
+        QStringList fallbackGlyphs;
+        for (int ri = 0; ri < distinctOrder.size(); ++ri) {
+            if (imgUrls.size() < 3) {
+                const QString assetUrl = resolveEmojiAssetUrl(distinctOrder.at(ri));
+                if (!assetUrl.isEmpty()) {
+                    imgUrls.append(assetUrl);
+                    continue;
+                }
+            }
+            if (fallbackGlyphs.size() < 2) {
+                fallbackGlyphs.append(distinctOrder.at(ri));
+            }
+        }
+        out.insert("react_img_1", imgUrls.size() > 0 ? imgUrls.at(0) : QString());
+        out.insert("react_img_2", imgUrls.size() > 1 ? imgUrls.at(1) : QString());
+        out.insert("react_img_3", imgUrls.size() > 2 ? imgUrls.at(2) : QString());
+        out.insert("react_fallback", fallbackGlyphs.join(" "));
+        out.insert("react_count", totalReactCount);
+    }
+    const bool sendFailed = raw.value("send_failed").toBool();
     out.insert("is_self", raw.value("is_self").toBool());
+    out.insert("send_failed", sendFailed);
     out.insert("timestamp_ms", ts);
-    out.insert("timeLabel", formatTimestamp(ts, false));
+    out.insert("timeLabel", sendFailed ? trKey("failedTapRetry") : formatTimestamp(ts, false));
     return out;
 }
 
@@ -3598,6 +5649,9 @@ void Backend::postMessageNotification(const QString &threadId, const QVariantMap
     if (threadId.isEmpty() || m_mutedThreads.contains(threadId)) {
         return;
     }
+    if (m_appFullscreen && threadId == m_activeThreadId) {
+        return;
+    }
     QVariantMap thread = findThreadById(threadId);
     QString title = thread.value("name").toString().trimmed();
     QString sender = msg.value("sender_name").toString().trimmed();
@@ -3628,8 +5682,10 @@ void Backend::postMessageNotification(const QString &threadId, const QVariantMap
     }
 
     const qint64 ts = msg.value("timestamp_ms").toLongLong();
-    if (m_hub && m_hub->upsertThreadItem(threadId, title, body, ts, true)) {
-        return;
+    const bool hubOk = (m_hub && m_hub->upsertThreadItem(threadId, title, body, ts, false));
+
+    if (!hubOk) {
+        qWarning() << "[Hub] upsertThreadItem failed for" << threadId << "- falling back to system Notification";
     }
 
     bb::system::InvokeRequest req;
@@ -3639,10 +5695,84 @@ void Backend::postMessageNotification(const QString &threadId, const QVariantMap
     req.setData(threadId.toUtf8());
 
     bb::platform::Notification notif(notifKeyForThread(threadId));
+    if (hubOk) {
+        notif.setType(bb::platform::NotificationType::HubOff);
+        notif.setIconUrl(QUrl::fromLocalFile(HubIntegration::publicAssetPath() + QLatin1String("ic_hub_in_unread_logo.png")));
+    }
     notif.setTitle(title);
     notif.setBody(body);
     notif.setInvokeRequest(req);
     notif.notify();
+}
+
+void Backend::openMessagePopup()
+{
+    const QString tid = m_messagePopupThreadId;
+    QString title = m_messagePopupTitle;
+    dismissMessagePopup();
+    if (tid.isEmpty()) {
+        return;
+    }
+    const QVariantMap th = findThreadById(tid);
+    const bool enc = th.value("encrypted").toBool();
+    const QString tname = th.value("name").toString().trimmed();
+    if (!tname.isEmpty()) {
+        title = tname;
+    }
+    emit openThreadRequested(tid, title, enc);
+}
+
+void Backend::dismissMessagePopup()
+{
+    m_messagePopupTimer->stop();
+    if (!m_messagePopupVisible && m_messagePopupThreadId.isEmpty()) {
+        return;
+    }
+    m_messagePopupVisible = false;
+    m_messagePopupThreadId.clear();
+    m_messagePopupTitle.clear();
+    m_messagePopupBody.clear();
+    emit messagePopupChanged();
+}
+
+void Backend::onMessagePopupTimeout()
+{
+    dismissMessagePopup();
+}
+
+void Backend::pauseMessagePopupTimer()
+{
+    m_messagePopupTimer->stop();
+}
+
+void Backend::sendQuickReply(const QString &threadId, const QString &text)
+{
+    const QString tid = threadId.trimmed();
+    const QString trimmed = text.trimmed();
+    if (tid.isEmpty() || trimmed.isEmpty() || !m_loggedIn) {
+        return;
+    }
+    QVariantMap body;
+    body.insert("text", trimmed);
+    QNetworkReply *reply = postJson("/threads/" + tid + "/send", body);
+    connect(reply, SIGNAL(finished()), this, SLOT(onQuickReplyFinished()));
+    dismissMessagePopup();
+}
+
+void Backend::onQuickReplyFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    QString err;
+    QVariant v = parseJsonReply(reply, &err);
+    if (!v.isValid() || v.type() != QVariant::Map) {
+        emit toast(trKey("toastSendFailed"));
+        return;
+    }
+    emit toast(trKey("receiptSent"));
 }
 
 void Backend::clearThreadNotification(const QString &threadId)
@@ -3656,71 +5786,6 @@ void Backend::clearThreadNotification(const QString &threadId)
     const QString key = notifKeyForThread(threadId);
     bb::platform::Notification::clearEffects(key);
     bb::platform::Notification::deleteFromInbox(key);
-}
-
-void Backend::dismissIncomingCallDialog()
-{
-    if (!m_callNotifDialog) {
-        m_callNotifAcceptBtn = 0;
-        m_callNotifDeclineBtn = 0;
-        return;
-    }
-    bb::platform::NotificationDialog *dlg = m_callNotifDialog;
-    m_callNotifDialog = 0;
-    m_callNotifAcceptBtn = 0;
-    m_callNotifDeclineBtn = 0;
-    dlg->disconnect(this);
-    dlg->cancel();
-    dlg->deleteLater();
-}
-
-void Backend::showIncomingCallDialog(const QString &callerName, const QString &callType)
-{
-    dismissIncomingCallDialog();
-    m_callNotifDialog = new bb::platform::NotificationDialog(this);
-    m_callNotifDialog->setTitle(callType == "video"
-        ? QString("Incoming video call \u2014 MessengerX")
-        : QString("Incoming voice call \u2014 MessengerX"));
-    m_callNotifDialog->setBody(callerName.trimmed().isEmpty() ? QString("Messenger call") : callerName.trimmed());
-    m_callNotifDialog->setRepeat(true);
-
-    m_callNotifAcceptBtn = new bb::system::SystemUiButton("Answer");
-    m_callNotifDeclineBtn = new bb::system::SystemUiButton("Decline");
-
-    bb::system::InvokeRequest acceptReq;
-    acceptReq.setTarget("com.NhatLee.MessengerX");
-    acceptReq.setAction("bb.action.OPEN");
-    acceptReq.setMimeType("text/plain");
-    acceptReq.setData(QByteArray("call_accept"));
-
-    m_callNotifDialog->appendButton(m_callNotifAcceptBtn, acceptReq);
-    m_callNotifDialog->appendButton(m_callNotifDeclineBtn);
-
-    connect(m_callNotifDialog, SIGNAL(finished(bb::platform::NotificationResult::Type)),
-            this, SLOT(onIncomingCallDialogFinished(bb::platform::NotificationResult::Type)));
-    m_callNotifDialog->show();
-}
-
-void Backend::onIncomingCallDialogFinished(bb::platform::NotificationResult::Type result)
-{
-    if (!m_callNotifDialog) {
-        return;
-    }
-    bb::system::SystemUiButton *sel = m_callNotifDialog->buttonSelection();
-    bool wasAccept = (m_callNotifAcceptBtn && sel == m_callNotifAcceptBtn);
-    bool wasDecline = (m_callNotifDeclineBtn && sel == m_callNotifDeclineBtn);
-    dismissIncomingCallDialog();
-
-    if (result == bb::platform::NotificationResult::Error) {
-        return;
-    }
-    if (wasDecline && m_callState == "ringing") {
-        hangupCall();
-        return;
-    }
-    if (wasAccept && m_callState == "ringing") {
-        acceptCall();
-    }
 }
 
 void Backend::acquireUiForegroundLock()
@@ -3816,6 +5881,13 @@ void Backend::onAppFullscreen()
     if (!m_daemonReady && !isHeadlessRunning()) {
         invokeHeadlessStart();
     }
+    if (m_daemonReady && m_loggedIn && !m_connected && m_lastError.isEmpty()) {
+        QNetworkReply *reply = postJson("/reconnect", QVariantMap());
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    }
+    if (m_callState == "ringing" && m_callAudio) {
+        m_callAudio->startTone(true);
+    }
     if (!m_activeThreadId.isEmpty()) {
         clearThreadNotification(m_activeThreadId);
     }
@@ -3825,6 +5897,9 @@ void Backend::onAppBackgrounded()
 {
     m_appFullscreen = false;
     releaseUiForegroundLock();
+    if (m_callState == "ringing" && m_callAudio) {
+        m_callAudio->stopPlayback();
+    }
 }
 
 void Backend::tryOpenPendingThread()
@@ -3887,6 +5962,9 @@ void Backend::onInvoked(const bb::system::InvokeRequest &req)
     }
     if (action == "bb.action.OPEN" || action == "bb.action.VIEW") {
         const QString tid = extractThreadIdFromInvoke(req);
+        if (tid == QLatin1String("call_open")) {
+            return;
+        }
         if (tid == QLatin1String("call_accept")) {
             if (m_daemonReady) {
                 if (m_callState.isEmpty() || m_callState == "ringing") {
@@ -3974,237 +6052,6 @@ void Backend::sendPendingShareToActiveThread()
     } else if (!text.isEmpty()) {
         sendMessage(text);
     }
-}
-
-void Backend::startVoiceRecord()
-{
-    if (m_activeThreadId.isEmpty() || !m_connected || m_voiceRecording) {
-        return;
-    }
-    if (!m_callState.isEmpty()) {
-        emit toast(trKey("toastFinishCallFirst"));
-        return;
-    }
-    m_voiceFilePath = QDir::tempPath() + "/m10_voice_" + QString::number(QDateTime::currentMSecsSinceEpoch()) + ".ogg";
-    m_voiceSeconds = 0;
-    m_voiceRecording = true;
-    m_voiceRecorder->startRecording(m_voiceFilePath);
-    m_voiceTimer->start();
-    emit voiceChanged();
-}
-
-void Backend::stopAndSendVoice()
-{
-    if (!m_voiceRecording) {
-        return;
-    }
-    m_voiceRecording = false;
-    m_voiceTimer->stop();
-    m_voiceRecorder->stopRecording();
-    emit voiceChanged();
-
-    const QString recErr = m_voiceRecorder->lastError();
-    const int durMs = m_voiceRecorder->durationMs();
-    const QString path = m_voiceFilePath;
-    m_voiceFilePath.clear();
-
-    if (!recErr.isEmpty()) {
-        if (!path.isEmpty()) {
-            QFile::remove(path);
-        }
-        emit toast(recErr);
-        return;
-    }
-    QFileInfo fi(path);
-    if (durMs < 300 || !fi.exists() || fi.size() <= 0) {
-        if (!path.isEmpty()) {
-            QFile::remove(path);
-        }
-        emit toast(trKey("toastVoiceTooShort"));
-        return;
-    }
-    if (m_activeThreadId.isEmpty()) {
-        QFile::remove(path);
-        return;
-    }
-
-    m_voiceLastSentPath = path;
-    setBusy(true);
-    m_chatError.clear();
-    emit activeThreadChanged();
-    QVariantMap body;
-    body.insert("path", path);
-    body.insert("is_voice", true);
-    body.insert("duration_ms", durMs);
-    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/send-media", body);
-    connect(reply, SIGNAL(finished()), this, SLOT(onSendMediaFinished()));
-}
-
-void Backend::cancelVoiceRecord()
-{
-    if (!m_voiceRecording && m_voiceFilePath.isEmpty()) {
-        return;
-    }
-    m_voiceRecording = false;
-    m_voiceTimer->stop();
-    if (m_voiceRecorder) {
-        m_voiceRecorder->stopRecording();
-    }
-    if (!m_voiceFilePath.isEmpty()) {
-        QFile::remove(m_voiceFilePath);
-        m_voiceFilePath.clear();
-    }
-    m_voiceSeconds = 0;
-    emit voiceChanged();
-}
-
-void Backend::onVoiceTick()
-{
-    if (m_voiceRecording) {
-        ++m_voiceSeconds;
-        emit voiceChanged();
-    }
-}
-
-class BpsGeoLocator : public QObject, public bb::AbstractBpsEventHandler
-{
-public:
-    explicit BpsGeoLocator(Backend *owner)
-        : QObject(owner), m_owner(owner), m_active(false) {}
-
-    virtual ~BpsGeoLocator() {
-        stop();
-    }
-
-    bool start() {
-        if (m_active) {
-            return true;
-        }
-        geolocation_set_period(1);
-        geolocation_set_last_known(true);
-        if (geolocation_request_events(0) != BPS_SUCCESS) {
-            return false;
-        }
-        subscribe(geolocation_get_domain());
-        m_active = true;
-        return true;
-    }
-
-    void stop() {
-        if (!m_active) {
-            return;
-        }
-        unsubscribe(geolocation_get_domain());
-        geolocation_stop_events(0);
-        m_active = false;
-    }
-
-    virtual void event(bps_event_t *event) {
-        if (!m_active || !event || !m_owner) {
-            return;
-        }
-        if (bps_event_get_domain(event) != geolocation_get_domain()) {
-            return;
-        }
-        const int code = bps_event_get_code(event);
-        if (code == GEOLOCATION_INFO) {
-            if (geolocation_event_is_latitude_valid(event) && geolocation_event_is_longitude_valid(event)) {
-                const double lat = geolocation_event_get_latitude(event);
-                const double lon = geolocation_event_get_longitude(event);
-                stop();
-                m_owner->onGeoFix(lat, lon);
-            }
-        } else if (code == GEOLOCATION_ERROR) {
-            stop();
-            m_owner->onGeoError("Location service error");
-        }
-    }
-
-private:
-    Backend *m_owner;
-    bool m_active;
-};
-
-void Backend::captureCameraPhoto()
-{
-    if (!m_connected || m_activeThreadId.isEmpty()) {
-        return;
-    }
-    bb::system::InvokeRequest req;
-    req.setTarget("sys.camera.card");
-    req.setAction("bb.action.CAPTURE");
-    req.setData("photo");
-    m_waitingCameraPhoto = true;
-    m_invoke->invoke(req);
-}
-
-void Backend::onChildCardDone(const bb::system::CardDoneMessage &message)
-{
-    if (!m_waitingCameraPhoto) {
-        return;
-    }
-    QString path = message.data();
-    if (path.startsWith("file://")) {
-        path = path.mid(7);
-    }
-    const QString lower = path.toLower();
-    const bool isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png");
-    if (path.isEmpty() || !isImage || !QFile::exists(path)) {
-        if (message.reason() != "save") {
-            m_waitingCameraPhoto = false;
-        }
-        return;
-    }
-    m_waitingCameraPhoto = false;
-    sendMedia(path);
-}
-
-void Backend::sendCurrentLocation()
-{
-    if (!m_connected || m_activeThreadId.isEmpty()) {
-        return;
-    }
-    if (!m_geoLocator) {
-        m_geoLocator = new BpsGeoLocator(this);
-    }
-    if (!m_geoTimeout) {
-        m_geoTimeout = new QTimer(this);
-        m_geoTimeout->setSingleShot(true);
-        connect(m_geoTimeout, SIGNAL(timeout()), this, SLOT(onGeoTimeout()));
-    }
-    if (!m_geoLocator->start()) {
-        emit toast(trKey("toastLocationUnavailable"));
-        return;
-    }
-    emit toast(trKey("toastGettingLocation"));
-    m_geoTimeout->start(12000);
-}
-
-void Backend::onGeoFix(double lat, double lon)
-{
-    if (m_geoTimeout) {
-        m_geoTimeout->stop();
-    }
-    const QString url = QString::fromLatin1("https://maps.google.com/?q=%1,%2")
-                            .arg(lat, 0, 'f', 6)
-                            .arg(lon, 0, 'f', 6);
-    sendMessage(url);
-}
-
-void Backend::onGeoError(const QString &err)
-{
-    if (m_geoTimeout) {
-        m_geoTimeout->stop();
-    }
-    emit toast(err);
-}
-
-void Backend::onGeoTimeout()
-{
-    if (m_geoLocator) {
-        m_geoLocator->stop();
-    }
-    emit toast(trKey("toastGpsTimeout"));
 }
 
 QString Backend::formatTimestamp(qint64 ms, bool dateIfOlder) const

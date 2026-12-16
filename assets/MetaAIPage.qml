@@ -191,6 +191,31 @@ Page {
             }
             dataModel: backend.messagesModel
 
+            onTouch: {
+                if (event.isDown()) {
+                    aiComposer.loseFocus();
+                }
+            }
+
+            attachedObjects: [
+                ListScrollStateHandler {
+                    id: aiScrollHandler
+                    property bool userScrolled: false
+                    onScrollingChanged: {
+                        if (scrolling) {
+                            userScrolled = true;
+                        } else if (atEnd && userScrolled && backend.hasMoreHistory && !backend.busy) {
+                            backend.loadOlderMessages();
+                        }
+                    }
+                    onAtEndChanged: {
+                        if (atEnd && userScrolled && backend.hasMoreHistory && !backend.busy) {
+                            backend.loadOlderMessages();
+                        }
+                    }
+                }
+            ]
+
             function itemType(data, indexPath) {
                 if (data && data.row_type == "date") {
                     return "date";
@@ -307,7 +332,7 @@ Page {
 
                                 ImageView {
                                     visible: ListItemData.is_self
-                                    imageSource: "asset:///icons/bubble_out_glow.amd"
+                                    imageSource: "asset:///icons/msg_out_tail_glow.amd"
                                     loadEffect: ImageViewLoadEffect.None
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     verticalAlignment: VerticalAlignment.Fill
@@ -315,7 +340,7 @@ Page {
 
                                 ImageView {
                                     visible: !ListItemData.is_self
-                                    imageSource: "asset:///icons/bubble.amd"
+                                    imageSource: "asset:///icons/msg_in_tail.amd"
                                     filterColor: Color.create(backend.incomingBubbleBg)
                                     loadEffect: ImageViewLoadEffect.None
                                     horizontalAlignment: HorizontalAlignment.Fill
@@ -323,10 +348,10 @@ Page {
                                 }
 
                                 Container {
-                                    leftPadding: ui.du(1.4)
-                                    rightPadding: ui.du(1.4)
-                                    topPadding: ui.du(0.95)
-                                    bottomPadding: ui.du(0.9)
+                                    leftPadding: ui.du(1.35)
+                                    rightPadding: ui.du(1.35)
+                                    topPadding: ui.du(0.85)
+                                    bottomPadding: ui.du(0.85) + ui.px(16)
                                     layout: StackLayout {
                                         orientation: LayoutOrientation.TopToBottom
                                     }
@@ -336,9 +361,9 @@ Page {
                                                 ActionItem {
                                                     title: backend.i18n.copyText
                                                     imageSource: "asset:///icons/ic_copy.png"
-                                                    enabled: ListItemData.text && ListItemData.text.length > 0
+                                                    enabled: (ListItemData.text && ListItemData.text.length > 0) || (ListItemData.link_title && ListItemData.link_title.length > 0)
                                                     onTriggered: {
-                                                        aiRow.ListItem.view.copyText(ListItemData.text);
+                                                        aiRow.ListItem.view.copyText(ListItemData.text || ListItemData.link_title || "");
                                                     }
                                                 }
                                             ]
@@ -347,7 +372,7 @@ Page {
 
                                     Container {
                                         visible: ListItemData.image_url && ListItemData.image_url.length > 0
-                                        bottomPadding: (ListItemData.text && ListItemData.text.length > 0) ? ui.du(0.7) : 0
+                                        bottomPadding: ((ListItemData.text && ListItemData.text.length > 0) || (ListItemData.link_title && ListItemData.link_title.length > 0)) ? ui.du(0.7) : 0
                                         gestureHandlers: [
                                             TapHandler {
                                                 onTapped: {
@@ -365,11 +390,11 @@ Page {
                                     }
 
                                     Container {
-                                        visible: ListItemData.text && ListItemData.text.length > 0
+                                        visible: (ListItemData.text && ListItemData.text.length > 0) || (ListItemData.link_title && ListItemData.link_title.length > 0)
                                         horizontalAlignment: HorizontalAlignment.Fill
                                         Label {
                                             horizontalAlignment: HorizontalAlignment.Fill
-                                            text: ListItemData.text || ""
+                                            text: ListItemData.text || ListItemData.link_title || ""
                                             textFormat: TextFormat.Plain
                                             multiline: true
                                             topMargin: 0

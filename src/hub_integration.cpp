@@ -1,6 +1,9 @@
 #include "hub_integration.h"
 
 #include <bb/pim/unified/unified_data_source.h>
+#include <bb/platform/NotificationDefaultApplicationSettings>
+#include <bb/platform/NotificationPolicy>
+#include <bb/platform/NotificationPriorityPolicy>
 
 #include <QByteArray>
 #include <QDateTime>
@@ -190,13 +193,34 @@ private:
 
 } // namespace
 
+void HubIntegration::ensureNotificationDefaults()
+{
+    static bool s_applied = false;
+    if (s_applied) {
+        return;
+    }
+    s_applied = true;
+    bb::platform::NotificationDefaultApplicationSettings settings;
+    settings.setPreview(bb::platform::NotificationPriorityPolicy::Allow);
+    settings.setSound(bb::platform::NotificationPolicy::Allow);
+    settings.setVibrate(bb::platform::NotificationPolicy::Allow);
+    settings.setLed(bb::platform::NotificationPolicy::Allow);
+    settings.apply();
+}
+
 bool HubIntegration::init()
 {
+    return initInternal(false);
+}
+
+bool HubIntegration::initInternal(bool forceRegister)
+{
+    ensureNotificationDefaults();
     if (m_ready) {
         return true;
     }
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    if (m_initAttempted && (nowMs - m_lastInitAttemptMs) < 15000) {
+    if (!forceRegister && m_initAttempted && (nowMs - m_lastInitAttemptMs) < 15000) {
         return false;
     }
     m_initAttempted = true;
@@ -225,7 +249,7 @@ bool HubIntegration::init()
     QSettings settings("Nhatu3rn", "Messenger10");
     settings.sync();
     const int prevSchema = settings.value("hubSchemaVer", 0).toInt();
-    if (regStatus == UDS_REGISTRATION_EXISTS && prevSchema == HUB_SCHEMA_VERSION) {
+    if (!forceRegister && regStatus == UDS_REGISTRATION_EXISTS && prevSchema == HUB_SCHEMA_VERSION) {
         m_ready = true;
         qDebug() << "[Hub] reusing existing UDS account" << ACCOUNT_ID;
         return true;
@@ -290,23 +314,37 @@ bool HubIntegration::init()
     return true;
 }
 
-void HubIntegration::setAccountUnread(bool unread)
+static int submitAccountData(void *udsHandle, long long accountId, const char *invokeTarget, bool unread)
 {
-    if (!m_ready || m_accountUnread == unread) {
-        return;
-    }
     uds_account_data_t *account = uds_account_data_create();
-    uds_account_data_set_id(account, ACCOUNT_ID);
+    uds_account_data_set_id(account, accountId);
     uds_account_data_set_name(account, "MessengerX");
     uds_account_data_set_description(account, "Facebook Messenger");
     const char *accIcon = unread ? HUB_ICON_UNREAD_FILE : HUB_ICON_FILE;
     uds_account_data_set_icon(account, accIcon);
     uds_account_data_set_locked_icon(account, accIcon);
-    uds_account_data_set_target_name(account, HUB_INVOKE_TARGET);
+    uds_account_data_set_target_name(account, invokeTarget);
     uds_account_data_set_supports_compose(account, false);
     uds_account_data_set_type(account, UDS_ACCOUNT_TYPE_IM);
-    const int rc = uds_account_updated(m_udsHandle, account);
+    const int rc = uds_account_updated(udsHandle, account);
     uds_account_data_destroy(account);
+    return rc;
+}
+
+void HubIntegration::setAccountUnread(bool unread)
+{
+    if (!m_ready || m_accountUnread == unread) {
+        return;
+    }
+    int rc = submitAccountData(m_udsHandle, ACCOUNT_ID, HUB_INVOKE_TARGET, unread);
+    if (rc != UDS_SUCCESS) {
+        qWarning() << "[Hub] setAccountUnread failed rc=" << rc << "- reconnecting";
+        dropConnection();
+        m_initAttempted = false;
+        if (initInternal(false)) {
+            rc = submitAccountData(m_udsHandle, ACCOUNT_ID, HUB_INVOKE_TARGET, unread);
+        }
+    }
     if (rc == UDS_SUCCESS) {
         m_accountUnread = unread;
     }
@@ -379,8 +417,11 @@ void HubIntegration::forgetState(const QString &threadId)
     m_items.remove(threadId);
 }
 
-bool HubIntegration::submitInboxItem(const QString &threadId, const ThreadItemState &st, bool notify, bool allowAdd)
+int HubIntegration::submitInboxItemRaw(const QString &threadId, const ThreadItemState &st, bool notify, bool allowAdd)
 {
+    if (!m_udsHandle) {
+        return -1;
+    }
     const QByteArray idUtf8 = threadId.toUtf8();
     const QByteArray titleUtf8 = st.title.toUtf8();
     const QByteArray previewUtf8 = st.preview.toUtf8();
@@ -408,7 +449,38 @@ bool HubIntegration::submitInboxItem(const QString &threadId, const ThreadItemSt
         rc = uds_item_added(m_udsHandle, item);
     }
     uds_inbox_item_data_destroy(item);
-    return rc == UDS_SUCCESS;
+    return rc;
+}
+
+bool HubIntegration::submitInboxItem(const QString &threadId, const ThreadItemState &st, bool notify, bool allowAdd)
+{
+    int rc = submitInboxItemRaw(threadId, st, notify, allowAdd);
+    if (rc == UDS_SUCCESS) {
+        return true;
+    }
+
+    qWarning() << "[Hub] submitInboxItem failed rc=" << rc << "tid=" << threadId << "- reconnecting";
+    dropConnection();
+    m_initAttempted = false;
+    if (initInternal(false)) {
+        rc = submitInboxItemRaw(threadId, st, notify, allowAdd);
+        if (rc == UDS_SUCCESS) {
+            return true;
+        }
+    }
+
+    qWarning() << "[Hub] submitInboxItem retry failed rc=" << rc << "- force re-registering account";
+    dropConnection();
+    if (initInternal(true)) {
+        rc = submitInboxItemRaw(threadId, st, notify, allowAdd);
+        if (rc == UDS_SUCCESS) {
+            return true;
+        }
+    }
+
+    qWarning() << "[Hub] submitInboxItem failed permanently rc=" << rc << "tid=" << threadId;
+    dropConnection();
+    return false;
 }
 
 bool HubIntegration::publishState(const QString &threadId, bool notify, bool allowAdd)
@@ -428,9 +500,6 @@ bool HubIntegration::upsertThreadItem(const QString &threadId,
     if (threadId.isEmpty() || !init()) {
         return false;
     }
-    if (notify) {
-        setAccountUnread(true);
-    }
     ensureState(threadId);
     ThreadItemState st = m_items.value(threadId);
     QString cleanTitle = title.trimmed();
@@ -448,6 +517,7 @@ bool HubIntegration::upsertThreadItem(const QString &threadId,
     if (!submitInboxItem(threadId, st, notify, true)) {
         return false;
     }
+    setAccountUnread(true);
     m_items[threadId] = st;
     saveState(threadId);
     return true;
@@ -513,7 +583,7 @@ void HubIntegration::markThreadUnread(const QString &threadId)
 
 void HubIntegration::noteOutgoing(const QString &threadId, const QString &preview, qint64 timestampMs)
 {
-    if (!m_ready || threadId.isEmpty() || !ensureState(threadId)) {
+    if (threadId.isEmpty() || !ensureState(threadId)) {
         return;
     }
     ThreadItemState &st = m_items[threadId];
@@ -535,9 +605,16 @@ void HubIntegration::removeThreadItem(const QString &threadId)
     if (threadId.isEmpty()) {
         return;
     }
-    if (m_ready) {
+    if (init()) {
         const QByteArray idUtf8 = threadId.toUtf8();
-        uds_item_removed(m_udsHandle, ACCOUNT_ID, const_cast<char *>(idUtf8.constData()));
+        int rc = uds_item_removed(m_udsHandle, ACCOUNT_ID, const_cast<char *>(idUtf8.constData()));
+        if (rc != UDS_SUCCESS) {
+            dropConnection();
+            m_initAttempted = false;
+            if (initInternal(false)) {
+                uds_item_removed(m_udsHandle, ACCOUNT_ID, const_cast<char *>(idUtf8.constData()));
+            }
+        }
     }
     forgetState(threadId);
     if (!anyUnread()) {
@@ -548,7 +625,14 @@ void HubIntegration::removeThreadItem(const QString &threadId)
 void HubIntegration::clearAllItems()
 {
     if (init()) {
-        uds_items_removed_mimetype(m_udsHandle, ACCOUNT_ID, HUB_MIME_TYPE);
+        int rc = uds_items_removed_mimetype(m_udsHandle, ACCOUNT_ID, HUB_MIME_TYPE);
+        if (rc != UDS_SUCCESS) {
+            dropConnection();
+            m_initAttempted = false;
+            if (initInternal(false)) {
+                uds_items_removed_mimetype(m_udsHandle, ACCOUNT_ID, HUB_MIME_TYPE);
+            }
+        }
         setAccountUnread(false);
     }
     m_items.clear();

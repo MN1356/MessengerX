@@ -26,7 +26,7 @@ Sheet {
             }
             acceptAction: ActionItem {
                 title: backend.i18n.unlockBtn
-                enabled: !backend.busy && pinField.text.length == 6
+                enabled: !backend.pinBusy && pinField.text.length == 6
                 onTriggered: {
                     backend.restoreHistoryPin(pinField.text);
                 }
@@ -68,14 +68,14 @@ Sheet {
                         id: pinField
                         topMargin: ui.du(1.8)
                         hintText: backend.i18n.pinHint
-                        enabled: !backend.busy
+                        enabled: !backend.pinBusy
                     inputMode: TextFieldInputMode.Pin
                     maximumLength: 6
                     input {
                         flags: TextInputFlag.AutoCorrectionOff | TextInputFlag.SpellCheckOff | TextInputFlag.PredictionOff
                         submitKey: SubmitKey.Done
                         onSubmitted: {
-                            if (!backend.busy && pinField.text.length == 6) {
+                            if (!backend.pinBusy && pinField.text.length == 6) {
                                 backend.restoreHistoryPin(pinField.text);
                             }
                         }
@@ -108,7 +108,7 @@ Sheet {
                         horizontalAlignment: HorizontalAlignment.Fill
                         appearance: ControlAppearance.Primary
                         text: backend.i18n.unlockBtn
-                        enabled: !backend.busy && pinField.text.length == 6
+                        enabled: !backend.pinBusy && pinField.text.length == 6
                         onClicked: {
                             backend.restoreHistoryPin(pinField.text);
                         }
@@ -119,7 +119,7 @@ Sheet {
                     topPadding: ui.du(1.6)
                     horizontalAlignment: HorizontalAlignment.Center
                     ActivityIndicator {
-                        running: backend.busy
+                        running: backend.pinBusy
                         preferredWidth: ui.du(5)
                         preferredHeight: ui.du(5)
                     }

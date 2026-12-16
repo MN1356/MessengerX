@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -155,6 +156,37 @@ void closePcm(snd_pcm_t **pcm, unsigned int *amHandle, bool isCapture)
     }
 }
 
+audio_manager_device_t pickPreferredCallOutput(bool speaker)
+{
+    if (speaker) {
+        return AUDIO_DEVICE_SPEAKER;
+    }
+    bool conn = false;
+    if (audio_manager_is_device_connected(AUDIO_DEVICE_BT_SCO, &conn) == 0 && conn) {
+        return AUDIO_DEVICE_BT_SCO;
+    }
+    conn = false;
+    if (audio_manager_is_device_connected(AUDIO_DEVICE_HEADSET, &conn) == 0 && conn) {
+        return AUDIO_DEVICE_HEADSET;
+    }
+    conn = false;
+    if (audio_manager_is_device_connected(AUDIO_DEVICE_HEADPHONE, &conn) == 0 && conn) {
+        return AUDIO_DEVICE_HEADPHONE;
+    }
+    return AUDIO_DEVICE_HANDSET;
+}
+
+audio_manager_device_t pickPreferredCallInput(audio_manager_device_t outDev)
+{
+    if (outDev == AUDIO_DEVICE_BT_SCO) {
+        return AUDIO_DEVICE_BT_SCO;
+    }
+    if (outDev == AUDIO_DEVICE_HEADSET) {
+        return AUDIO_DEVICE_HEADSET;
+    }
+    return AUDIO_DEVICE_UNCHANGED;
+}
+
 bool openPcmDevice(
     bool capture,
     bool speaker,
@@ -186,12 +218,20 @@ bool openPcmDevice(
         return false;
     }
 
-    if (am && !capture) {
-        audio_manager_device_t prefOut = speaker ? AUDIO_DEVICE_SPEAKER : AUDIO_DEVICE_HANDSET;
-        int rrc = audio_manager_set_handle_type(am, actualType, prefOut, AUDIO_DEVICE_UNCHANGED);
-        audio_manager_set_handle_routing_conditions(am, SETTINGS_RESET_ON_PREFERRED_DEVICE_DISCONNECTION);
-        qDebug() << "[CallAudio] playback route type=" << static_cast<int>(actualType)
-                 << "dev=" << (speaker ? "speaker" : "handset") << "rc=" << rrc;
+    if (am) {
+        const audio_manager_device_t prefOut = pickPreferredCallOutput(speaker);
+        const audio_manager_device_t prefIn = pickPreferredCallInput(prefOut);
+        if (!capture) {
+            int rrc = audio_manager_set_handle_type(am, actualType, prefOut, prefIn);
+            audio_manager_set_handle_routing_conditions(am, SETTINGS_RESET_ON_PREFERRED_DEVICE_DISCONNECTION);
+            qDebug() << "[CallAudio] playback route type=" << static_cast<int>(actualType)
+                     << "dev=" << audio_manager_get_device_name(prefOut) << "rc=" << rrc;
+        } else if (prefIn != AUDIO_DEVICE_UNCHANGED) {
+            int rrc = audio_manager_set_handle_type(am, actualType, AUDIO_DEVICE_UNCHANGED, prefIn);
+            audio_manager_set_handle_routing_conditions(am, SETTINGS_RESET_ON_PREFERRED_DEVICE_DISCONNECTION);
+            qDebug() << "[CallAudio] capture route type=" << static_cast<int>(actualType)
+                     << "dev=" << audio_manager_get_device_name(prefIn) << "rc=" << rrc;
+        }
     }
 
     if (capture) {
@@ -557,6 +597,7 @@ CallAudioPlayer::CallAudioPlayer(QObject *parent)
     , m_muted(false)
     , m_speaker(false)
     , m_reopenRequested(false)
+    , m_mode(ModeIdle)
 {
 }
 
@@ -578,6 +619,11 @@ void CallAudioPlayer::setSpeaker(bool speaker)
     }
 }
 
+bool CallAudioPlayer::isCallAudioRunning() const
+{
+    return isRunning() && m_mode == ModeCall;
+}
+
 void CallAudioPlayer::startPlayback(const QString &host, int port)
 {
     stopPlayback();
@@ -589,10 +635,28 @@ void CallAudioPlayer::startPlayback(const QString &host, int port)
         m_stop = false;
         m_rxEof = false;
         m_reopenRequested = false;
+        m_mode = ModeCall;
     }
     {
         QMutexLocker rxLock(&m_rxMu);
         m_rxQueue.clear();
+    }
+    start();
+}
+
+void CallAudioPlayer::startTone(bool incoming)
+{
+    const int targetMode = incoming ? ModeRingtone : ModeRingback;
+    if (isRunning() && m_mode == targetMode) {
+        return;
+    }
+    stopPlayback();
+    ::signal(SIGPIPE, SIG_IGN);
+    {
+        QMutexLocker lock(&m_mu);
+        m_stop = false;
+        m_reopenRequested = false;
+        m_mode = targetMode;
     }
     start();
 }
@@ -612,6 +676,7 @@ void CallAudioPlayer::stopPlayback()
     if (isRunning()) {
         wait();
     }
+    m_mode = ModeIdle;
 }
 
 void CallAudioPlayer::rxLoop()
@@ -651,8 +716,139 @@ void CallAudioPlayer::rxLoop()
     m_rxEof = true;
 }
 
+void CallAudioPlayer::toneLoop()
+{
+    const bool incoming = (m_mode == ModeRingtone);
+    bool useSpeaker = incoming ? true : m_speaker;
+
+    snd_pcm_t *pcm = 0;
+    unsigned int am = 0;
+    int rate = kOpusRate;
+    int voices = 1;
+    int fragBytes = kFrameBytes;
+    if (!openPcmDevice(false, useSpeaker, kOpusRate, 4, &pcm, &am, &rate, &voices, &fragBytes)) {
+        qWarning() << "[CallAudio] toneLoop openPcmDevice failed";
+        return;
+    }
+    if (rate <= 0) {
+        rate = kOpusRate;
+    }
+    if (voices <= 0) {
+        voices = 1;
+    }
+    int sampleBytes = voices * static_cast<int>(sizeof(opus_int16));
+    if (fragBytes < sampleBytes) {
+        fragBytes = (rate / 50) * sampleBytes;
+    }
+    const double twoPi = 6.2831853071795864769;
+    const double cycleSec = incoming ? 2.4 : 3.5;
+    const qint64 cycleSamples = qMax(static_cast<qint64>(1), static_cast<qint64>(cycleSec * rate));
+    qint64 sampleIdx = 0;
+    QByteArray buf((fragBytes / sampleBytes) * sampleBytes, 0);
+    int writeErrs = 0;
+    bool fatal = false;
+
+    while (!m_stop && !fatal) {
+        if (!incoming && m_reopenRequested) {
+            m_reopenRequested = false;
+            useSpeaker = m_speaker;
+            closePcm(&pcm, &am, false);
+            if (!openPcmDevice(false, useSpeaker, kOpusRate, 4, &pcm, &am, &rate, &voices, &fragBytes)) {
+                break;
+            }
+            if (rate <= 0) {
+                rate = kOpusRate;
+            }
+            if (voices <= 0) {
+                voices = 1;
+            }
+            sampleBytes = voices * static_cast<int>(sizeof(opus_int16));
+            if (fragBytes < sampleBytes) {
+                fragBytes = (rate / 50) * sampleBytes;
+            }
+            buf.resize((fragBytes / sampleBytes) * sampleBytes);
+        }
+
+        const int curVoices = voices;
+        const int curSamples = buf.size() / (curVoices * static_cast<int>(sizeof(opus_int16)));
+        opus_int16 *out = reinterpret_cast<opus_int16 *>(buf.data());
+        const double fadeSec = 0.010;
+        for (int i = 0; i < curSamples; ++i) {
+            const qint64 pos = (sampleIdx + i) % cycleSamples;
+            const double t = static_cast<double>(pos) / static_cast<double>(rate);
+            double s = 0.0;
+            if (incoming) {
+                if (t < 0.18) {
+                    double env = 1.0;
+                    if (t < fadeSec) {
+                        env = t / fadeSec;
+                    } else if (t > 0.18 - fadeSec) {
+                        env = (0.18 - t) / fadeSec;
+                    }
+                    s = env * 3800.0 * 0.5 * (std::sin(twoPi * 523.25 * t) + std::sin(twoPi * 659.25 * t));
+                } else if (t >= 0.26 && t < 0.52) {
+                    const double dt = t - 0.26;
+                    const double dur = 0.26;
+                    double env = 1.0;
+                    if (dt < fadeSec) {
+                        env = dt / fadeSec;
+                    } else if (dt > dur - fadeSec) {
+                        env = (dur - dt) / fadeSec;
+                    }
+                    s = env * 3800.0 * 0.5 * (std::sin(twoPi * 659.25 * t) + std::sin(twoPi * 783.99 * t));
+                }
+            } else if (t < 1.00) {
+                double env = 1.0;
+                if (t < fadeSec) {
+                    env = t / fadeSec;
+                } else if (t > 1.00 - fadeSec) {
+                    env = (1.00 - t) / fadeSec;
+                }
+                s = env * 2200.0 * 0.5 * (std::sin(twoPi * 440.0 * t) + std::sin(twoPi * 480.0 * t));
+            }
+            const opus_int16 v = static_cast<opus_int16>(s);
+            for (int ch = 0; ch < curVoices; ++ch) {
+                out[i * curVoices + ch] = v;
+            }
+        }
+        sampleIdx = (sampleIdx + curSamples) % cycleSamples;
+
+        int off = 0;
+        while (off < buf.size() && !m_stop) {
+            errno = 0;
+            ssize_t w = snd_pcm_plugin_write(pcm, buf.constData() + off, static_cast<size_t>(buf.size() - off));
+            int werr = errno;
+            if (w > 0) {
+                off += static_cast<int>(w);
+                writeErrs = 0;
+                continue;
+            }
+            if ((w == -EAGAIN) || ((w == -1 || w == 0) && werr == EAGAIN)) {
+                msleep(5);
+                continue;
+            }
+            if (++writeErrs > 20) {
+                fatal = true;
+                break;
+            }
+            snd_pcm_plugin_flush(pcm, SND_PCM_CHANNEL_PLAYBACK);
+            if (snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_PLAYBACK) < 0) {
+                fatal = true;
+                break;
+            }
+            msleep(5);
+        }
+    }
+
+    closePcm(&pcm, &am, false);
+}
+
 void CallAudioPlayer::run()
 {
+    if (m_mode == ModeRingtone || m_mode == ModeRingback) {
+        toneLoop();
+        return;
+    }
     QString host;
     int port = 0;
     {
@@ -838,13 +1034,29 @@ void CallAudioPlayer::run()
         unsigned int pcmDropCount = 0;
         int maxPlayPeak = 0;
         int maxCapPeak = 0;
+        audio_manager_device_t activeOutDev = pickPreferredCallOutput(useSpeaker);
+        int routePollCounter = 0;
 
         while (!m_stop && !m_rxEof) {
             qint64 tickStartUs = monotonicUs();
 
+            if (!m_reopenRequested && ++routePollCounter >= 30) {
+                routePollCounter = 0;
+                const audio_manager_device_t nextOut = pickPreferredCallOutput(useSpeaker);
+                if (nextOut != activeOutDev) {
+                    qDebug() << "[CallAudio] audio route changed -> reopening PCM"
+                             << audio_manager_get_device_name(activeOutDev) << "->"
+                             << audio_manager_get_device_name(nextOut);
+                    activeOutDev = nextOut;
+                    m_reopenRequested = true;
+                }
+            }
+
             if (m_reopenRequested) {
                 m_reopenRequested = false;
                 useSpeaker = m_speaker;
+                activeOutDev = pickPreferredCallOutput(useSpeaker);
+                routePollCounter = 0;
                 closePcm(&capPcm, &capAm, true);
                 closePcm(&playPcm, &playAm, false);
                 rawCapBytes.clear();

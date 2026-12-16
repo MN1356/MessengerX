@@ -379,6 +379,8 @@ func (fs *FileStore) GetManySessions(_ context.Context, addresses []string) (map
 	for _, a := range addresses {
 		if b, ok := fs.data.Sessions[a]; ok {
 			out[a] = append([]byte(nil), b...)
+		} else {
+			out[a] = nil
 		}
 	}
 	return out, nil

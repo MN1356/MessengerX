@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,17 +27,10 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/armadilloutil"
-	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
 	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
-	"go.mau.fi/whatsmeow/proto/waArmadilloXMA"
-	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
-	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	waTypes "go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 
 	"messenger-bb10/backend/internal/logbuf"
@@ -98,7 +90,8 @@ type Status struct {
 	Name            string `json:"name"`
 	Email           string `json:"email,omitempty"`
 	AvatarPath      string `json:"avatar_path,omitempty"`
-	LastError       string `json:"last_error,omitempty"`
+	LastError       string     `json:"last_error,omitempty"`
+	ActiveCall      *CallEvent `json:"active_call,omitempty"`
 }
 
 // ContactView represents a contact or user search result.
@@ -106,21 +99,56 @@ type ContactView struct {
 	ID         int64  `json:"id"`
 	Name       string `json:"name"`
 	AvatarPath string `json:"avatar_path,omitempty"`
+	Subtitle   string `json:"subtitle,omitempty"`
+	Online     bool   `json:"online,omitempty"`
+	Section    string `json:"section,omitempty"` // "suggested" | "contacts" | "more"
+}
+
+// MessageSearchResult represents a matched message from local cached threads.
+type MessageSearchResult struct {
+	ThreadID    int64  `json:"thread_id"`
+	ThreadName  string `json:"thread_name"`
+	Encrypted   bool   `json:"encrypted"`
+	MessageID   string `json:"message_id"`
+	SenderName  string `json:"sender_name"`
+	Text        string `json:"text"`
+	TimestampMs int64  `json:"timestamp_ms"`
 }
 
 // Thread represents a Messenger conversation summary.
 type Thread struct {
-	ID             int64  `json:"id"`
-	Name           string `json:"name"`
-	Snippet        string `json:"snippet"`
-	LastActivityMs int64  `json:"last_activity_ms"`
-	UnreadCount    int64  `json:"unread_count"`
-	ThreadType      int64  `json:"thread_type"`
-	ParentThreadKey int64  `json:"parent_thread_key,omitempty"`
-	Encrypted       bool   `json:"encrypted"`
-	Online         bool   `json:"online,omitempty"`
-	LastActiveMs   int64  `json:"last_active_ms,omitempty"`
-	AvatarPath     string `json:"avatar_path,omitempty"`
+	ID                   int64  `json:"id"`
+	Name                 string `json:"name"`
+	Snippet              string `json:"snippet"`
+	LastActivityMs       int64  `json:"last_activity_ms"`
+	UnreadCount          int64  `json:"unread_count"`
+	ThreadType           int64  `json:"thread_type"`
+	ParentThreadKey      int64  `json:"parent_thread_key,omitempty"`
+	Encrypted            bool   `json:"encrypted"`
+	Online               bool   `json:"online,omitempty"`
+	LastActiveMs         int64  `json:"last_active_ms,omitempty"`
+	AvatarPath           string `json:"avatar_path,omitempty"`
+	Folder               string `json:"folder,omitempty"`
+	MuteExpireMs         int64  `json:"mute_expire_ms,omitempty"`
+	PinnedMessageID      string `json:"pinned_message_id,omitempty"`
+	PinnedMessageText    string `json:"pinned_message_text,omitempty"`
+	PinnedMessageSender  string `json:"pinned_message_sender,omitempty"`
+	ReadWatermarkMs      int64  `json:"read_watermark_ms,omitempty"`
+	DeliveredWatermarkMs int64  `json:"delivered_watermark_ms,omitempty"`
+	CustomEmoji          string `json:"custom_emoji,omitempty"`
+	ThemeFbid            int64  `json:"theme_fbid,omitempty"`
+	DisappearingTtl      int64  `json:"disappearing_ttl,omitempty"`
+	InviteLink           string `json:"invite_link,omitempty"`
+}
+
+// ParticipantView represents a group or chat participant.
+type ParticipantView struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Nickname   string `json:"nickname,omitempty"`
+	AvatarPath string `json:"avatar_path,omitempty"`
+	IsAdmin    bool   `json:"is_admin,omitempty"`
+	ReadMs     int64  `json:"read_ms,omitempty"`
 }
 
 // PollOptionView describes a single poll choice for API consumers.
@@ -144,11 +172,12 @@ type Message struct {
 	PollID        int64             `json:"poll_id,omitempty"`
 	PollQuestion  string            `json:"poll_question,omitempty"`
 	PollOptions   []PollOptionView  `json:"poll_options,omitempty"`
-	FileName      string            `json:"file_name,omitempty"`
-	FileSize      int64             `json:"file_size,omitempty"`
-	FileMime      string            `json:"file_mime,omitempty"`
-	FilePath      string            `json:"file_path,omitempty"`
-	ImagePath     string            `json:"image_path,omitempty"`
+	FileName        string            `json:"file_name,omitempty"`
+	FileSize        int64             `json:"file_size,omitempty"`
+	FileMime        string            `json:"file_mime,omitempty"`
+	FilePath        string            `json:"file_path,omitempty"`
+	AudioDurationMs int64             `json:"audio_duration_ms,omitempty"`
+	ImagePath       string            `json:"image_path,omitempty"`
 	LinkURL       string            `json:"link_url,omitempty"`
 	LinkTitle     string            `json:"link_title,omitempty"`
 	LinkDesc      string            `json:"link_desc,omitempty"`
@@ -186,8 +215,9 @@ type Event struct {
 	Thread   *Thread      `json:"thread,omitempty"`
 	Message  *Message     `json:"message,omitempty"`
 	Typing   *TypingEvent `json:"typing,omitempty"`
-	Status   *Status      `json:"status,omitempty"`
-	Call     *CallEvent   `json:"call,omitempty"`
+	Status   *Status              `json:"status,omitempty"`
+	Call     *CallEvent           `json:"call,omitempty"`
+	Update   *UpdateProgressEvent `json:"update,omitempty"`
 }
 
 type msgRange struct {
@@ -222,8 +252,13 @@ type Manager struct {
 	activeCall     *activeCallState
 	recentCallDurations map[int64]recentCallDuration
 	connCancel     context.CancelFunc
-	loggedIn       bool
-	connected      bool
+	loggedIn           bool
+	connected          bool
+	authBlocked        bool
+	pendingSavedState  *store.State
+	connectingSaved    bool
+	lastNetReconnect   time.Time
+	lastForceReconnect time.Time
 	e2eeConnected  bool
 	e2eeStatus     string
 	e2eeResetTried bool
@@ -248,6 +283,7 @@ type Manager struct {
 	lastError          string
 
 	contacts              map[int64]string
+	contactsSynced        bool
 	contactFetchTried     map[int64]bool
 	communityMembersTried map[int64]bool
 	contactOnline         map[int64]bool
@@ -257,7 +293,12 @@ type Manager struct {
 	threads            map[int64]*Thread
 	threadAvatarURL    map[int64]string
 	threadParticipants map[int64][]int64
+	threadAdmins       map[int64]map[int64]bool
+	threadNicknames    map[int64]map[int64]string
+	threadReadMs       map[int64]map[int64]int64
+	threadDeliveredMs  map[int64]map[int64]int64
 	threadCustomPic    map[int64]bool
+	presenceVisible    bool
 	avatarLookupsTried   map[int64]bool
 	avatarInFlight       map[string]bool
 	avatarSem            chan struct{}
@@ -286,6 +327,13 @@ type Manager struct {
 	events []Event
 	seq    uint64
 	notify chan struct{}
+
+	updateMu          sync.Mutex
+	updateETag        string
+	updateCache       *UpdateInfo
+	updateDownloading bool
+	updateBaseURL     string
+	updateDownloadDir string
 }
 
 // NewManager creates a Manager backed by st.
@@ -306,7 +354,12 @@ func NewManager(st *store.Store, logger zerolog.Logger, logs *logbuf.RingWriter)
 		threads:            make(map[int64]*Thread),
 		threadAvatarURL:    make(map[int64]string),
 		threadParticipants: make(map[int64][]int64),
+		threadAdmins:       make(map[int64]map[int64]bool),
+		threadNicknames:    make(map[int64]map[int64]string),
+		threadReadMs:       make(map[int64]map[int64]int64),
+		threadDeliveredMs:  make(map[int64]map[int64]int64),
 		threadCustomPic:    make(map[int64]bool),
+		presenceVisible:    true,
 		avatarLookupsTried:   make(map[int64]bool),
 		avatarInFlight:       make(map[string]bool),
 		avatarSem:            make(chan struct{}, 4),
@@ -376,6 +429,7 @@ func (m *Manager) LoadSavedSync() (*store.State, error) {
 	m.userEmail = st.UserEmail
 	m.historyDevice = hd
 	m.lastSavedCookies = maps.Clone(st.Cookies)
+	m.pendingSavedState = st
 	if hd != nil {
 		m.historyStatus = "enrolled"
 	}
@@ -383,11 +437,30 @@ func (m *Manager) LoadSavedSync() (*store.State, error) {
 	return st, nil
 }
 
+// NeedsSavedConnect reports whether saved credentials are waiting for an initial network connect.
+func (m *Manager) NeedsSavedConnect() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.loggedIn && !m.connected && m.cli == nil && m.pendingSavedState != nil
+}
+
 // ConnectSaved establishes the Meta session using previously loaded state.
 func (m *Manager) ConnectSaved(ctx context.Context, st *store.State) error {
 	if st == nil || len(st.Cookies) == 0 {
 		return nil
 	}
+	m.mu.Lock()
+	if m.authBlocked || m.connected || m.connectingSaved {
+		m.mu.Unlock()
+		return nil
+	}
+	m.connectingSaved = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.connectingSaved = false
+		m.mu.Unlock()
+	}()
 	plat := types.PlatformFromString(st.Platform)
 	if !plat.IsValid() {
 		plat = types.Facebook
@@ -411,6 +484,10 @@ func (m *Manager) ConnectSaved(ctx context.Context, st *store.State) error {
 		m.mu.Lock()
 		if invalid {
 			m.loggedIn = false
+			m.authBlocked = true
+			m.pendingSavedState = nil
+		} else {
+			m.pendingSavedState = st
 		}
 		userID := m.userID
 		userName := m.userName
@@ -424,6 +501,9 @@ func (m *Manager) ConnectSaved(ctx context.Context, st *store.State) error {
 		}
 		m.publishStatusLockedOut()
 	} else {
+		m.mu.Lock()
+		m.pendingSavedState = nil
+		m.mu.Unlock()
 		go m.syncCookiesIfChanged()
 	}
 	return err
@@ -450,6 +530,11 @@ func (m *Manager) loadCacheIntoMemory() {
 		clean := make([]*Message, 0, len(list))
 		for _, msg := range list {
 			if msg != nil && msg.ID != "" {
+				if (tid == MetaAIMessengerID || msg.SenderID == MetaAIMessengerID) && !msg.IsSelf &&
+					msg.Text == "" && msg.LinkTitle != "" && msg.LinkURL == "" {
+					msg.Text = cleanAIMarkdown(msg.LinkTitle)
+					msg.LinkTitle = ""
+				}
 				if _, dup := seen[msg.ID]; !dup {
 					seen[msg.ID] = struct{}{}
 					clean = append(clean, msg)
@@ -603,6 +688,9 @@ func ParseCookieBundle(raw string) map[string]string {
 
 // LoginRaw authenticates using a raw cookie export (JSON array/object, Cookie header, or cookies.txt).
 func (m *Manager) LoginRaw(ctx context.Context, raw string) (*Status, error) {
+	m.mu.Lock()
+	m.authBlocked = false
+	m.mu.Unlock()
 	parsed := ParseCookieBundle(raw)
 	if parsed[string(cookies.FBCookieXS)] == "" ||
 		parsed[string(cookies.FBCookieCUser)] == "" ||
@@ -620,6 +708,9 @@ func (m *Manager) LoginRaw(ctx context.Context, raw string) (*Status, error) {
 
 // Login authenticates with Facebook using xs, c_user, and datr cookies.
 func (m *Manager) Login(ctx context.Context, xs, cUser, datr string) (*Status, error) {
+	m.mu.Lock()
+	m.authBlocked = false
+	m.mu.Unlock()
 	xs = strings.TrimSpace(xs)
 	cUser = strings.TrimSpace(cUser)
 	datr = strings.TrimSpace(datr)
@@ -740,6 +831,7 @@ func (m *Manager) loginWithSession(
 	m.lastError = ""
 	if resetCache {
 		m.contacts = make(map[int64]string)
+		m.contactsSynced = false
 		m.contactOnline = make(map[int64]bool)
 		m.contactLastActive = make(map[int64]int64)
 		m.presenceSubscribed = make(map[int64]bool)
@@ -747,6 +839,10 @@ func (m *Manager) loginWithSession(
 		m.threads = make(map[int64]*Thread)
 		m.threadAvatarURL = make(map[int64]string)
 		m.threadParticipants = make(map[int64][]int64)
+		m.threadAdmins = make(map[int64]map[int64]bool)
+		m.threadNicknames = make(map[int64]map[int64]string)
+		m.threadReadMs = make(map[int64]map[int64]int64)
+		m.threadDeliveredMs = make(map[int64]map[int64]int64)
 		m.threadCustomPic = make(map[int64]bool)
 		m.avatarLookupsTried = make(map[int64]bool)
 		m.avatarInFlight = make(map[string]bool)
@@ -786,6 +882,7 @@ func (m *Manager) Logout() error {
 	m.mu.Lock()
 	m.loggedIn = false
 	m.connected = false
+	m.pendingSavedState = nil
 	m.e2eeConnected = false
 	m.platform = types.Unset
 	m.nativeSession = nil
@@ -799,6 +896,7 @@ func (m *Manager) Logout() error {
 	m.pendingLoginEmail = ""
 	m.lastError = ""
 	m.contacts = make(map[int64]string)
+	m.contactsSynced = false
 	m.contactFetchTried = make(map[int64]bool)
 	m.communityMembersTried = make(map[int64]bool)
 	m.contactOnline = make(map[int64]bool)
@@ -808,7 +906,12 @@ func (m *Manager) Logout() error {
 	m.threads = make(map[int64]*Thread)
 	m.threadAvatarURL = make(map[int64]string)
 	m.threadParticipants = make(map[int64][]int64)
+	m.threadAdmins = make(map[int64]map[int64]bool)
+	m.threadNicknames = make(map[int64]map[int64]string)
+	m.threadReadMs = make(map[int64]map[int64]int64)
+	m.threadDeliveredMs = make(map[int64]map[int64]int64)
 	m.threadCustomPic = make(map[int64]bool)
+	m.presenceVisible = true
 	m.avatarLookupsTried = make(map[int64]bool)
 	m.avatarInFlight = make(map[string]bool)
 	m.snippetBackfillTried = make(map[int64]bool)
@@ -825,6 +928,74 @@ func (m *Manager) Logout() error {
 	_ = os.RemoveAll(m.mediaDir())
 	_ = m.waStore.Clear()
 	return m.store.Clear()
+}
+
+// ListAccounts returns all saved account profile summaries (both Native and Cookie logins).
+func (m *Manager) ListAccounts() []store.AccountSummary {
+	list, err := m.store.ListProfiles()
+	if err != nil || list == nil {
+		return []store.AccountSummary{}
+	}
+	return list
+}
+
+// DeleteAccount removes a saved account profile snapshot from disk.
+func (m *Manager) DeleteAccount(userID int64) error {
+	return m.store.DeleteProfile(userID)
+}
+
+// SwitchAccount switches the active session to a saved account profile (Native or Cookie).
+func (m *Manager) SwitchAccount(ctx context.Context, userID int64) (*Status, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("%w: invalid user_id", ErrBadInput)
+	}
+	saved, err := m.store.LoadProfile(userID)
+	if err != nil {
+		return nil, err
+	}
+	if saved == nil || len(saved.Cookies) == 0 {
+		return nil, fmt.Errorf("%w: saved account not found", ErrBadInput)
+	}
+
+	var ns *types.NativeSession
+	if len(saved.NativeSession) > 0 {
+		var tmp types.NativeSession
+		if err := json.Unmarshal(saved.NativeSession, &tmp); err == nil {
+			ns = &tmp
+		}
+	}
+	var ld *types.MessengerLoginDevice
+	if len(saved.LoginDevice) > 0 {
+		var tmp types.MessengerLoginDevice
+		if err := json.Unmarshal(saved.LoginDevice, &tmp); err == nil && tmp.DeviceID != uuid.Nil {
+			ld = &tmp
+		}
+	}
+	var histDev *securehistory.Device
+	if len(saved.HistoryDevice) > 0 {
+		var tmp securehistory.Device
+		if err := json.Unmarshal(saved.HistoryDevice, &tmp); err == nil {
+			histDev = &tmp
+		}
+	}
+	plat := types.PlatformFromString(saved.Platform)
+	if !plat.IsValid() {
+		plat = types.Facebook
+	}
+
+	_ = m.Logout()
+
+	m.mu.Lock()
+	m.authBlocked = false
+	m.historyDevice = histDev
+	m.userEmail = saved.UserEmail
+	m.mu.Unlock()
+
+	if err := m.loginWithSession(ctx, plat, saved.Cookies, ns, ld, false); err != nil {
+		return nil, err
+	}
+	st := m.Status()
+	return &st, nil
 }
 
 // Close shuts down active connections cleanly while preserving persisted state.
@@ -892,6 +1063,11 @@ func (m *Manager) Status() Status {
 	if m.userID != 0 {
 		uid = strconv.FormatInt(m.userID, 10)
 	}
+	var activeCall *CallEvent
+	if m.activeCall != nil {
+		cp := m.activeCall.info
+		activeCall = &cp
+	}
 	return Status{
 		OK:              true,
 		LoggedIn:        m.loggedIn,
@@ -905,29 +1081,103 @@ func (m *Manager) Status() Status {
 		Email:           m.userEmail,
 		AvatarPath:      m.userAvatarPath,
 		LastError:       m.lastError,
+		ActiveCall:      activeCall,
 	}
+}
+
+func (m *Manager) tripAuthCircuitBreaker(reason string) {
+	m.mu.Lock()
+	m.authBlocked = true
+	m.loggedIn = false
+	m.connected = false
+	m.pendingSavedState = nil
+	if reason != "" {
+		m.lastError = reason
+	}
+	m.mu.Unlock()
+	m.disconnectCurrent()
+	m.publishStatusLockedOut()
 }
 
 // ForceReconnect wakes any sleeping reconnect backoff and restarts disconnected sockets.
 func (m *Manager) ForceReconnect() {
-	m.mu.RLock()
-	loggedIn := m.loggedIn
-	connected := m.connected
-	e2eeConnected := m.e2eeConnected
-	cli := m.cli
-	rtcSock := m.rtcSock
-	m.mu.RUnlock()
-
-	if !loggedIn || connected {
+	m.mu.Lock()
+	if m.authBlocked || !m.loggedIn || m.connected {
+		m.mu.Unlock()
 		return
 	}
-	if cli != nil {
-		cli.ForceReconnect()
+	if time.Since(m.lastForceReconnect) < 15*time.Second {
+		m.mu.Unlock()
+		return
 	}
+	m.lastForceReconnect = time.Now()
+	e2eeConnected := m.e2eeConnected
+	e2eeStatus := m.e2eeStatus
+	cli := m.cli
+	rtcSock := m.rtcSock
+	pending := m.pendingSavedState
+	connecting := m.connectingSaved
+	m.mu.Unlock()
+
+	if cli == nil {
+		if pending != nil && !connecting {
+			go func(saved *store.State) {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if err := m.ConnectSaved(ctx, saved); err != nil {
+					m.logger.Warn().Err(err).Msg("Retry connecting saved session failed")
+				}
+			}(pending)
+		}
+		return
+	}
+	cli.ForceReconnect()
 	if rtcSock != nil {
 		rtcSock.ForceReconnect()
 	}
-	if !e2eeConnected {
+	if !e2eeConnected && e2eeStatus != "reconnecting" && e2eeStatus != "connecting" && e2eeStatus != "registering" {
+		go m.ReconnectE2EE()
+	}
+}
+
+// ForceReconnectAll tears down and restarts all sockets immediately on network changes (debounced).
+func (m *Manager) ForceReconnectAll() {
+	m.mu.Lock()
+	if m.authBlocked || !m.loggedIn {
+		m.mu.Unlock()
+		return
+	}
+	if time.Since(m.lastNetReconnect) < 15*time.Second {
+		m.mu.Unlock()
+		return
+	}
+	m.lastNetReconnect = time.Now()
+	e2eeConnected := m.e2eeConnected
+	e2eeStatus := m.e2eeStatus
+	cli := m.cli
+	rtcSock := m.rtcSock
+	pending := m.pendingSavedState
+	connecting := m.connectingSaved
+	m.mu.Unlock()
+
+	m.logger.Info().Msg("Network change: forcing reconnect")
+	if cli == nil {
+		if pending != nil && !connecting {
+			go func(saved *store.State) {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if err := m.ConnectSaved(ctx, saved); err != nil {
+					m.logger.Warn().Err(err).Msg("Network reconnect saved session failed")
+				}
+			}(pending)
+		}
+		return
+	}
+	cli.ForceReconnect()
+	if rtcSock != nil {
+		rtcSock.ForceReconnect()
+	}
+	if !e2eeConnected && e2eeStatus != "reconnecting" && e2eeStatus != "connecting" && e2eeStatus != "registering" {
 		go m.ReconnectE2EE()
 	}
 }
@@ -938,9 +1188,6 @@ func (m *Manager) Threads() ([]Thread, error) {
 	defer m.mu.RUnlock()
 	if !m.loggedIn {
 		return nil, ErrNotLoggedIn
-	}
-	if !m.connected {
-		go m.ForceReconnect()
 	}
 	return m.sortedThreadsLocked(), nil
 }
@@ -983,7 +1230,6 @@ func (m *Manager) LoadMoreThreads(ctx context.Context) ([]Thread, error) {
 		m.mu.Unlock()
 		go m.persistCacheSnapshot()
 		go m.backfillMissingAvatars(false)
-		go m.backfillMissingSnippets()
 	}
 	return m.Threads()
 }
@@ -1044,7 +1290,7 @@ func (m *Manager) Messages(ctx context.Context, threadID int64) ([]Message, bool
 			if len(cached) == 0 || hasMediaPlaceholders(cached) {
 				return m.loadEncryptedHistory(ctx, threadID, th, len(cached) > 0)
 			}
-		} else if !isEncrypted && len(cached) == 0 {
+		} else if !isEncrypted && (len(cached) == 0 || (threadID == MetaAIMessengerID && rng == nil)) {
 			return m.LoadHistory(ctx, threadID)
 		}
 	}
@@ -1080,6 +1326,8 @@ func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, b
 	if rng != nil {
 		refTS = rng.MinTimestampMs
 		refID = rng.MinMessageID
+	} else if threadID == MetaAIMessengerID {
+		refTS = time.Now().UnixMilli()
 	} else if msgs := m.messages[threadID]; len(msgs) > 0 {
 		refTS = msgs[0].TimestampMs
 		refID = msgs[0].ID
@@ -1097,21 +1345,25 @@ func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, b
 
 	fetchCtx, cancel := context.WithTimeout(ctx, fetchMessagesWait)
 	defer cancel()
-	tbl, err := cli.ExecuteTasks(fetchCtx, &socket.FetchMessagesTask{
+	var task socket.Task = &socket.FetchMessagesTask{
 		ThreadKey:            threadID,
 		Direction:            0,
 		ReferenceTimestampMs: refTS,
 		ReferenceMessageId:   refID,
 		SyncGroup:            1,
 		Cursor:               cli.GetCursor(1),
-	})
+	}
+	if refID == "" {
+		task = &socket.CreateThreadTask{ThreadFBID: threadID, SyncGroup: 1}
+	}
+	tbl, err := cli.ExecuteTasks(fetchCtx, task)
 	if err != nil {
 		m.logger.Debug().Err(err).Int64("thread_id", threadID).Msg("FetchMessagesTask failed")
 		return m.copyMessages(threadID), false, err
 	}
 
 	gotData := false
-	if tbl != nil && (len(tbl.LSUpsertMessage) > 0 || len(tbl.LSInsertMessage) > 0 || len(tbl.LSInsertNewMessageRange) > 0 || len(tbl.LSUpdateExistingMessageRange) > 0) {
+	if tbl != nil && (len(tbl.LSUpsertMessage) > 0 || len(tbl.LSInsertMessage) > 0 || len(tbl.LSInsertNewMessageRange) > 0 || len(tbl.LSUpdateExistingMessageRange) > 0 || len(tbl.LSDeleteThenInsertThread) > 0) {
 		m.mu.Lock()
 		m.ingestTableLocked(tbl, false)
 		m.mu.Unlock()
@@ -1199,6 +1451,18 @@ func (m *Manager) persistStateFull(
 	}); err != nil {
 		return err
 	}
+	if userID > 0 && len(cookiesMap) > 0 {
+		_ = m.store.SaveProfile(&store.State{
+			Cookies:       cookiesMap,
+			Platform:      platStr,
+			NativeSession: rawNS,
+			LoginDevice:   rawLD,
+			UserID:        userID,
+			UserName:      userName,
+			UserEmail:     userEmail,
+			HistoryDevice: rawDev,
+		})
+	}
 	m.mu.Lock()
 	m.lastSavedCookies = maps.Clone(cookiesMap)
 	m.mu.Unlock()
@@ -1284,7 +1548,6 @@ func (m *Manager) RestoreHistoryPIN(ctx context.Context, pin string) error {
 	loggedIn := m.loggedIn
 	cli := m.cli
 	e2ee := m.e2eeCli
-	e2eeReady := m.e2eeConnected
 	alreadyEnrolled := m.historyDevice != nil && m.historyDevice.ID != ""
 	userID := m.userID
 	m.mu.RUnlock()
@@ -1295,8 +1558,8 @@ func (m *Manager) RestoreHistoryPIN(ctx context.Context, pin string) error {
 	if alreadyEnrolled {
 		return fmt.Errorf("%w: E2EE history is already unlocked", ErrBadInput)
 	}
-	if e2ee == nil || !e2eeReady || e2ee.Store == nil || e2ee.Store.IdentityKey == nil {
-		deadline := time.Now().Add(12 * time.Second)
+	if e2ee == nil || e2ee.Store == nil || e2ee.Store.IdentityKey == nil {
+		deadline := time.Now().Add(20 * time.Second)
 		for time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():
@@ -1307,7 +1570,6 @@ func (m *Manager) RestoreHistoryPIN(ctx context.Context, pin string) error {
 			loggedIn = m.loggedIn
 			cli = m.cli
 			e2ee = m.e2eeCli
-			e2eeReady = m.e2eeConnected
 			alreadyEnrolled = m.historyDevice != nil && m.historyDevice.ID != ""
 			userID = m.userID
 			m.mu.RUnlock()
@@ -1317,13 +1579,13 @@ func (m *Manager) RestoreHistoryPIN(ctx context.Context, pin string) error {
 			if alreadyEnrolled {
 				return fmt.Errorf("%w: E2EE history is already unlocked", ErrBadInput)
 			}
-			if e2ee != nil && e2eeReady && e2ee.Store != nil && e2ee.Store.IdentityKey != nil {
+			if e2ee != nil && e2ee.Store != nil && e2ee.Store.IdentityKey != nil {
 				break
 			}
 		}
 	}
-	if e2ee == nil || !e2eeReady || e2ee.Store == nil || e2ee.Store.IdentityKey == nil {
-		return fmt.Errorf("%w: wait until E2EE is connected first", ErrNotConnected)
+	if e2ee == nil || e2ee.Store == nil || e2ee.Store.IdentityKey == nil {
+		return fmt.Errorf("%w: wait until E2EE setup finishes first", ErrNotConnected)
 	}
 
 	failStep := func(step string, err error) error {
@@ -1600,18 +1862,19 @@ func (m *Manager) decodeArchiveItem(
 		text = editedText
 	}
 	return &Message{
-		ID:            msgID,
-		ThreadID:      threadID,
-		SenderID:      senderID,
-		Text:          text,
-		Kind:          wa.kind,
-		CallType:      wa.callType,
-		CallMissed:    wa.callMissed,
-		FileName:      wa.fileName,
-		FileSize:      wa.fileSize,
-		FileMime:      wa.fileMime,
-		FilePath:      wa.filePath,
-		ImagePath:     wa.imagePath,
+		ID:              msgID,
+		ThreadID:        threadID,
+		SenderID:        senderID,
+		Text:            text,
+		Kind:            wa.kind,
+		CallType:        wa.callType,
+		CallMissed:      wa.callMissed,
+		FileName:        wa.fileName,
+		FileSize:        wa.fileSize,
+		FileMime:        wa.fileMime,
+		FilePath:        wa.filePath,
+		AudioDurationMs: wa.audioDurationMs,
+		ImagePath:       wa.imagePath,
 		LinkURL:       wa.linkURL,
 		LinkTitle:     wa.linkTitle,
 		LinkDesc:      wa.linkDesc,
@@ -1737,6 +2000,11 @@ func (m *Manager) copyMessages(threadID int64) []Message {
 
 // Send sends a plain text message to either a standard or E2EE thread, with optional reply_to_id.
 func (m *Manager) Send(ctx context.Context, threadID int64, text, replyToID string) (*Message, error) {
+	return m.SendWithOptions(ctx, threadID, text, replyToID, 0)
+}
+
+// SendWithOptions sends a text message with optional reply_to_id and hot_emoji_size (1..3).
+func (m *Manager) SendWithOptions(ctx context.Context, threadID int64, text, replyToID string, hotEmojiSize int32) (*Message, error) {
 	text = strings.TrimSpace(text)
 	replyToID = strings.TrimSpace(replyToID)
 	if text == "" {
@@ -1792,6 +2060,12 @@ func (m *Manager) Send(ctx context.Context, threadID int64, text, replyToID stri
 			ReplySourceType: 1,
 		}
 	}
+	if hotEmojiSize > 0 {
+		if hotEmojiSize > 3 {
+			hotEmojiSize = 3
+		}
+		task.HotEmojiSize = hotEmojiSize
+	}
 	resp, err := cli.ExecuteTasks(ctx, task)
 	if err != nil {
 		return nil, fmt.Errorf("send message: %w", err)
@@ -1799,21 +2073,103 @@ func (m *Manager) Send(ctx context.Context, threadID int64, text, replyToID stri
 
 	otidStr := strconv.FormatInt(otid, 10)
 	msgID := ""
-	if resp != nil {
-		for _, rep := range resp.LSReplaceOptimsiticMessage {
-			if rep.OfflineThreadingId == otidStr {
+	var rejectedReason string
+	var taskFailedReason string
+	extractSendResp := func(r *table.LSTable, curOtid string) {
+		if r == nil {
+			return
+		}
+		for _, rep := range r.LSReplaceOptimsiticMessage {
+			if rep.OfflineThreadingId == curOtid {
 				msgID = rep.MessageId
 				break
 			}
 		}
 		if msgID == "" {
-			for _, failed := range resp.LSMarkOptimisticMessageFailed {
-				return nil, fmt.Errorf("message rejected: %s", failed.Message)
+			for _, failed := range r.LSMarkOptimisticMessageFailed {
+				rejectedReason = failed.Message
+				break
 			}
-			for _, failed := range resp.LSHandleFailedTask {
-				return nil, fmt.Errorf("task failed: %s", failed.Message)
+			for _, failed := range r.LSHandleFailedTask {
+				taskFailedReason = failed.Message
+				break
 			}
 		}
+	}
+	extractSendResp(resp, otidStr)
+
+	if msgID == "" && (rejectedReason != "" || taskFailedReason != "") {
+		if createResp, createErr := cli.ExecuteTasks(ctx, &socket.CreateThreadTask{
+			ThreadFBID: threadID,
+			SyncGroup:  1,
+		}); createErr == nil && createResp != nil {
+			m.mu.Lock()
+			m.ingestTableLocked(createResp, false)
+			th = m.threads[threadID]
+			isEncrypted = th != nil && th.Encrypted
+			m.mu.Unlock()
+			if isEncrypted {
+				return m.sendE2EE(ctx, th, userID, userName, text, replyToID, replySender, replyText)
+			}
+		}
+
+		rejectedReason = ""
+		taskFailedReason = ""
+		otid = methods.GenerateEpochID()
+		otidStr = strconv.FormatInt(otid, 10)
+		task.Otid = otid
+		resp, err = cli.ExecuteTasks(ctx, task)
+		if err != nil {
+			return nil, fmt.Errorf("send message: %w", err)
+		}
+		extractSendResp(resp, otidStr)
+	}
+
+	if msgID == "" && rejectedReason != "" && threadID != MetaAIMessengerID {
+		m.mu.RLock()
+		curTh := m.threads[threadID]
+		hasE2EE := m.e2eeCli != nil
+		m.mu.RUnlock()
+		isOneToOne := curTh == nil || curTh.ThreadType == 0 || table.ThreadType(curTh.ThreadType).IsOneToOne()
+		if isOneToOne && hasE2EE {
+			m.mu.Lock()
+			curTh = m.threads[threadID]
+			if curTh == nil {
+				m.upsertThreadLocked(threadID, m.contacts[threadID], "", time.Now().UnixMilli(), 0, false, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, nil, false)
+				curTh = m.threads[threadID]
+			} else {
+				curTh.ThreadType = int64(table.ENCRYPTED_OVER_WA_ONE_TO_ONE)
+				curTh.Encrypted = true
+			}
+			m.mu.Unlock()
+			return m.sendE2EE(ctx, curTh, userID, userName, text, replyToID, replySender, replyText)
+		}
+	}
+
+	if msgID == "" && (rejectedReason != "" || taskFailedReason != "") {
+		m.mu.RLock()
+		curTh := m.threads[threadID]
+		var threadType int64
+		var enc bool
+		if curTh != nil {
+			threadType = curTh.ThreadType
+			enc = curTh.Encrypted
+		}
+		m.mu.RUnlock()
+		reason := rejectedReason
+		if reason == "" {
+			reason = taskFailedReason
+		}
+		m.logger.Warn().
+			Int64("thread_id", threadID).
+			Int64("thread_type", threadType).
+			Bool("encrypted", enc).
+			Str("reason", reason).
+			Msg("Send message rejected")
+		if rejectedReason != "" {
+			return nil, fmt.Errorf("message rejected: %s", rejectedReason)
+		}
+		return nil, fmt.Errorf("task failed: %s", taskFailedReason)
 	}
 	if msgID == "" {
 		msgID = "local." + otidStr
@@ -1859,10 +2215,15 @@ func (m *Manager) SendMedia(ctx context.Context, threadID int64, filePath string
 
 // SendMediaWithOptions uploads a local photo, file, or voice note to a standard or E2EE thread.
 func (m *Manager) SendMediaWithOptions(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int) (*Message, error) {
-	return m.sendMediaInternal(ctx, threadID, filePath, isVoice, durationMS, false)
+	return m.sendMediaInternal(ctx, threadID, filePath, isVoice, durationMS, false, false)
 }
 
-func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, allowInternal bool) (*Message, error) {
+// SendMediaCompressed uploads media and optionally resizes/re-encodes images before sending.
+func (m *Manager) SendMediaCompressed(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, compress bool) (*Message, error) {
+	return m.sendMediaInternal(ctx, threadID, filePath, isVoice, durationMS, false, compress)
+}
+
+func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, allowInternal bool, compress bool) (*Message, error) {
 	if threadID <= 0 {
 		return nil, fmt.Errorf("%w: invalid thread id", ErrBadInput)
 	}
@@ -1878,6 +2239,9 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 	media, err := readOutgoingMedia(filePath)
 	if err != nil {
 		return nil, err
+	}
+	if compress && !isVoice {
+		compressOutgoingImage(media)
 	}
 	if isVoice {
 		media.isVoice = true
@@ -1917,10 +2281,10 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 			}
 		}
 		mediaType := whatsmeow.MediaDocument
-		if media.isImage {
-			mediaType = whatsmeow.MediaImage
-		} else if media.isVideo {
+		if media.isVideo || strings.EqualFold(media.mimeType, "image/gif") {
 			mediaType = whatsmeow.MediaVideo
+		} else if media.isImage {
+			mediaType = whatsmeow.MediaImage
 		} else if media.isVoice || strings.HasPrefix(media.mimeType, "audio/") {
 			mediaType = whatsmeow.MediaAudio
 		}
@@ -2030,7 +2394,12 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 			msg.ImagePath = saved
 		}
 	} else {
-		msg.Kind = "file"
+		if media.isVoice || strings.HasPrefix(strings.ToLower(media.mimeType), "audio/") {
+			msg.Kind = "audio"
+			msg.AudioDurationMs = int64(media.durationMS)
+		} else {
+			msg.Kind = "file"
+		}
 		msg.FileName = media.fileName
 		msg.FileSize = int64(len(media.data))
 		msg.FileMime = media.mimeType
@@ -2078,21 +2447,75 @@ func (m *Manager) MarkRead(ctx context.Context, threadID int64) error {
 		m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
 	}
 	isEncrypted := th.Encrypted
+	threadType := th.ThreadType
+	hasActivity := th.LastActivityMs > 0 || len(m.messages[threadID]) > 0
+	var e2eeBySender map[int64][]waTypes.MessageID
+	if isEncrypted && hasActivity {
+		msgs := m.messages[threadID]
+		isGroup := threadType == int64(table.ENCRYPTED_OVER_WA_GROUP)
+		collected := 0
+		for i := len(msgs) - 1; i >= 0 && collected < 20; i-- {
+			msg := msgs[i]
+			if msg == nil || msg.IsSelf || msg.ID == "" {
+				continue
+			}
+			if isGroup && msg.SenderID <= 0 {
+				continue
+			}
+			senderKey := int64(0)
+			if isGroup {
+				senderKey = msg.SenderID
+			}
+			if e2eeBySender == nil {
+				e2eeBySender = make(map[int64][]waTypes.MessageID)
+			}
+			e2eeBySender[senderKey] = append(e2eeBySender[senderKey], waTypes.MessageID(msg.ID))
+			collected++
+		}
+	}
+	e2ee := m.e2eeCli
 	cli := m.cli
 	connected := m.connected
 	m.mu.Unlock()
 
+	if !hasActivity {
+		return nil
+	}
+
 	go m.persistCacheSnapshot()
 
-	if connected && cli != nil {
-		sg := int64(1)
-		if isEncrypted {
-			sg = 95
+	if isEncrypted {
+		if e2ee != nil && e2ee.IsConnected() && len(e2eeBySender) > 0 {
+			server := waTypes.MessengerServer
+			if threadType == int64(table.ENCRYPTED_OVER_WA_GROUP) {
+				server = waTypes.GroupServer
+			}
+			chatJID := waTypes.JID{
+				User:   strconv.FormatInt(threadID, 10),
+				Server: server,
+			}
+			readAt := time.UnixMilli(watermark)
+			for senderID, ids := range e2eeBySender {
+				senderJID := waTypes.EmptyJID
+				if threadType == int64(table.ENCRYPTED_OVER_WA_GROUP) && senderID > 0 {
+					senderJID = waTypes.JID{
+						User:   strconv.FormatInt(senderID, 10),
+						Server: waTypes.MessengerServer,
+					}
+				}
+				if err := e2ee.MarkRead(ctx, ids, readAt, chatJID, senderJID); err != nil {
+					m.logger.Warn().Err(err).Int64("thread_id", threadID).Msg("E2EE MarkRead failed")
+				}
+			}
 		}
+		return nil
+	}
+
+	if connected && cli != nil {
 		if _, err := cli.ExecuteTasks(ctx, &socket.ThreadMarkReadTask{
 			ThreadId:            threadID,
 			LastReadWatermarkTs: watermark,
-			SyncGroup:           sg,
+			SyncGroup:           1,
 		}); err != nil {
 			m.logger.Warn().Err(err).Int64("thread_id", threadID).Msg("MarkRead task failed")
 			return fmt.Errorf("mark read: %w", err)
@@ -2102,1795 +2525,12 @@ func (m *Manager) MarkRead(ctx context.Context, threadID int64) error {
 }
 
 // React toggles or sets a reaction emoji on a message and syncs to Meta.
-func (m *Manager) React(ctx context.Context, threadID int64, messageID, emoji string) error {
-	messageID = strings.TrimSpace(messageID)
-	emoji = strings.TrimSpace(emoji)
-	if threadID <= 0 || messageID == "" {
-		return fmt.Errorf("%w: thread_id and message_id are required", ErrBadInput)
-	}
-
-	m.mu.Lock()
-	if !m.loggedIn {
-		m.mu.Unlock()
-		return ErrNotLoggedIn
-	}
-	th, ok := m.threads[threadID]
-	if !ok {
-		m.mu.Unlock()
-		return ErrThreadNotFound
-	}
-	var targetMsg *Message
-	for _, msg := range m.messages[threadID] {
-		if msg != nil && msg.ID == messageID {
-			targetMsg = msg
-			break
-		}
-	}
-	actorID := m.userID
-	actorStr := strconv.FormatInt(actorID, 10)
-	if actorID == 0 {
-		actorStr = "self"
-	}
-	applied := emoji
-	if targetMsg != nil && applied != "" && targetMsg.Reactions[actorStr] == applied {
-		applied = ""
-	}
-	targetIsSelf := targetMsg != nil && targetMsg.IsSelf
-	targetSenderID := int64(0)
-	if targetMsg != nil {
-		targetSenderID = targetMsg.SenderID
-	}
-	m.applyReactionLocked(threadID, messageID, actorStr, applied, true)
-	isEncrypted := th.Encrypted
-	threadType := th.ThreadType
-	cli := m.cli
-	connected := m.connected
-	m.mu.Unlock()
-
-	go m.persistCacheSnapshot()
-
-	if !connected {
-		return nil
-	}
-	if isEncrypted {
-		server := waTypes.MessengerServer
-		if threadType == int64(table.ENCRYPTED_OVER_WA_GROUP) {
-			server = waTypes.GroupServer
-		}
-		chatJID := waTypes.JID{
-			User:   strconv.FormatInt(threadID, 10),
-			Server: server,
-		}
-		key := &waCommon.MessageKey{
-			RemoteJID: proto.String(chatJID.String()),
-			FromMe:    proto.Bool(targetIsSelf),
-			ID:        proto.String(messageID),
-		}
-		if server == waTypes.GroupServer && !targetIsSelf && targetSenderID > 0 {
-			part := waTypes.JID{User: strconv.FormatInt(targetSenderID, 10), Server: waTypes.MessengerServer}.String()
-			key.Participant = proto.String(part)
-		}
-		nowMs := time.Now().UnixMilli()
-		waMsg := &waConsumerApplication.ConsumerApplication{
-			Payload: &waConsumerApplication.ConsumerApplication_Payload{
-				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
-					Content: &waConsumerApplication.ConsumerApplication_Content{
-						Content: &waConsumerApplication.ConsumerApplication_Content_ReactionMessage{
-							ReactionMessage: &waConsumerApplication.ConsumerApplication_ReactionMessage{
-								Key:               key,
-								Text:              proto.String(applied),
-								SenderTimestampMS: proto.Int64(nowMs),
-							},
-						},
-					},
-				},
-			},
-		}
-		reactID := strconv.FormatInt(methods.GenerateEpochID()&^(0x1f<<17), 10)
-		if _, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, nil, whatsmeow.SendRequestExtra{
-			ID: reactID,
-		}); err != nil {
-			m.logger.Warn().Err(err).Int64("thread_id", threadID).Str("message_id", messageID).Msg("Send E2EE reaction failed")
-			return fmt.Errorf("send E2EE reaction: %w", err)
-		}
-		m.logger.Info().Int64("thread_id", threadID).Str("message_id", messageID).Str("emoji", applied).Bool("e2ee", true).Msg("Sent reaction")
-		return nil
-	}
-
-	if cli == nil {
-		return nil
-	}
-	if err := cli.WaitUntilCanSendMessages(ctx, connectWaitTimeout); err != nil {
-		return fmt.Errorf("%w: %v", ErrNotConnected, err)
-	}
-	task := &socket.SendReactionTask{
-		ThreadKey:       threadID,
-		TimestampMs:     time.Now().UnixMilli(),
-		MessageID:       messageID,
-		ActorID:         actorID,
-		Reaction:        applied,
-		SyncGroup:       1,
-		SendAttribution: table.MESSENGER_INBOX_IN_THREAD,
-	}
-	if _, err := cli.ExecuteTasks(ctx, task); err != nil {
-		m.logger.Warn().Err(err).Int64("thread_id", threadID).Str("message_id", messageID).Msg("Send reaction task failed")
-		return fmt.Errorf("send reaction: %w", err)
-	}
-	m.logger.Info().Int64("thread_id", threadID).Str("message_id", messageID).Str("emoji", applied).Bool("e2ee", false).Msg("Sent reaction")
-	return nil
-}
-
-// Unsend revokes/unsends a previously sent message and updates local state immediately.
-func (m *Manager) Unsend(ctx context.Context, threadID int64, messageID string) error {
-	messageID = strings.TrimSpace(messageID)
-	if threadID <= 0 || messageID == "" {
-		return fmt.Errorf("%w: thread_id and message_id are required", ErrBadInput)
-	}
-	m.mu.Lock()
-	if !m.loggedIn {
-		m.mu.Unlock()
-		return ErrNotLoggedIn
-	}
-	th, ok := m.threads[threadID]
-	if !ok {
-		m.mu.Unlock()
-		return ErrThreadNotFound
-	}
-	for _, msg := range m.messages[threadID] {
-		if msg != nil && msg.ID == messageID {
-			msg.Text = "Message unsent"
-			msg.Kind = "unsent"
-			msg.CallType = ""
-			msg.CallMissed = false
-			msg.FileName = ""
-			msg.FileSize = 0
-			msg.FileMime = ""
-			msg.FilePath = ""
-			msg.ImagePath = ""
-			msg.LinkURL = ""
-			msg.LinkTitle = ""
-			msg.LinkDesc = ""
-			msg.LinkImagePath = ""
-			msg.ReplyToID = ""
-			msg.ReplyToSender = ""
-			msg.ReplyToText = ""
-			msg.Reactions = nil
-			cp := cloneMessage(msg)
-			m.pushEventLocked(Event{Type: "message", ThreadID: threadID, Message: &cp})
-			break
-		}
-	}
-	isEncrypted := th.Encrypted
-	threadType := th.ThreadType
-	cli := m.cli
-	connected := m.connected
-	m.mu.Unlock()
-
-	go m.persistCacheSnapshot()
-
-	if !connected {
-		return nil
-	}
-	if isEncrypted {
-		server := waTypes.MessengerServer
-		if threadType == int64(table.ENCRYPTED_OVER_WA_GROUP) {
-			server = waTypes.GroupServer
-		}
-		chatJID := waTypes.JID{
-			User:   strconv.FormatInt(threadID, 10),
-			Server: server,
-		}
-		waMsg := &waConsumerApplication.ConsumerApplication{
-			Payload: &waConsumerApplication.ConsumerApplication_Payload{
-				Payload: &waConsumerApplication.ConsumerApplication_Payload_ApplicationData{
-					ApplicationData: &waConsumerApplication.ConsumerApplication_ApplicationData{
-						ApplicationContent: &waConsumerApplication.ConsumerApplication_ApplicationData_Revoke{
-							Revoke: &waConsumerApplication.ConsumerApplication_RevokeMessage{
-								Key: &waCommon.MessageKey{
-									RemoteJID: proto.String(chatJID.String()),
-									FromMe:    proto.Bool(true),
-									ID:        proto.String(messageID),
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-		revokeID := strconv.FormatInt(methods.GenerateEpochID(), 10)
-		if _, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, &waMsgApplication.MessageApplication_Metadata{}, whatsmeow.SendRequestExtra{
-			ID: revokeID,
-		}); err != nil {
-			m.logger.Warn().Err(err).Int64("thread_id", threadID).Str("message_id", messageID).Msg("Send E2EE unsend failed")
-			return fmt.Errorf("unsend E2EE: %w", err)
-		}
-		return nil
-	}
-	if cli == nil {
-		return nil
-	}
-	if _, err := cli.ExecuteTasks(ctx, &socket.DeleteMessageTask{MessageId: messageID}); err != nil {
-		m.logger.Warn().Err(err).Int64("thread_id", threadID).Str("message_id", messageID).Msg("Unsend task failed")
-		return fmt.Errorf("unsend: %w", err)
-	}
-	return nil
-}
-
-// EditMessage edits a previously sent self text message.
-func (m *Manager) EditMessage(ctx context.Context, threadID int64, messageID, newText string) error {
-	messageID = strings.TrimSpace(messageID)
-	newText = strings.TrimSpace(newText)
-	if threadID <= 0 || messageID == "" || newText == "" {
-		return fmt.Errorf("%w: thread_id, message_id, and text are required", ErrBadInput)
-	}
-	m.mu.Lock()
-	if !m.loggedIn {
-		m.mu.Unlock()
-		return ErrNotLoggedIn
-	}
-	th, ok := m.threads[threadID]
-	if !ok {
-		m.mu.Unlock()
-		return ErrThreadNotFound
-	}
-	var target *Message
-	for _, msg := range m.messages[threadID] {
-		if msg != nil && msg.ID == messageID {
-			target = msg
-			break
-		}
-	}
-	if target == nil {
-		m.mu.Unlock()
-		return fmt.Errorf("%w: message not found", ErrBadInput)
-	}
-	if !target.IsSelf || target.Kind == "unsent" {
-		m.mu.Unlock()
-		return fmt.Errorf("%w: only active self messages can be edited", ErrBadInput)
-	}
-	oldText := target.Text
-	target.Text = newText
-	m.refreshThreadSnippetFromMsgLocked(target, true)
-	cp := cloneMessage(target)
-	m.pushEventLocked(Event{Type: "message", ThreadID: threadID, Message: &cp})
-	isEncrypted := th.Encrypted
-	threadType := th.ThreadType
-	cli := m.cli
-	connected := m.connected
-	m.mu.Unlock()
-
-	if !connected {
-		go m.persistCacheSnapshot()
-		return nil
-	}
-
-	var sendErr error
-	if isEncrypted {
-		server := waTypes.MessengerServer
-		if threadType == int64(table.ENCRYPTED_OVER_WA_GROUP) {
-			server = waTypes.GroupServer
-		}
-		chatJID := waTypes.JID{
-			User:   strconv.FormatInt(threadID, 10),
-			Server: server,
-		}
-		waMsg := &waConsumerApplication.ConsumerApplication{
-			Payload: &waConsumerApplication.ConsumerApplication_Payload{
-				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
-					Content: &waConsumerApplication.ConsumerApplication_Content{
-						Content: &waConsumerApplication.ConsumerApplication_Content_EditMessage{
-							EditMessage: &waConsumerApplication.ConsumerApplication_EditMessage{
-								Key: &waCommon.MessageKey{
-									RemoteJID: proto.String(chatJID.String()),
-									FromMe:    proto.Bool(true),
-									ID:        proto.String(messageID),
-								},
-								Message:     &waCommon.MessageText{Text: proto.String(newText)},
-								TimestampMS: proto.Int64(time.Now().UnixMilli()),
-							},
-						},
-					},
-				},
-			},
-		}
-		editID := strconv.FormatInt(methods.GenerateEpochID(), 10)
-		_, sendErr = m.sendFBMessageWithRetry(ctx, chatJID, waMsg, &waMsgApplication.MessageApplication_Metadata{}, whatsmeow.SendRequestExtra{ID: editID})
-	} else if cli != nil {
-		_, sendErr = cli.ExecuteTasks(ctx, &socket.EditMessageTask{
-			MessageID: messageID,
-			Text:      newText,
-		})
-	}
-	if sendErr != nil {
-		m.mu.Lock()
-		if target.Text == newText {
-			target.Text = oldText
-			m.refreshThreadSnippetFromMsgLocked(target, true)
-			rev := cloneMessage(target)
-			m.pushEventLocked(Event{Type: "message", ThreadID: threadID, Message: &rev})
-		}
-		m.mu.Unlock()
-		return fmt.Errorf("edit message: %w", sendErr)
-	}
-	go m.persistCacheSnapshot()
-	return nil
-}
-
-// ForwardMessage forwards a message (text and/or cached media) to targetThreadID.
-func (m *Manager) ForwardMessage(ctx context.Context, fromThreadID int64, messageID string, toThreadID int64) error {
-	messageID = strings.TrimSpace(messageID)
-	if fromThreadID <= 0 || toThreadID <= 0 || messageID == "" {
-		return fmt.Errorf("%w: valid source, target, and message_id are required", ErrBadInput)
-	}
-	m.mu.RLock()
-	if !m.loggedIn {
-		m.mu.RUnlock()
-		return ErrNotLoggedIn
-	}
-	var src *Message
-	for _, msg := range m.messages[fromThreadID] {
-		if msg != nil && msg.ID == messageID {
-			cp := cloneMessage(msg)
-			src = &cp
-			break
-		}
-	}
-	m.mu.RUnlock()
-	if src == nil || src.Kind == "unsent" {
-		return fmt.Errorf("%w: message cannot be forwarded", ErrBadInput)
-	}
-	mediaPath := src.ImagePath
-	if mediaPath == "" {
-		mediaPath = src.FilePath
-	}
-	if mediaPath != "" {
-		if _, err := m.sendMediaInternal(ctx, toThreadID, mediaPath, false, 0, true); err != nil {
-			return err
-		}
-	}
-	text := strings.TrimSpace(src.Text)
-	if text == "" || isMediaPlaceholder(text) {
-		if mediaPath != "" {
-			return nil
-		}
-		text = firstNonEmpty(src.LinkURL, src.LinkTitle, src.FileName)
-	}
-	if text == "" {
-		return fmt.Errorf("%w: nothing to forward", ErrBadInput)
-	}
-	_, err := m.Send(ctx, toThreadID, text, "")
-	return err
-}
-
-// SearchContacts searches local contacts/threads and live Messenger search when connected.
-func (m *Manager) SearchContacts(ctx context.Context, query string) ([]ContactView, error) {
-	q := strings.ToLower(strings.TrimSpace(query))
-	m.mu.RLock()
-	if !m.loggedIn {
-		m.mu.RUnlock()
-		return nil, ErrNotLoggedIn
-	}
-	cli := m.cli
-	connected := m.connected
-	userID := m.userID
-	byID := make(map[int64]ContactView)
-	addContact := func(id int64, name, avatar string) {
-		name = strings.TrimSpace(name)
-		if id <= 0 || id == userID || name == "" {
-			return
-		}
-		if q != "" && !strings.Contains(strings.ToLower(name), q) && !strings.Contains(strconv.FormatInt(id, 10), q) {
-			return
-		}
-		if cur, exists := byID[id]; !exists || (cur.AvatarPath == "" && avatar != "") {
-			byID[id] = ContactView{ID: id, Name: name, AvatarPath: avatar}
-		}
-	}
-	for id, name := range m.contacts {
-		av := ""
-		if th := m.threads[id]; th != nil {
-			av = th.AvatarPath
-		}
-		addContact(id, name, av)
-	}
-	for _, th := range m.threads {
-		if th == nil {
-			continue
-		}
-		if th.ThreadType == 0 || table.ThreadType(th.ThreadType).IsOneToOne() {
-			addContact(th.ID, th.Name, th.AvatarPath)
-		}
-	}
-	addContact(MetaAIMessengerID, "Meta AI", "")
-	m.mu.RUnlock()
-
-	if q != "" && connected && cli != nil {
-		searchCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		resp, err := cli.ExecuteTasks(searchCtx, &socket.SearchUserTask{
-			Query: strings.TrimSpace(query),
-			SupportedTypes: []table.SearchType{
-				table.SearchTypeContact, table.SearchTypeGroup, table.SearchTypePage, table.SearchTypeNonContact,
-				table.SearchTypeAIBot,
-				table.SearchTypeIGContactFollowing, table.SearchTypeIGContactNonFollowing,
-				table.SearchTypeIGNonContactFollowing, table.SearchTypeIGNonContactNonFollowing,
-				table.SearchTypeCommunityMessagingThread,
-			},
-			SurfaceType: 5,
-		})
-		cancel()
-		if err == nil && resp != nil {
-			m.mu.Lock()
-			for _, sr := range resp.LSInsertSearchResult {
-				if sr == nil {
-					continue
-				}
-				id := sr.GetFBID()
-				if id <= 0 {
-					id, _ = strconv.ParseInt(sr.ResultId, 10, 64)
-				}
-				name := strings.TrimSpace(sr.GetName())
-				if id <= 0 || id == userID || name == "" {
-					continue
-				}
-				if m.contacts[id] == "" {
-					m.contacts[id] = name
-				}
-				if _, exists := byID[id]; !exists {
-					av := ""
-					if th := m.threads[id]; th != nil {
-						av = th.AvatarPath
-					}
-					byID[id] = ContactView{ID: id, Name: name, AvatarPath: av}
-				}
-			}
-			m.mu.Unlock()
-		}
-	}
-
-	out := make([]ContactView, 0, len(byID))
-	for _, c := range byID {
-		out = append(out, c)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		li := strings.ToLower(out[i].Name)
-		lj := strings.ToLower(out[j].Name)
-		if li != lj {
-			return li < lj
-		}
-		return out[i].ID < out[j].ID
-	})
-	if len(out) > 60 {
-		out = out[:60]
-	}
-	return out, nil
-}
-
-// SetTyping updates typing presence for a thread.
-func (m *Manager) SetTyping(ctx context.Context, threadID int64, typing bool) error {
-	if threadID <= 0 {
-		return fmt.Errorf("%w: invalid thread id", ErrBadInput)
-	}
-	m.mu.RLock()
-	if !m.loggedIn {
-		m.mu.RUnlock()
-		return ErrNotLoggedIn
-	}
-	th := m.threads[threadID]
-	isEncrypted := th != nil && th.Encrypted
-	threadType := int64(0)
-	if th != nil {
-		threadType = th.ThreadType
-	}
-	cli := m.cli
-	e2ee := m.e2eeCli
-	e2eeReady := m.e2eeConnected
-	connected := m.connected
-	m.mu.RUnlock()
-
-	if !connected {
-		return nil
-	}
-	if isEncrypted {
-		if e2ee == nil || !e2eeReady {
-			return nil
-		}
-		server := waTypes.MessengerServer
-		if threadType == int64(table.ENCRYPTED_OVER_WA_GROUP) {
-			server = waTypes.GroupServer
-		}
-		chatJID := waTypes.JID{
-			User:   strconv.FormatInt(threadID, 10),
-			Server: server,
-		}
-		state := waTypes.ChatPresencePaused
-		if typing {
-			state = waTypes.ChatPresenceComposing
-		}
-		_ = e2ee.SendChatPresence(ctx, chatJID, state, waTypes.ChatPresenceMediaText)
-		return nil
-	}
-	if cli == nil {
-		return nil
-	}
-	isGroup := int64(0)
-	if !table.ThreadType(threadType).IsOneToOne() && threadType != 0 {
-		isGroup = 1
-	}
-	isTyping := int64(0)
-	if typing {
-		isTyping = 1
-	}
-	_, _ = cli.ExecuteTasks(ctx, &socket.UpdatePresenceTask{
-		ThreadKey:     threadID,
-		IsGroupThread: isGroup,
-		IsTyping:      isTyping,
-		SyncGroup:     1,
-		ThreadType:    threadType,
-	})
-	return nil
-}
-
 // Logs returns recent daemon log lines.
 func (m *Manager) Logs() string {
 	if m.logs == nil {
 		return ""
 	}
 	return m.logs.String()
-}
-
-func isRetryableE2EESendErr(parentCtx context.Context, err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, whatsmeow.ErrMessageTimedOut) ||
-		errors.Is(err, whatsmeow.ErrNotConnected) ||
-		errors.Is(err, whatsmeow.ErrIQTimedOut) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "timed out waiting for message send response") ||
-		strings.Contains(msg, "websocket not connected") ||
-		strings.Contains(msg, "not connected") ||
-		strings.Contains(msg, "use of closed network connection") ||
-		strings.Contains(msg, "connection reset") ||
-		strings.Contains(msg, "broken pipe") ||
-		strings.Contains(msg, "eof") {
-		return true
-	}
-	if errors.Is(err, context.DeadlineExceeded) && (parentCtx == nil || parentCtx.Err() == nil) {
-		return true
-	}
-	return false
-}
-
-func (m *Manager) waitForE2EE(ctx context.Context, timeout time.Duration) (*whatsmeow.Client, error) {
-	deadline := time.After(timeout)
-	ticker := time.NewTicker(150 * time.Millisecond)
-	defer ticker.Stop()
-
-	triggeredConnect := false
-	for {
-		m.mu.RLock()
-		e2ee := m.e2eeCli
-		ready := m.e2eeConnected
-		status := m.e2eeStatus
-		loggedIn := m.loggedIn
-		cli := m.cli
-		m.mu.RUnlock()
-
-		if e2ee != nil && ready && e2ee.IsConnected() {
-			return e2ee, nil
-		}
-		if loggedIn && cli != nil && !triggeredConnect {
-			if e2ee == nil {
-				triggeredConnect = true
-				go m.connectE2EE()
-			} else if !e2ee.IsConnected() &&
-				status != "connecting" &&
-				status != "reconnecting" &&
-				status != "registering" &&
-				status != "re-registering" {
-				triggeredConnect = true
-				go m.ReconnectE2EE()
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-deadline:
-			return nil, fmt.Errorf("%w: E2EE connection not ready", ErrNotConnected)
-		case <-ticker.C:
-		}
-	}
-}
-
-func (m *Manager) sendFBMessageWithRetry(
-	ctx context.Context,
-	chatJID waTypes.JID,
-	waMsg *waConsumerApplication.ConsumerApplication,
-	appMeta *waMsgApplication.MessageApplication_Metadata,
-	extra whatsmeow.SendRequestExtra,
-) (whatsmeow.SendResponse, error) {
-	e2ee, err := m.waitForE2EE(ctx, 8*time.Second)
-	if err != nil {
-		return whatsmeow.SendResponse{}, err
-	}
-	attemptCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	resp, sendErr := e2ee.SendFBMessage(attemptCtx, chatJID, waMsg, appMeta, extra)
-	cancel()
-	if sendErr == nil || !isRetryableE2EESendErr(ctx, sendErr) {
-		return resp, sendErr
-	}
-
-	m.logger.Warn().
-		Err(sendErr).
-		Stringer("chat_jid", chatJID).
-		Str("msg_id", extra.ID).
-		Msg("E2EE send timed out or disconnected, reconnecting and retrying once")
-	m.ReconnectE2EE()
-
-	e2ee2, waitErr := m.waitForE2EE(ctx, 12*time.Second)
-	if waitErr != nil {
-		return whatsmeow.SendResponse{}, sendErr
-	}
-	retryCtx, cancel2 := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel2()
-	return e2ee2.SendFBMessage(retryCtx, chatJID, waMsg, appMeta, extra)
-}
-
-func (m *Manager) sendE2EE(
-	ctx context.Context,
-	th *Thread,
-	userID int64,
-	userName string,
-	text string,
-	replyToID string,
-	replySender string,
-	replyText string,
-) (*Message, error) {
-	server := waTypes.MessengerServer
-	if th.ThreadType == int64(table.ENCRYPTED_OVER_WA_GROUP) {
-		server = waTypes.GroupServer
-	}
-	chatJID := waTypes.JID{
-		User:   strconv.FormatInt(th.ID, 10),
-		Server: server,
-	}
-	msgID := strconv.FormatInt(methods.GenerateEpochID(), 10)
-	waMsg := &waConsumerApplication.ConsumerApplication{
-		Payload: &waConsumerApplication.ConsumerApplication_Payload{
-			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
-				Content: &waConsumerApplication.ConsumerApplication_Content{
-					Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
-						MessageText: &waCommon.MessageText{
-							Text: proto.String(text),
-						},
-					},
-				},
-			},
-		},
-	}
-	appMeta := &waMsgApplication.MessageApplication_Metadata{}
-	if replyToID != "" {
-		appMeta.QuotedMessage = &waMsgApplication.MessageApplication_Metadata_QuotedMessage{
-			StanzaID:  proto.String(replyToID),
-			RemoteJID: proto.String(chatJID.String()),
-		}
-	}
-	m.logger.Info().Stringer("chat_jid", chatJID).Int64("thread_type", th.ThreadType).Msg("Sending E2EE message")
-	resp, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, appMeta, whatsmeow.SendRequestExtra{
-		ID: msgID,
-	})
-	if err != nil {
-		m.logger.Err(err).Stringer("chat_jid", chatJID).Msg("SendFBMessage failed")
-		return nil, fmt.Errorf("send E2EE message (%s): %w", chatJID.String(), err)
-	}
-	ts := resp.Timestamp.UnixMilli()
-	if ts <= 0 {
-		ts = time.Now().UnixMilli()
-	}
-	msg := &Message{
-		ID:            msgID,
-		ThreadID:      th.ID,
-		SenderID:      userID,
-		SenderName:    userName,
-		Text:          text,
-		ReplyToID:     replyToID,
-		ReplyToSender: replySender,
-		ReplyToText:   replyText,
-		TimestampMs:   ts,
-		IsSelf:        true,
-	}
-	m.mu.Lock()
-	m.upsertMessageLocked(msg, false)
-	m.mu.Unlock()
-	go m.persistCacheSnapshot()
-
-	out := *msg
-	return &out, nil
-}
-
-func (m *Manager) setE2EEState(connected bool, status string) {
-	m.mu.Lock()
-	m.e2eeConnected = connected
-	m.e2eeStatus = status
-	m.mu.Unlock()
-	m.publishStatusLockedOut()
-}
-
-// ReconnectE2EE disconnects any existing E2EE client and restarts E2EE registration/connection.
-func (m *Manager) ReconnectE2EE() {
-	m.mu.Lock()
-	e2ee := m.e2eeCli
-	m.e2eeCli = nil
-	m.e2eeConnected = false
-	m.e2eeStatus = "reconnecting"
-	m.mu.Unlock()
-	if e2ee != nil {
-		e2ee.Disconnect()
-	}
-	m.publishStatusLockedOut()
-	go m.connectE2EE()
-}
-
-func (m *Manager) connectE2EE() {
-	m.e2eeMu.Lock()
-	defer m.e2eeMu.Unlock()
-
-	m.mu.RLock()
-	cli := m.cli
-	userID := m.userID
-	existing := m.e2eeCli
-	loggedIn := m.loggedIn
-	m.mu.RUnlock()
-
-	if !loggedIn || cli == nil || existing != nil || userID == 0 {
-		return
-	}
-
-	ctx := context.Background()
-	waLogger := waLog.Zerolog(m.logger.With().Str("component", "whatsmeow").Logger())
-	dev, isNew, err := m.waStore.LoadOrCreateDevice(waLogger)
-	if err != nil {
-		m.logger.Err(err).Msg("Failed to load or create E2EE device")
-		m.setE2EEState(false, "error: store: "+err.Error())
-		return
-	}
-	if dev.FacebookUUID == uuid.Nil {
-		dev.FacebookUUID = uuid.New()
-	}
-	cli.SetDevice(dev)
-
-	if isNew || dev.ID == nil || dev.ID.IsEmpty() {
-		m.logger.Info().Msg("Registering new E2EE device")
-		m.setE2EEState(false, "registering")
-		regCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		err = cli.RegisterE2EE(regCtx, userID)
-		cancel()
-		if err != nil {
-			m.logger.Err(err).Msg("Failed to register E2EE device")
-			m.setE2EEState(false, "error: register: "+err.Error())
-			return
-		}
-		if err = dev.Save(ctx); err != nil {
-			m.logger.Err(err).Msg("Failed to save E2EE device")
-			m.setE2EEState(false, "error: save device: "+err.Error())
-			return
-		}
-	}
-
-	cli.E2EELogger = newWACallProbeLogger(m.logger)
-	e2eeCli, err := cli.PrepareE2EEClient()
-	if err != nil {
-		m.logger.Err(err).Msg("Failed to prepare E2EE client")
-		m.setE2EEState(false, "error: prepare: "+err.Error())
-		return
-	}
-	e2eeCli.AddEventHandler(m.handleWAEvent)
-
-	m.mu.Lock()
-	if m.cli != cli || !m.loggedIn {
-		m.mu.Unlock()
-		return
-	}
-	m.e2eeCli = e2eeCli
-	m.e2eeStatus = "connecting"
-	m.mu.Unlock()
-	m.publishStatusLockedOut()
-
-	if err = e2eeCli.Connect(); err != nil {
-		m.logger.Err(err).Msg("Failed to connect E2EE socket")
-		m.mu.Lock()
-		m.e2eeCli = nil
-		m.mu.Unlock()
-		m.setE2EEState(false, "error: connect: "+err.Error())
-	}
-}
-
-func (m *Manager) handleWAEvent(rawEvt any) {
-	switch evt := rawEvt.(type) {
-	case *events.Connected:
-		m.mu.Lock()
-		m.e2eeConnected = true
-		m.e2eeStatus = "connected"
-		m.e2eeResetTried = false
-		m.presenceSubscribed = make(map[int64]bool)
-		e2ee := m.e2eeCli
-		var recentThreads []*Thread
-		for _, th := range m.threads {
-			if th.ThreadType == 0 || table.ThreadType(th.ThreadType).IsOneToOne() {
-				cp := *th
-				recentThreads = append(recentThreads, &cp)
-			}
-		}
-		m.mu.Unlock()
-		sort.Slice(recentThreads, func(i, j int) bool {
-			return recentThreads[i].LastActivityMs > recentThreads[j].LastActivityMs
-		})
-		if len(recentThreads) > 15 {
-			recentThreads = recentThreads[:15]
-		}
-		m.logger.Info().Msg("E2EE socket connected, sending available presence")
-		if e2ee != nil {
-			go func(targets []*Thread) {
-				if err := e2ee.SendPresence(context.Background(), waTypes.PresenceAvailable); err != nil {
-					m.logger.Warn().Err(err).Msg("Failed to send E2EE available presence")
-					return
-				}
-				for _, th := range targets {
-					m.subscribePresenceForThread(th.ID)
-				}
-			}(recentThreads)
-		}
-		m.publishStatusLockedOut()
-	case *events.OfflineSyncCompleted:
-		m.logger.Info().Int("count", evt.Count).Msg("E2EE offline sync completed")
-	case *events.UndecryptableMessage:
-		m.logger.Warn().
-			Stringer("chat", evt.Info.Chat).
-			Stringer("sender", evt.Info.Sender).
-			Str("id", evt.Info.ID).
-			Bool("unavailable", evt.IsUnavailable).
-			Str("unavailable_type", string(evt.UnavailableType)).
-			Msg("E2EE undecryptable message")
-	case *events.Disconnected:
-		m.logger.Warn().Msg("E2EE socket disconnected")
-		m.setE2EEState(false, "disconnected")
-	case *events.CATRefreshError:
-		errText := "CAT refresh failed"
-		if evt.Error != nil {
-			errText = evt.Error.Error()
-		}
-		m.logger.Warn().Str("err", errText).Msg("E2EE CATRefreshError")
-		m.setE2EEState(false, "error: CAT: "+errText)
-	case *events.LoggedOut:
-		desc := evt.PermanentDisconnectDescription()
-		m.logger.Warn().Str("reason", desc).Msg("E2EE LoggedOut")
-		m.setE2EEState(false, "error: logged out: "+desc)
-	case *events.ConnectFailure:
-		m.mu.Lock()
-		m.e2eeConnected = false
-		tried := m.e2eeResetTried
-		if (evt.Reason == events.ConnectFailureNotFound || evt.Reason == events.ConnectFailureClientUnknown) && !tried {
-			m.e2eeResetTried = true
-			e2ee := m.e2eeCli
-			m.e2eeCli = nil
-			m.e2eeStatus = "re-registering"
-			m.mu.Unlock()
-			if e2ee != nil {
-				e2ee.Disconnect()
-			}
-			_ = m.waStore.Clear()
-			m.publishStatusLockedOut()
-			go m.connectE2EE()
-			return
-		}
-		desc := evt.PermanentDisconnectDescription()
-		m.e2eeStatus = "error: " + desc
-		m.mu.Unlock()
-		m.logger.Warn().Str("reason", desc).Msg("E2EE ConnectFailure")
-		m.publishStatusLockedOut()
-	case *events.FBMessage:
-		m.logger.Info().
-			Stringer("chat", evt.Info.Chat).
-			Stringer("sender", evt.Info.Sender).
-			Str("id", evt.Info.ID).
-			Type("msg_type", evt.Message).
-			Msg("E2EE FBMessage received")
-		m.ingestWAMessage(evt)
-	default:
-		if callEvt, ok := rawEvt.(*events.FBCallEvent); ok {
-			m.logWACallEvent(rawEvt)
-			m.ingestWACallEvent(callEvt)
-			if strings.EqualFold(strings.TrimSpace(callEvt.EventType), "started") &&
-				strings.Contains(strings.ToLower(callEvt.CallType), "video") &&
-				callEvt.ServerInfoData != "" {
-				var upgradedConf string
-				m.mu.Lock()
-				if m.activeCall != nil && m.activeCall.info.ServerInfoData == callEvt.ServerInfoData && m.activeCall.info.CallType != "video" {
-					m.activeCall.info.CallType = "video"
-					upgradedConf = m.activeCall.info.ConferenceName
-					updatedEvt := m.activeCall.info
-					m.pushEventLocked(Event{
-						Type: "call",
-						Call: &updatedEvt,
-					})
-				}
-				m.mu.Unlock()
-				if upgradedConf != "" {
-					m.logger.Info().
-						Str("conference", upgradedConf).
-						Str("server_info_data", callEvt.ServerInfoData).
-						Msg("Upgraded active call to video from FBCallEvent")
-				}
-			}
-			return
-		}
-		if m.logWACallEvent(rawEvt) {
-			return
-		}
-		switch evt := rawEvt.(type) {
-		case *events.ChatPresence:
-			tid, _ := strconv.ParseInt(evt.Chat.User, 10, 64)
-			sid, _ := strconv.ParseInt(evt.Sender.User, 10, 64)
-			if tid > 0 {
-				m.mu.Lock()
-				if sid != m.userID {
-					m.pushEventLocked(Event{
-						Type:     "typing",
-						ThreadID: tid,
-						Typing: &TypingEvent{
-							ThreadID:   tid,
-							SenderID:   sid,
-							SenderName: m.contacts[sid],
-							IsTyping:   evt.State == waTypes.ChatPresenceComposing,
-						},
-					})
-				}
-				m.mu.Unlock()
-			}
-		case *events.Presence:
-			cid, _ := strconv.ParseInt(evt.From.User, 10, 64)
-			if cid > 0 {
-				var lastMs int64
-				if !evt.LastSeen.IsZero() {
-					lastMs = evt.LastSeen.UnixMilli()
-				}
-				m.logger.Info().Int64("contact_id", cid).Bool("online", !evt.Unavailable).Int64("last_ms", lastMs).Msg("E2EE presence update")
-				m.mu.Lock()
-				m.applyContactPresenceLocked(cid, !evt.Unavailable, lastMs, true)
-				m.mu.Unlock()
-			}
-		case *events.Receipt:
-			// High-volume non-call events; skip.
-		case *events.KeepAliveTimeout:
-			m.logger.Warn().Int("error_count", evt.ErrorCount).Time("last_success", evt.LastSuccess).Msg("E2EE keepalive timeout")
-			if evt.ErrorCount >= 2 {
-				m.logger.Warn().Int("error_count", evt.ErrorCount).Msg("E2EE keepalive stalled, forcing reconnect")
-				go m.ReconnectE2EE()
-			}
-		case *events.KeepAliveRestored:
-			m.logger.Info().Msg("E2EE keepalive restored")
-		default:
-			m.logger.Info().Type("event_type", rawEvt).Msg("WA call probe: unhandled E2EE event")
-		}
-	}
-}
-
-type waExtractedContent struct {
-	text        string
-	kind        string
-	callType    string
-	callMissed  bool
-	fileName    string
-	fileSize    int64
-	fileMime    string
-	filePath    string
-	imagePath   string
-	linkURL     string
-	linkTitle   string
-	linkDesc    string
-	linkImgPath string
-}
-
-func (w waExtractedContent) isEmpty() bool {
-	return w.text == "" &&
-		w.kind == "" &&
-		w.filePath == "" &&
-		w.fileName == "" &&
-		w.imagePath == "" &&
-		w.linkURL == "" &&
-		w.linkTitle == ""
-}
-
-func (m *Manager) ingestWACallEvent(evt *events.FBCallEvent) {
-	if evt == nil {
-		return
-	}
-	evType := strings.ToLower(strings.TrimSpace(evt.EventType))
-	isMissed := strings.Contains(evType, "miss") ||
-		strings.Contains(evType, "cancel") ||
-		strings.Contains(evType, "declin") ||
-		strings.Contains(evType, "reject")
-	isEnded := isMissed ||
-		strings.Contains(evType, "end") ||
-		strings.Contains(evType, "terminat") ||
-		evt.Duration > 0
-	if !isEnded {
-		return
-	}
-	if evt.Duration > 0 {
-		isMissed = false
-	}
-
-	threadID, err := strconv.ParseInt(evt.Chat.User, 10, 64)
-	if err != nil || threadID <= 0 {
-		return
-	}
-	senderID, _ := strconv.ParseInt(evt.Actor.User, 10, 64)
-	if senderID == 0 {
-		senderID, _ = strconv.ParseInt(evt.From.User, 10, 64)
-	}
-	ts := evt.Timestamp.UnixMilli()
-	if ts <= 0 {
-		ts = time.Now().UnixMilli()
-	}
-	msgID := ""
-	if evt.ParentID != "" {
-		msgID = "call-" + evt.ParentID
-	} else if evt.ID != "" {
-		msgID = "call-" + evt.ID
-	} else {
-		msgID = fmt.Sprintf("call-%d-%d", threadID, ts)
-	}
-
-	isVideo := strings.Contains(strings.ToLower(evt.CallType), "video")
-	callType := "audio"
-	if isVideo {
-		callType = "video"
-	}
-	summary := formatCallSummary(isVideo, isMissed, false, evt.Duration.Milliseconds())
-	tt := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
-	if evt.Chat.Server == waTypes.GroupServer {
-		tt = table.ENCRYPTED_OVER_WA_GROUP
-	}
-
-	m.mu.Lock()
-	isSelf := senderID != 0 && senderID == m.userID
-	senderName := m.resolveSenderNameLocked(senderID, isSelf, "")
-	m.upsertThreadLocked(threadID, "", summary, ts, 0, false, tt, m.contactAvatars[threadID], false)
-	m.upsertMessageLocked(&Message{
-		ID:          msgID,
-		ThreadID:    threadID,
-		SenderID:    senderID,
-		SenderName:  senderName,
-		Text:        summary,
-		Kind:        "call",
-		CallType:    callType,
-		CallMissed:  isMissed,
-		TimestampMs: ts,
-		IsSelf:      isSelf,
-	}, true)
-	m.mu.Unlock()
-	go m.persistCacheSnapshot()
-}
-
-func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
-	if evt == nil {
-		return
-	}
-	threadID, err := strconv.ParseInt(evt.Info.Chat.User, 10, 64)
-	if err != nil || threadID <= 0 {
-		return
-	}
-	senderID, _ := strconv.ParseInt(evt.Info.Sender.User, 10, 64)
-
-	if ca, ok := evt.Message.(*waConsumerApplication.ConsumerApplication); ok {
-		if content := ca.GetPayload().GetContent(); content != nil {
-			if reaction := content.GetReactionMessage(); reaction != nil {
-				targetID := reaction.GetKey().GetID()
-				if targetID != "" {
-					actor := evt.Info.Sender.User
-					if actor == "" && senderID != 0 {
-						actor = strconv.FormatInt(senderID, 10)
-					}
-					m.mu.Lock()
-					changed := m.applyReactionLocked(threadID, targetID, actor, reaction.GetText(), true)
-					m.mu.Unlock()
-					if changed {
-						go m.persistCacheSnapshot()
-					}
-				}
-				return
-			}
-			if edit := content.GetEditMessage(); edit != nil {
-				targetID := edit.GetKey().GetID()
-				newText := strings.TrimSpace(edit.GetMessage().GetText())
-				if targetID != "" && newText != "" {
-					m.mu.Lock()
-					changed := m.applyMessageEditLocked(threadID, targetID, newText, true)
-					m.mu.Unlock()
-					if changed {
-						go m.persistCacheSnapshot()
-					}
-				}
-				return
-			}
-		}
-	}
-
-	ts := evt.Info.Timestamp.UnixMilli()
-	if ts <= 0 {
-		ts = time.Now().UnixMilli()
-	}
-	msgID := evt.Info.ID
-	if msgID == "" {
-		msgID = fmt.Sprintf("wa.%d.%d", threadID, ts)
-	}
-
-	m.mu.RLock()
-	cli := m.cli
-	e2ee := m.e2eeCli
-	m.mu.RUnlock()
-
-	wa := m.extractWAContent(context.Background(), cli, e2ee, evt, nil, msgID)
-	if wa.isEmpty() {
-		return
-	}
-
-	msg := &Message{
-		ID:            msgID,
-		ThreadID:      threadID,
-		SenderID:      senderID,
-		Text:          wa.text,
-		Kind:          wa.kind,
-		CallType:      wa.callType,
-		CallMissed:    wa.callMissed,
-		FileName:      wa.fileName,
-		FileSize:      wa.fileSize,
-		FileMime:      wa.fileMime,
-		FilePath:      wa.filePath,
-		ImagePath:     wa.imagePath,
-		LinkURL:       wa.linkURL,
-		LinkTitle:     wa.linkTitle,
-		LinkDesc:      wa.linkDesc,
-		LinkImagePath: wa.linkImgPath,
-		TimestampMs:   ts,
-	}
-	snippet := messageSnippet(msg)
-
-	tt := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
-	if evt.Info.Chat.Server == waTypes.GroupServer {
-		tt = table.ENCRYPTED_OVER_WA_GROUP
-	}
-
-	m.mu.Lock()
-	isSelf := evt.Info.IsFromMe || (senderID != 0 && senderID == m.userID)
-	msg.IsSelf = isSelf
-	msg.SenderName = m.resolveSenderNameLocked(senderID, isSelf, evt.Info.PushName)
-	m.upsertThreadLocked(threadID, "", snippet, ts, 0, false, tt, m.contactAvatars[threadID], false)
-	m.upsertMessageLocked(msg, true)
-	m.mu.Unlock()
-	go m.persistCacheSnapshot()
-}
-
-type ravenImageDecoder interface {
-	DecodeImageMessage() (*waMediaTransport.ImageTransport, error)
-}
-
-func (m *Manager) downloadImageTransport(
-	ctx context.Context,
-	e2ee *whatsmeow.Client,
-	imgT *waMediaTransport.ImageTransport,
-	archivePaths map[string]string,
-	cacheKey string,
-) string {
-	if imgT == nil {
-		return ""
-	}
-	tr := imgT.GetIntegral().GetTransport()
-	return m.downloadWAMedia(ctx, e2ee, tr, archivePaths, tr.GetAncillary().GetMimetype(), cacheKey)
-}
-
-func (m *Manager) extractWAContent(
-	ctx context.Context,
-	cli *messagix.Client,
-	e2ee *whatsmeow.Client,
-	evt *events.FBMessage,
-	archivePaths map[string]string,
-	msgID string,
-) waExtractedContent {
-	var res waExtractedContent
-	switch msg := evt.Message.(type) {
-	case *waConsumerApplication.ConsumerApplication:
-		payload := msg.GetPayload()
-		content := payload.GetContent()
-		if content == nil {
-			if appData := payload.GetApplicationData(); appData != nil && appData.GetRevoke() != nil {
-				res.text = "[unsent]"
-			}
-			return res
-		}
-		switch c := content.GetContent().(type) {
-		case *waConsumerApplication.ConsumerApplication_Content_MessageText:
-			res.text = c.MessageText.GetText()
-			res.linkURL = extractFirstHTTPURL(res.text)
-		case *waConsumerApplication.ConsumerApplication_Content_ExtendedTextMessage:
-			et := c.ExtendedTextMessage
-			if et != nil {
-				res.text = et.GetText().GetText()
-				res.linkURL = firstValidHTTPURL(et.GetCanonicalURL(), et.GetMatchedText(), res.text)
-				res.linkTitle = strings.TrimSpace(et.GetTitle())
-				res.linkDesc = strings.TrimSpace(et.GetDescription())
-				if thumb, err := et.DecodeThumbnail(); err == nil && thumb != nil {
-					res.linkImgPath = m.downloadImageTransport(ctx, e2ee, thumb, archivePaths, "wa-etthumb-"+msgID)
-				}
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_StatusTextMessage:
-			if st := c.StatusTextMessage.GetText(); st != nil {
-				res.text = st.GetText().GetText()
-				res.linkURL = firstValidHTTPURL(st.GetCanonicalURL(), st.GetMatchedText(), res.text)
-				res.linkTitle = strings.TrimSpace(st.GetTitle())
-				res.linkDesc = strings.TrimSpace(st.GetDescription())
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_ImageMessage:
-			if c.ImageMessage != nil {
-				res.text = c.ImageMessage.GetCaption().GetText()
-				if imgT, err := c.ImageMessage.Decode(); err == nil {
-					res.imagePath = m.downloadImageTransport(ctx, e2ee, imgT, archivePaths, "wa-img-"+msgID)
-				}
-			}
-			if res.imagePath == "" && res.text == "" {
-				res.text = "[E2EE image]"
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_ViewOnceMessage:
-			if c.ViewOnceMessage != nil {
-				switch vo := c.ViewOnceMessage.GetViewOnceContent().(type) {
-				case *waConsumerApplication.ConsumerApplication_ViewOnceMessage_ImageMessage:
-					if imgT, err := vo.ImageMessage.Decode(); err == nil {
-						res.imagePath = m.downloadImageTransport(ctx, e2ee, imgT, archivePaths, "wa-vo-"+msgID)
-					}
-					if res.imagePath == "" {
-						res.text = "[E2EE image]"
-					}
-				case *waConsumerApplication.ConsumerApplication_ViewOnceMessage_VideoMessage:
-					res.text = "[E2EE video]"
-				default:
-					res.text = "[View-once media]"
-				}
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_StickerMessage:
-			if c.StickerMessage != nil {
-				if stT, err := c.StickerMessage.Decode(); err == nil && stT != nil {
-					if rfID := stT.GetAncillary().GetReceiverFetchID(); rfID != "" && cli != nil {
-						if media, rErr := cli.FetchReceiverFetchMedia(ctx, rfID); rErr == nil && media != nil && media.URL != "" {
-							res.imagePath = m.downloadHTTPImage(ctx, media.URL, media.MimeType, "wa-rf-"+rfID)
-						}
-					} else {
-						tr := stT.GetIntegral().GetTransport()
-						res.imagePath = m.downloadWAMedia(ctx, e2ee, tr, archivePaths, tr.GetAncillary().GetMimetype(), "wa-stk-"+msgID)
-					}
-				}
-			}
-			if res.imagePath == "" {
-				res.text = "[E2EE sticker]"
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_VideoMessage:
-			if c.VideoMessage != nil {
-				res.text = c.VideoMessage.GetCaption().GetText()
-				if vidT, err := c.VideoMessage.Decode(); err == nil && vidT != nil {
-					tr := vidT.GetIntegral().GetTransport()
-					mime := tr.GetAncillary().GetMimetype()
-					if th := tr.GetAncillary().GetThumbnail(); th != nil && len(th.GetJPEGThumbnail()) > 0 {
-						thumbKey := "wa-vthumb-" + msgID
-						if cached := findCachedMedia(m.mediaDir(), thumbKey); cached != "" {
-							res.imagePath = cached
-						} else if saved, sErr := writeMediaAtomic(m.mediaDir(), mediaFileBase(thumbKey)+".jpg", th.GetJPEGThumbnail()); sErr == nil {
-							res.imagePath = saved
-						}
-					}
-					if strings.HasPrefix(mime, "image/") {
-						res.imagePath = m.downloadWAMedia(ctx, e2ee, tr, archivePaths, mime, "wa-vimg-"+msgID)
-					} else {
-						res.kind = "file"
-						res.fileMime = mime
-						res.fileSize = int64(tr.GetAncillary().GetFileLength())
-						res.fileName = "video" + extForFile("", mime, nil)
-						res.filePath = m.downloadWAMediaType(ctx, e2ee, tr, archivePaths, whatsmeow.MediaVideo, mime, res.fileName, "wa-vid-"+msgID)
-					}
-				}
-			}
-			if res.imagePath == "" && res.kind == "" && res.text == "" {
-				res.text = "[E2EE video]"
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_AudioMessage:
-			if c.AudioMessage != nil {
-				res.kind = "file"
-				if audT, err := c.AudioMessage.Decode(); err == nil && audT != nil {
-					tr := audT.GetIntegral().GetTransport()
-					res.fileMime = tr.GetAncillary().GetMimetype()
-					res.fileSize = int64(tr.GetAncillary().GetFileLength())
-					ext := extForFile("", res.fileMime, nil)
-					if c.AudioMessage.GetPTT() {
-						res.fileName = "voice_note" + ext
-					} else {
-						res.fileName = "audio" + ext
-					}
-					res.filePath = m.downloadWAMediaType(ctx, e2ee, tr, archivePaths, whatsmeow.MediaAudio, res.fileMime, res.fileName, "wa-aud-"+msgID)
-				}
-				if res.fileName == "" {
-					if c.AudioMessage.GetPTT() {
-						res.fileName = "Voice message"
-					} else {
-						res.fileName = "Audio"
-					}
-				}
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_DocumentMessage:
-			if c.DocumentMessage != nil {
-				res.kind = "file"
-				res.fileName = sanitizeFileName(c.DocumentMessage.GetFileName())
-				if docT, err := c.DocumentMessage.Decode(); err == nil && docT != nil {
-					tr := docT.GetIntegral().GetTransport()
-					res.fileMime = tr.GetAncillary().GetMimetype()
-					res.fileSize = int64(tr.GetAncillary().GetFileLength())
-					if res.fileName == "" {
-						res.fileName = "document" + extForFile("", res.fileMime, nil)
-					}
-					res.filePath = m.downloadWAMediaType(ctx, e2ee, tr, archivePaths, whatsmeow.MediaDocument, res.fileMime, res.fileName, "wa-doc-"+msgID)
-				}
-				if res.fileName == "" {
-					res.fileName = "Document"
-				}
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_GroupInviteMessage:
-			if name := strings.TrimSpace(c.GroupInviteMessage.GetGroupName()); name != "" {
-				res.text = "[Group invite] " + name
-			} else {
-				res.text = "[Group invite]"
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_ContactMessage:
-			if ct, err := c.ContactMessage.Decode(); err == nil && ct != nil && strings.TrimSpace(ct.GetAncillary().GetDisplayName()) != "" {
-				res.text = "[Contact] " + strings.TrimSpace(ct.GetAncillary().GetDisplayName())
-			} else {
-				res.text = "[Contact]"
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_ContactsArrayMessage:
-			res.text = "[Contacts]"
-		case *waConsumerApplication.ConsumerApplication_Content_LocationMessage:
-			if loc := c.LocationMessage; loc != nil {
-				name := strings.TrimSpace(loc.GetLocation().GetName())
-				addr := strings.TrimSpace(loc.GetAddress())
-				if name != "" && addr != "" {
-					res.text = "[Location] " + name + " - " + addr
-				} else if name != "" {
-					res.text = "[Location] " + name
-				} else if addr != "" {
-					res.text = "[Location] " + addr
-				} else {
-					res.text = "[Location]"
-				}
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_LiveLocationMessage:
-			res.text = "[Live location]"
-		case *waConsumerApplication.ConsumerApplication_Content_PollCreationMessage:
-			if c.PollCreationMessage != nil {
-				rawOpts := c.PollCreationMessage.GetOptions()
-				opts := make([]table.PollOption, 0, len(rawOpts))
-				for i, opt := range rawOpts {
-					if opt != nil && strings.TrimSpace(opt.GetOptionName()) != "" {
-						opts = append(opts, table.PollOption{
-							OptionID: int64(i + 1),
-							Text:     opt.GetOptionName(),
-						})
-					}
-				}
-				res.text = formatPollText(c.PollCreationMessage.GetName(), opts, nil, m.userID)
-			} else {
-				res.text = "[Poll]"
-			}
-		case *waConsumerApplication.ConsumerApplication_Content_EditMessage,
-			*waConsumerApplication.ConsumerApplication_Content_ReactionMessage,
-			*waConsumerApplication.ConsumerApplication_Content_PollUpdateMessage:
-			// Ignore metadata-only updates instead of rendering [E2EE message].
-			return res
-		default:
-			m.logger.Info().Str("msg_id", msgID).Type("content_type", c).Msg("Unhandled ConsumerApplication E2EE content type")
-			res.text = "[E2EE message]"
-		}
-	case *waArmadilloApplication.Armadillo:
-		content := msg.GetPayload().GetContent()
-		if content == nil {
-			return res
-		}
-		if ext := content.GetExtendedContentMessage(); ext != nil {
-			if kind, callType, missed, summary := decodeArmadilloCall(ext); kind != "" {
-				res.kind = kind
-				res.callType = callType
-				res.callMissed = missed
-				res.text = summary
-				return res
-			}
-			res.linkURL = extractExtURL(ext)
-			res.linkTitle = ext.GetTitleText()
-			res.linkDesc = ext.GetSubtitleText()
-			res.text = ext.GetMessageText()
-			if res.linkURL == "" && res.text != "" {
-				res.linkURL = extractFirstHTTPURL(res.text)
-			}
-			for _, rawPreview := range ext.GetPreviews() {
-				imgT, err := armadilloutil.Unmarshal(&waMediaTransport.ImageTransport{}, rawPreview, 2)
-				if err != nil {
-					continue
-				}
-				if p := m.downloadImageTransport(ctx, e2ee, imgT, archivePaths, "wa-xma-"+msgID); p != "" {
-					if res.linkURL == "" && res.linkTitle == "" {
-						res.imagePath = p
-					} else {
-						res.linkImgPath = p
-					}
-					break
-				}
-			}
-			if res.isEmpty() {
-				res.text = "[E2EE attachment]"
-			}
-			return res
-		}
-		if content.GetCommonSticker() != nil {
-			res.text = "[Sticker]"
-			return res
-		}
-		if content.GetScreenshotAction() != nil {
-			res.text = "Took a screenshot"
-			return res
-		}
-		if nr := content.GetNoteReplyMessage(); nr != nil {
-			if txt := nr.GetTextContent().GetText(); txt != "" {
-				res.text = txt
-			} else if noteTxt := nr.GetNoteText().GetText(); noteTxt != "" {
-				res.text = "[Note] " + noteTxt
-			} else {
-				res.text = "[Note reply]"
-			}
-			return res
-		}
-		if sear := content.GetExtendedMessageContentWithSear(); sear != nil {
-			if u := unwrapFBRedirectURL(sear.GetNativeURL()); isValidHTTPURL(u) {
-				res.linkURL = u
-			} else {
-				res.text = "[Shared content]"
-			}
-			return res
-		}
-		if gal := content.GetImageGalleryMessage(); gal != nil {
-			if imgs, err := gal.Decode(); err == nil && len(imgs) > 0 {
-				res.imagePath = m.downloadImageTransport(ctx, e2ee, imgs[0], archivePaths, "wa-gal-"+msgID)
-				if len(imgs) > 1 {
-					res.text = fmt.Sprintf("[%d photos]", len(imgs))
-				}
-			}
-			if res.imagePath == "" && res.text == "" {
-				res.text = "[E2EE gallery]"
-			}
-			return res
-		}
-		var ravenDec ravenImageDecoder
-		if r := content.GetRavenMessage(); r != nil {
-			ravenDec = r
-		} else if r := content.GetRavenMessageMsgr(); r != nil {
-			ravenDec = r
-		}
-		if ravenDec != nil {
-			if imgT, err := ravenDec.DecodeImageMessage(); err == nil && imgT != nil {
-				res.imagePath = m.downloadImageTransport(ctx, e2ee, imgT, archivePaths, "wa-raven-"+msgID)
-				if res.imagePath == "" {
-					res.text = "[E2EE image]"
-				}
-				return res
-			}
-		}
-		if content.GetBumpExistingMessage() != nil {
-			res.text = "Bumped a message"
-			return res
-		}
-		m.logger.Info().Str("msg_id", msgID).Type("armadillo_type", content.GetContent()).Msg("Unhandled Armadillo E2EE content type")
-		res.text = "[E2EE attachment]"
-	}
-	return res
-}
-
-func unwrapFBRedirectURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	if strings.HasSuffix(strings.ToLower(parsed.Hostname()), "facebook.com") && parsed.Path == "/l.php" {
-		if target := parsed.Query().Get("u"); target != "" {
-			return target
-		}
-	}
-	return raw
-}
-
-func isValidHTTPURL(raw string) bool {
-	parsed, err := url.Parse(raw)
-	return err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Host != ""
-}
-
-func firstValidHTTPURL(candidates ...string) string {
-	for _, c := range candidates {
-		c = unwrapFBRedirectURL(c)
-		if isValidHTTPURL(c) {
-			return c
-		}
-		if u := extractFirstHTTPURL(c); u != "" {
-			return u
-		}
-	}
-	return ""
-}
-
-func extractFirstHTTPURL(text string) string {
-	for _, tok := range strings.Fields(text) {
-		tok = strings.TrimLeft(tok, "<([{\"'")
-		tok = strings.TrimRight(tok, ".,;:!?)]}\"'")
-		if !strings.HasPrefix(tok, "http://") && !strings.HasPrefix(tok, "https://") {
-			continue
-		}
-		tok = unwrapFBRedirectURL(tok)
-		if isValidHTTPURL(tok) {
-			return tok
-		}
-	}
-	return ""
-}
-
-func formatCallDuration(ms int64) string {
-	if ms <= 0 {
-		return ""
-	}
-	sec := (ms + 500) / 1000
-	if sec < 1 {
-		sec = 1
-	}
-	h := sec / 3600
-	m := (sec % 3600) / 60
-	s := sec % 60
-	if h > 0 {
-		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
-	}
-	return fmt.Sprintf("%d:%02d", m, s)
-}
-
-func formatCallSummary(isVideo, missed, ongoing bool, durationMs int64) string {
-	noun := "voice call"
-	capNoun := "Voice call"
-	if isVideo {
-		noun = "video call"
-		capNoun = "Video call"
-	}
-	if ongoing {
-		return "Ongoing " + noun
-	}
-	if missed {
-		return "Missed " + noun
-	}
-	if dur := formatCallDuration(durationMs); dur != "" {
-		return capNoun + " (" + dur + ")"
-	}
-	return capNoun
-}
-
-type recentCallDuration struct {
-	durationMs int64
-	endedAt    time.Time
-	callType   string
-}
-
-func hasCallDuration(text string) bool {
-	open := strings.LastIndex(text, "(")
-	close := strings.LastIndex(text, ")")
-	if open < 0 || close <= open+1 {
-		return false
-	}
-	for i := open + 1; i < close; i++ {
-		if text[i] >= '0' && text[i] <= '9' {
-			return true
-		}
-	}
-	return false
-}
-
-func appendCallDuration(text string, durationMs int64) string {
-	dur := formatCallDuration(durationMs)
-	if dur == "" || hasCallDuration(text) {
-		return text
-	}
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return "(" + dur + ")"
-	}
-	return trimmed + " (" + dur + ")"
-}
-
-func (m *Manager) callThreadKeysLocked(threadID int64) []int64 {
-	if threadID <= 0 {
-		return nil
-	}
-	seen := map[int64]bool{threadID: true}
-	keys := []int64{threadID}
-	if mapped := m.mapThreadKeyLocked(threadID); mapped > 0 && !seen[mapped] {
-		seen[mapped] = true
-		keys = append(keys, mapped)
-	}
-	for waID, mapped := range m.waThreadMap {
-		if (mapped == threadID || waID == threadID) && !seen[waID] && waID > 0 {
-			seen[waID] = true
-			keys = append(keys, waID)
-		}
-		if waID == threadID && mapped > 0 && !seen[mapped] {
-			seen[mapped] = true
-			keys = append(keys, mapped)
-		}
-	}
-	return keys
-}
-
-func (m *Manager) recordCompletedCallLocked(active *activeCallState) {
-	if active == nil || active.connectedAt.IsZero() {
-		return
-	}
-	now := time.Now()
-	durMs := now.Sub(active.connectedAt).Milliseconds()
-	if durMs <= 0 {
-		return
-	}
-	tid := active.threadID
-	if tid <= 0 && active.info.CallerID != "" {
-		tid, _ = strconv.ParseInt(active.info.CallerID, 10, 64)
-	}
-	keys := m.callThreadKeysLocked(tid)
-	if len(keys) == 0 {
-		return
-	}
-	if m.recentCallDurations == nil {
-		m.recentCallDurations = make(map[int64]recentCallDuration)
-	}
-	rec := recentCallDuration{
-		durationMs: durMs,
-		endedAt:    now,
-		callType:   active.info.CallType,
-	}
-	for _, k := range keys {
-		m.recentCallDurations[k] = rec
-		list := m.messages[k]
-		start := len(list) - 5
-		if start < 0 {
-			start = 0
-		}
-		for i := len(list) - 1; i >= start; i-- {
-			msg := list[i]
-			if msg == nil || msg.Kind != "call" || msg.CallMissed || hasCallDuration(msg.Text) {
-				continue
-			}
-			diffMs := now.UnixMilli() - msg.TimestampMs
-			if diffMs < -60000 || diffMs > 60000 {
-				continue
-			}
-			updated := appendCallDuration(msg.Text, durMs)
-			if updated != msg.Text {
-				msg.Text = updated
-				m.refreshThreadSnippetFromMsgLocked(msg, true)
-				cp := cloneMessage(msg)
-				m.pushEventLocked(Event{Type: "message", ThreadID: k, Message: &cp})
-				break
-			}
-		}
-	}
-}
-
-func (m *Manager) enrichCallMessageDurationLocked(msg *Message) {
-	if msg == nil || msg.Kind != "call" || msg.CallMissed || hasCallDuration(msg.Text) || len(m.recentCallDurations) == 0 {
-		return
-	}
-	rec, ok := m.recentCallDurations[msg.ThreadID]
-	if !ok || rec.durationMs <= 0 {
-		return
-	}
-	now := time.Now()
-	if now.Sub(rec.endedAt) > 60*time.Second {
-		return
-	}
-	if msg.TimestampMs > 0 {
-		diffMs := rec.endedAt.UnixMilli() - msg.TimestampMs
-		if diffMs < -120000 || diffMs > 120000 {
-			return
-		}
-	}
-	msg.Text = appendCallDuration(msg.Text, rec.durationMs)
-}
-
-func decodeArmadilloCall(ext *waArmadilloXMA.ExtendedContentMessage) (kind, callType string, missed bool, summary string) {
-	if ext == nil {
-		return "", "", false, ""
-	}
-	tt := ext.GetTargetType()
-	isRTC := tt >= waArmadilloXMA.ExtendedContentMessage_RTC_AUDIO_CALL && tt <= waArmadilloXMA.ExtendedContentMessage_RTC_ONGOING_VIDEO_CALL
-	var ctaType string
-	for _, cta := range ext.GetCtas() {
-		if t := strings.ToLower(cta.GetCtaType()); strings.HasPrefix(t, "xma_rtc_") || strings.Contains(t, "rtc_") {
-			isRTC = true
-			ctaType = t
-			break
-		}
-	}
-	if !isRTC {
-		return "", "", false, ""
-	}
-	isVideo := tt == waArmadilloXMA.ExtendedContentMessage_RTC_VIDEO_CALL ||
-		tt == waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_VIDEO_CALL ||
-		tt == waArmadilloXMA.ExtendedContentMessage_RTC_GROUP_VIDEO_CALL ||
-		tt == waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_GROUP_VIDEO_CALL ||
-		tt == waArmadilloXMA.ExtendedContentMessage_RTC_ONGOING_VIDEO_CALL ||
-		strings.Contains(ctaType, "video")
-	missed = tt == waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_AUDIO_CALL ||
-		tt == waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_VIDEO_CALL ||
-		tt == waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_GROUP_AUDIO_CALL ||
-		tt == waArmadilloXMA.ExtendedContentMessage_RTC_MISSED_GROUP_VIDEO_CALL ||
-		strings.Contains(ctaType, "missed")
-	ongoing := tt == waArmadilloXMA.ExtendedContentMessage_RTC_ONGOING_AUDIO_CALL ||
-		tt == waArmadilloXMA.ExtendedContentMessage_RTC_ONGOING_VIDEO_CALL ||
-		strings.Contains(ctaType, "ongoing")
-
-	callType = "audio"
-	if isVideo {
-		callType = "video"
-	}
-	title := strings.TrimSpace(ext.GetTitleText())
-	sub := strings.TrimSpace(ext.GetSubtitleText())
-	switch {
-	case title != "" && sub != "":
-		summary = title + " (" + sub + ")"
-	case title != "":
-		summary = title
-	default:
-		summary = formatCallSummary(isVideo, missed, ongoing, 0)
-	}
-	return "call", callType, missed, summary
-}
-
-func extractExtURL(ext *waArmadilloXMA.ExtendedContentMessage) string {
-	for _, cta := range ext.GetCtas() {
-		for _, candidate := range []string{cta.GetNativeURL(), cta.GetActionURL()} {
-			candidate = unwrapFBRedirectURL(candidate)
-			if isValidHTTPURL(candidate) {
-				return candidate
-			}
-		}
-	}
-	return ""
-}
-
-func (m *Manager) resolveSenderNameLocked(senderID int64, isSelf bool, fallback string) string {
-	if name := m.contacts[senderID]; name != "" {
-		return name
-	}
-	if isSelf && m.userName != "" {
-		return m.userName
-	}
-	if fallback != "" {
-		return fallback
-	}
-	if senderID != 0 {
-		return strconv.FormatInt(senderID, 10)
-	}
-	return ""
 }
 
 // WaitEvents returns events with Seq > sinceSeq, waiting up to timeout if none are ready.
@@ -3982,8 +2622,6 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 		if needRTC {
 			go m.connectRPSignaling()
 		}
-		go m.backfillMissingAvatars(true)
-		go m.backfillMissingSnippets()
 		go m.fetchPendingPolls()
 		go m.syncCookiesIfChanged()
 	case *messagix.TransientDisconnectEvent:
@@ -4000,6 +2638,16 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 		errStr := ""
 		if evt.Err != nil {
 			errStr = evt.Err.Error()
+		}
+		isAuthBlock := errors.Is(evt.Err, httpclient.ErrTokenInvalidated) ||
+			errors.Is(evt.Err, httpclient.ErrTokenInvalidatedRedirect) ||
+			errors.Is(evt.Err, httpclient.ErrCheckpointRequired) ||
+			errors.Is(evt.Err, httpclient.ErrChallengeRequired) ||
+			errors.Is(evt.Err, httpclient.ErrConsentRequired) ||
+			errors.Is(evt.Err, httpclient.ErrAccountSuspended)
+		if isAuthBlock {
+			m.tripAuthCircuitBreaker(errStr)
+			return
 		}
 		m.mu.Lock()
 		m.connected = false
@@ -4032,7 +2680,7 @@ func (m *Manager) addThreadParticipantLocked(threadKey, contactID int64) {
 		return
 	}
 	cur := m.threadParticipants[threadKey]
-	if slices.Contains(cur, contactID) || len(cur) >= 4 {
+	if slices.Contains(cur, contactID) {
 		return
 	}
 	m.threadParticipants[threadKey] = append(cur, contactID)
@@ -4199,24 +2847,34 @@ func (m *Manager) ingestTaskTable(tbl *table.LSTable) {
 	go m.persistCacheSnapshot()
 }
 
+var (
+	backfillInitialDelay = 4 * time.Second
+	backfillStepDelay    = 1500 * time.Millisecond
+)
+
 func (m *Manager) backfillMissingAvatars(_ bool) {
 	m.avatarBackfillMu.Lock()
 	defer m.avatarBackfillMu.Unlock()
+
+	if backfillInitialDelay > 0 {
+		time.Sleep(backfillInitialDelay)
+	}
 
 	m.mu.RLock()
 	cli := m.cli
 	loggedIn := m.loggedIn
 	connected := m.connected
+	authBlocked := m.authBlocked
 	selfID := m.userID
-	needSelfAvatar := selfID > 0 && m.userAvatarPath == ""
 	var cachedSelfURLs []string
 	var triedSelf bool
+	needSelfAvatar := selfID > 0 && m.userAvatarPath == ""
 	if needSelfAvatar {
 		cachedSelfURLs = m.contactAvatars[selfID]
 		triedSelf = m.avatarLookupsTried[selfID]
 	}
 	m.mu.RUnlock()
-	if !loggedIn || !connected || cli == nil {
+	if authBlocked || !loggedIn || !connected || cli == nil {
 		return
 	}
 	if needSelfAvatar {
@@ -4233,18 +2891,14 @@ func (m *Manager) backfillMissingAvatars(_ bool) {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			tbl, err := cli.ExecuteTasks(ctx, &socket.GetContactsFullTask{ContactID: selfID})
 			cancel()
-			if err != nil {
-				m.mu.Lock()
-				delete(m.avatarLookupsTried, selfID)
-				m.mu.Unlock()
-			} else {
+			if err == nil {
 				m.ingestTaskTable(tbl)
 			}
 		}
 	}
 
 	m.mu.Lock()
-	if !m.loggedIn || m.cli != cli {
+	if m.authBlocked || !m.loggedIn || m.cli != cli {
 		m.mu.Unlock()
 		return
 	}
@@ -4266,7 +2920,7 @@ func (m *Manager) backfillMissingAvatars(_ bool) {
 		}
 		m.avatarLookupsTried[th.ID] = true
 		targets = append(targets, th)
-		if len(targets) >= 50 {
+		if len(targets) >= 8 {
 			break
 		}
 	}
@@ -4274,9 +2928,9 @@ func (m *Manager) backfillMissingAvatars(_ bool) {
 
 	m.logger.Info().Int("targets", len(targets)).Msg("Avatar backfill: resolving missing threads")
 
-	for _, th := range targets {
+	for i, th := range targets {
 		m.mu.RLock()
-		stillOK := m.loggedIn && m.connected && m.cli == cli
+		stillOK := !m.authBlocked && m.loggedIn && m.connected && m.cli == cli
 		curTh := m.threads[th.ID]
 		isDM := curTh != nil && (table.ThreadType(curTh.ThreadType).IsOneToOne() || curTh.ThreadType == 0)
 		doneDM := isDM && curTh.AvatarPath != ""
@@ -4288,17 +2942,17 @@ func (m *Manager) backfillMissingAvatars(_ bool) {
 		if doneDM || doneGrp {
 			continue
 		}
+		if i > 0 && backfillStepDelay > 0 {
+			time.Sleep(backfillStepDelay)
+		}
 
 		if isDM {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			tbl, err := cli.ExecuteTasks(ctx, &socket.GetContactsFullTask{ContactID: th.ID})
 			cancel()
 			if err != nil {
-				m.mu.Lock()
-				delete(m.avatarLookupsTried, th.ID)
-				m.mu.Unlock()
-				m.logger.Warn().Err(err).Int64("contact_id", th.ID).Msg("Avatar backfill: GetContactsFullTask failed")
-				continue
+				m.logger.Warn().Err(err).Int64("contact_id", th.ID).Msg("Avatar backfill: GetContactsFullTask failed, stopping batch")
+				return
 			}
 			m.ingestTaskTable(tbl)
 			continue
@@ -4308,13 +2962,10 @@ func (m *Manager) backfillMissingAvatars(_ bool) {
 		tbl, err := cli.ExecuteTasks(ctx, &socket.FetchAdditionalThreadData{ThreadKey: th.ID})
 		cancel()
 		if err != nil {
-			m.mu.Lock()
-			delete(m.avatarLookupsTried, th.ID)
-			m.mu.Unlock()
-			m.logger.Warn().Err(err).Int64("thread_id", th.ID).Msg("Avatar backfill: FetchAdditionalThreadData failed")
-		} else {
-			m.ingestTaskTable(tbl)
+			m.logger.Warn().Err(err).Int64("thread_id", th.ID).Msg("Avatar backfill: FetchAdditionalThreadData failed, stopping batch")
+			return
 		}
+		m.ingestTaskTable(tbl)
 
 		m.mu.RLock()
 		hasCustom := m.threadCustomPic[th.ID]
@@ -4372,21 +3023,26 @@ func (m *Manager) backfillMissingSnippets() {
 	m.snippetBackfillMu.Lock()
 	defer m.snippetBackfillMu.Unlock()
 
+	if backfillInitialDelay > 0 {
+		time.Sleep(backfillInitialDelay)
+	}
+
 	m.mu.RLock()
 	cli := m.cli
 	loggedIn := m.loggedIn
 	connected := m.connected
+	authBlocked := m.authBlocked
 	m.mu.RUnlock()
-	if !loggedIn || !connected || cli == nil {
+	if authBlocked || !loggedIn || !connected || cli == nil {
 		return
 	}
 
 	m.mu.Lock()
-	if !m.loggedIn || m.cli != cli {
+	if m.authBlocked || !m.loggedIn || m.cli != cli {
 		m.mu.Unlock()
 		return
 	}
-	targets := m.collectSnippetBackfillTargetsLocked(20)
+	targets := m.collectSnippetBackfillTargetsLocked(5)
 	m.mu.Unlock()
 	if len(targets) == 0 {
 		return
@@ -4396,7 +3052,7 @@ func (m *Manager) backfillMissingSnippets() {
 	updatedAny := false
 	for i, th := range targets {
 		m.mu.RLock()
-		stillOK := m.loggedIn && m.connected && m.cli == cli
+		stillOK := !m.authBlocked && m.loggedIn && m.connected && m.cli == cli
 		curTh := m.threads[th.ID]
 		alreadyHasSnippet := curTh == nil || strings.TrimSpace(curTh.Snippet) != ""
 		m.mu.RUnlock()
@@ -4430,8 +3086,8 @@ func (m *Manager) backfillMissingSnippets() {
 		}
 		m.mu.Unlock()
 
-		if i+1 < len(targets) {
-			time.Sleep(150 * time.Millisecond)
+		if i+1 < len(targets) && backfillStepDelay > 0 {
+			time.Sleep(backfillStepDelay)
 		}
 	}
 	if updatedAny {
@@ -4468,6 +3124,30 @@ func (m *Manager) migrateThreadKeyLocked(fbKey, waKey int64) {
 			m.addThreadParticipantLocked(waKey, pid)
 		}
 		delete(m.threadParticipants, fbKey)
+	}
+	if admins, ok := m.threadAdmins[fbKey]; ok {
+		if m.threadAdmins[waKey] == nil {
+			m.threadAdmins[waKey] = admins
+		}
+		delete(m.threadAdmins, fbKey)
+	}
+	if nicks, ok := m.threadNicknames[fbKey]; ok {
+		if m.threadNicknames[waKey] == nil {
+			m.threadNicknames[waKey] = nicks
+		}
+		delete(m.threadNicknames, fbKey)
+	}
+	if reads, ok := m.threadReadMs[fbKey]; ok {
+		if m.threadReadMs[waKey] == nil {
+			m.threadReadMs[waKey] = reads
+		}
+		delete(m.threadReadMs, fbKey)
+	}
+	if delivs, ok := m.threadDeliveredMs[fbKey]; ok {
+		if m.threadDeliveredMs[waKey] == nil {
+			m.threadDeliveredMs[waKey] = delivs
+		}
+		delete(m.threadDeliveredMs, fbKey)
 	}
 	if m.threadCustomPic[fbKey] {
 		m.threadCustomPic[waKey] = true
@@ -4875,6 +3555,13 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 				th.ParentThreadKey = t.ParentThreadKey
 			}
 		}
+		m.applyThreadMetaLocked(key, t.FolderName, t.MuteExpireTimeMs)
+		if m.applyThreadExtrasLocked(key, t.CustomEmoji, t.ThemeFbid, t.DisappearingSettingTtl, t.ThreadInviteLink, true) && !isInitial {
+			if th := m.threads[key]; th != nil {
+				cp := *th
+				m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+			}
+		}
 	}
 	for _, t := range tbl.LSUpdateOrInsertThread {
 		key := m.mapThreadKeyLocked(t.ThreadKey)
@@ -4904,12 +3591,167 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 				th.ParentThreadKey = t.ParentThreadKey
 			}
 		}
+		m.applyThreadMetaLocked(key, t.FolderName, t.MuteExpireTimeMs)
+		if m.applyThreadExtrasLocked(key, t.CustomEmoji, t.ThemeFbid, t.DisappearingSettingTtl, t.ThreadInviteLink, false) && !isInitial {
+			if th := m.threads[key]; th != nil {
+				cp := *th
+				m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+			}
+		}
+	}
+	for _, inv := range tbl.LSUpdateThreadInviteLinksInfo {
+		key := m.mapThreadKeyLocked(inv.ThreadKey)
+		if th, ok := m.threads[key]; ok {
+			link := strings.TrimSpace(inv.ThreadInviteLink)
+			if th.InviteLink != link {
+				th.InviteLink = link
+				if !isInitial {
+					cp := *th
+					m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+				}
+			}
+		}
+	}
+	for _, mr := range tbl.LSDeleteThenInsertMessageRequest {
+		key := m.mapThreadKeyLocked(mr.ThreadKey)
+		if th, ok := m.threads[key]; ok && mr.MessageRequestStatus != 0 {
+			if th.Folder != "pending" {
+				th.Folder = "pending"
+				if !isInitial {
+					cp := *th
+					m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+				}
+			}
+		}
+	}
+	for _, mv := range tbl.LSMoveThreadToInboxAndUpdateParent {
+		key := m.mapThreadKeyLocked(mv.ThreadKey)
+		if th, ok := m.threads[key]; ok {
+			changed := th.Folder != "inbox"
+			th.Folder = "inbox"
+			if mv.ParentThreadKey > 0 && th.ParentThreadKey != mv.ParentThreadKey {
+				th.ParentThreadKey = mv.ParentThreadKey
+				changed = true
+			}
+			if changed && !isInitial {
+				cp := *th
+				m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+			}
+		}
 	}
 	for _, p := range tbl.LSAddParticipantIdToGroupThread {
 		key := m.mapThreadKeyLocked(p.ThreadKey)
 		m.addThreadParticipantLocked(key, p.ContactId)
-		if p.Nickname != "" && m.contacts[p.ContactId] == "" {
-			m.setContactNameLocked(p.ContactId, p.Nickname, !isInitial)
+		if p.Nickname != "" {
+			if m.threadNicknames[key] == nil {
+				m.threadNicknames[key] = make(map[int64]string)
+			}
+			m.threadNicknames[key][p.ContactId] = p.Nickname
+			if m.contacts[p.ContactId] == "" {
+				m.setContactNameLocked(p.ContactId, p.Nickname, !isInitial)
+			}
+		}
+		if m.threadAdmins[key] == nil {
+			m.threadAdmins[key] = make(map[int64]bool)
+		}
+		m.threadAdmins[key][p.ContactId] = p.IsAdmin || p.IsSuperAdmin || p.IsModerator
+		if p.ContactId != m.userID {
+			if p.ReadWatermarkTimestampMs > 0 {
+				if m.threadReadMs[key] == nil {
+					m.threadReadMs[key] = make(map[int64]int64)
+				}
+				if p.ReadWatermarkTimestampMs > m.threadReadMs[key][p.ContactId] {
+					m.threadReadMs[key][p.ContactId] = p.ReadWatermarkTimestampMs
+				}
+				if th := m.threads[key]; th != nil && p.ReadWatermarkTimestampMs > th.ReadWatermarkMs {
+					th.ReadWatermarkMs = p.ReadWatermarkTimestampMs
+				}
+			}
+			if p.DeliveredWatermarkTimestampMs > 0 {
+				if m.threadDeliveredMs[key] == nil {
+					m.threadDeliveredMs[key] = make(map[int64]int64)
+				}
+				if p.DeliveredWatermarkTimestampMs > m.threadDeliveredMs[key][p.ContactId] {
+					m.threadDeliveredMs[key][p.ContactId] = p.DeliveredWatermarkTimestampMs
+				}
+				if th := m.threads[key]; th != nil && p.DeliveredWatermarkTimestampMs > th.DeliveredWatermarkMs {
+					th.DeliveredWatermarkMs = p.DeliveredWatermarkTimestampMs
+				}
+			}
+		}
+	}
+	for _, adm := range tbl.LSUpdateThreadParticipantAdminStatus {
+		key := m.mapThreadKeyLocked(adm.ThreadKey)
+		if m.threadAdmins[key] == nil {
+			m.threadAdmins[key] = make(map[int64]bool)
+		}
+		m.threadAdmins[key][adm.ContactId] = adm.IsAdmin
+	}
+	for _, utn := range tbl.LSSyncUpdateThreadName {
+		key := m.mapThreadKeyLocked(utn.ThreadKey)
+		newName := strings.TrimSpace(firstNonEmpty(utn.ThreadName, utn.ThreadName1))
+		if th, ok := m.threads[key]; ok && newName != "" && th.Name != newName {
+			th.Name = newName
+			if !isInitial {
+				cp := *th
+				m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+			}
+		}
+	}
+	for _, img := range tbl.LSSetThreadImageURL {
+		key := m.mapThreadKeyLocked(img.ThreadKey)
+		if th, ok := m.threads[key]; ok {
+			urls := uniqueNonEmpty(img.ImageURL, img.ImageFallbackURL)
+			if len(urls) > 0 {
+				m.threadCustomPic[key] = true
+				m.queueThreadAvatarLocked(th, urls)
+				if !isInitial {
+					cp := *th
+					m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+				}
+			}
+		}
+	}
+	for _, rr := range tbl.LSUpdateReadReceipt {
+		if rr.ContactId == m.userID {
+			continue
+		}
+		key := m.mapThreadKeyLocked(rr.ThreadKey)
+		if rr.ReadWatermarkTimestampMs > 0 {
+			if m.threadReadMs[key] == nil {
+				m.threadReadMs[key] = make(map[int64]int64)
+			}
+			if rr.ReadWatermarkTimestampMs > m.threadReadMs[key][rr.ContactId] {
+				m.threadReadMs[key][rr.ContactId] = rr.ReadWatermarkTimestampMs
+			}
+			if th, ok := m.threads[key]; ok && rr.ReadWatermarkTimestampMs > th.ReadWatermarkMs {
+				th.ReadWatermarkMs = rr.ReadWatermarkTimestampMs
+				if !isInitial {
+					cp := *th
+					m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+				}
+			}
+		}
+	}
+	for _, dr := range tbl.LSUpdateDeliveryReceipt {
+		if dr.ContactId == m.userID {
+			continue
+		}
+		key := m.mapThreadKeyLocked(dr.ThreadKey)
+		if dr.DeliveredWatermarkTimestampMs > 0 {
+			if m.threadDeliveredMs[key] == nil {
+				m.threadDeliveredMs[key] = make(map[int64]int64)
+			}
+			if dr.DeliveredWatermarkTimestampMs > m.threadDeliveredMs[key][dr.ContactId] {
+				m.threadDeliveredMs[key][dr.ContactId] = dr.DeliveredWatermarkTimestampMs
+			}
+			if th, ok := m.threads[key]; ok && dr.DeliveredWatermarkTimestampMs > th.DeliveredWatermarkMs {
+				th.DeliveredWatermarkMs = dr.DeliveredWatermarkTimestampMs
+				if !isInitial {
+					cp := *th
+					m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+				}
+			}
 		}
 	}
 	for _, sn := range tbl.LSUpdateThreadSnippet {
@@ -4978,6 +3820,37 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 		}
 		m.applyMessageEditLocked(0, ed.MessageID, ed.Text, !isInitial)
 	}
+	for _, cl := range tbl.LSClearPinnedMessages {
+		key := m.mapThreadKeyLocked(cl.ThreadKey)
+		if th, ok := m.threads[key]; ok && (th.PinnedMessageID != "" || th.PinnedMessageText != "") {
+			th.PinnedMessageID = ""
+			th.PinnedMessageText = ""
+			th.PinnedMessageSender = ""
+			if !isInitial {
+				cp := *th
+				m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+			}
+		}
+	}
+	for _, pm := range tbl.LSSetPinnedMessage {
+		key := m.mapThreadKeyLocked(pm.ThreadKey)
+		if th, ok := m.threads[key]; ok && pm.MessageId != "" {
+			th.PinnedMessageID = pm.MessageId
+			th.PinnedMessageText = ""
+			th.PinnedMessageSender = ""
+			for _, msg := range m.messages[key] {
+				if msg != nil && msg.ID == pm.MessageId {
+					th.PinnedMessageText = messageSnippet(msg)
+					th.PinnedMessageSender = msg.SenderName
+					break
+				}
+			}
+			if !isInitial {
+				cp := *th
+				m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+			}
+		}
+	}
 	if len(tbl.LSTruncatePresenceDatabase) > 0 {
 		m.contactOnline = make(map[int64]bool)
 		for _, th := range m.threads {
@@ -5017,6 +3890,55 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 			})
 		}
 	}
+}
+
+func (m *Manager) applyThreadMetaLocked(key int64, folderName string, muteExpireMs int64) {
+	th, ok := m.threads[key]
+	if !ok || th == nil {
+		return
+	}
+	if folderName != "" {
+		lower := strings.ToLower(strings.TrimSpace(folderName))
+		if lower == "pending" || lower == "other" || lower == "spam" {
+			th.Folder = lower
+		} else if lower == "inbox" || lower == "archived" {
+			th.Folder = lower
+		}
+	}
+	th.MuteExpireMs = muteExpireMs
+}
+
+func (m *Manager) applyThreadExtrasLocked(
+	key int64,
+	customEmoji string,
+	themeFbid int64,
+	disappearingTtl int64,
+	inviteLink string,
+	overwriteEmptyEmoji bool,
+) bool {
+	th, ok := m.threads[key]
+	if !ok || th == nil {
+		return false
+	}
+	changed := false
+	ce := strings.TrimSpace(customEmoji)
+	if (ce != "" || overwriteEmptyEmoji) && th.CustomEmoji != ce {
+		th.CustomEmoji = ce
+		changed = true
+	}
+	if themeFbid > 0 && th.ThemeFbid != themeFbid {
+		th.ThemeFbid = themeFbid
+		changed = true
+	}
+	if (disappearingTtl > 0 || (overwriteEmptyEmoji && disappearingTtl == 0)) && th.DisappearingTtl != disappearingTtl {
+		th.DisappearingTtl = disappearingTtl
+		changed = true
+	}
+	if il := strings.TrimSpace(inviteLink); il != "" && th.InviteLink != il {
+		th.InviteLink = il
+		changed = true
+	}
+	return changed
 }
 
 func (m *Manager) applyContactPresenceLocked(contactID int64, online bool, lastActiveMs int64, publish bool) {
@@ -5225,6 +4147,60 @@ func extractAISuggestions(xma *table.WrappedXMA) []string {
 	return out
 }
 
+func extractMetaAIRichText(xmaDataclass string) string {
+	raw := strings.TrimSpace(xmaDataclass)
+	if raw == "" || !strings.HasPrefix(raw, "{") {
+		return ""
+	}
+	type primitive struct {
+		TypeName string `json:"__typename"`
+		Text     string `json:"text"`
+	}
+	type section struct {
+		Primitive *primitive `json:"primitive"`
+		ViewModel *struct {
+			Primitive *primitive `json:"primitive"`
+		} `json:"view_model"`
+	}
+	var payload struct {
+		Content *struct {
+			CustomTemplateData *struct {
+				Sections        []section `json:"sections"`
+				UnifiedResponse *struct {
+					Sections []section `json:"sections"`
+				} `json:"unified_response"`
+			} `json:"custom_template_data"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload.Content == nil || payload.Content.CustomTemplateData == nil {
+		return ""
+	}
+	ctd := payload.Content.CustomTemplateData
+	var secs []section
+	if ctd.UnifiedResponse != nil && len(ctd.UnifiedResponse.Sections) > 0 {
+		secs = ctd.UnifiedResponse.Sections
+	} else {
+		secs = ctd.Sections
+	}
+	var parts []string
+	for _, s := range secs {
+		var p *primitive
+		if s.ViewModel != nil && s.ViewModel.Primitive != nil {
+			p = s.ViewModel.Primitive
+		} else if s.Primitive != nil {
+			p = s.Primitive
+		}
+		if p == nil || p.TypeName == "GenAIBotProgressStatusPrimitive" {
+			continue
+		}
+		txt := strings.TrimSpace(p.Text)
+		if txt != "" {
+			parts = append(parts, txt)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
 func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial bool) {
 	if wm == nil || wm.LSInsertMessage == nil || wm.ThreadKey <= 0 || wm.MessageId == "" {
 		return
@@ -5266,6 +4242,7 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 		}
 	}
 
+	var audioDurMs int64
 	for _, blob := range wm.BlobAttachments {
 		if strings.HasPrefix(blob.PlayableUrlMimeType, "image/") && blob.PlayableUrl != "" {
 			imgURL = blob.PlayableUrl
@@ -5283,6 +4260,12 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 			fileName = sanitizeFileName(blob.Filename)
 			if fileName == "" {
 				fileName = defaultAttachmentName(fileMime, blob.AttachmentType)
+			}
+			if blob.AttachmentType == table.AttachmentTypeAudio || strings.HasPrefix(strings.ToLower(fileMime), "audio/") {
+				if kind == "" {
+					kind = "audio"
+				}
+				audioDurMs = blob.PlayableDurationMs
 			}
 			if imgURL == "" && blob.PreviewUrl != "" {
 				imgURL = blob.PreviewUrl
@@ -5318,6 +4301,12 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 				fileName = sanitizeFileName(att.Filename)
 				if fileName == "" {
 					fileName = defaultAttachmentName(fileMime, att.AttachmentType)
+				}
+				if att.AttachmentType == table.AttachmentTypeAudio || strings.HasPrefix(strings.ToLower(fileMime), "audio/") {
+					if kind == "" {
+						kind = "audio"
+					}
+					audioDurMs = att.PlayableDurationMs
 				}
 				if imgURL == "" {
 					if att.PreviewUrl != "" {
@@ -5379,7 +4368,15 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 				}
 			}
 			if text == "" {
-				if body := strings.TrimSpace(firstNonEmpty(xma.CaptionBodyText, xma.BodyText, xma.DescriptionText)); body != "" {
+				body := strings.TrimSpace(extractMetaAIRichText(xma.XmaDataclass))
+				if body == "" {
+					fallbackTitle := ""
+					if xma.ActionUrl == "" {
+						fallbackTitle = xma.TitleText
+					}
+					body = strings.TrimSpace(firstNonEmpty(xma.CaptionBodyText, xma.BodyText, xma.DescriptionText, fallbackTitle))
+				}
+				if body != "" {
 					text = cleanAIMarkdown(body)
 				}
 			}
@@ -5387,6 +4384,9 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 			if imgURL == "" && bestAIImg != "" && xma.ActionUrl == "" {
 				imgURL = bestAIImg
 				imgMime = firstNonEmpty(xma.PreviewUrlMimeType, xma.HeaderImageUrlMimeType, "image/jpeg")
+				continue
+			}
+			if xma.ActionUrl == "" && text != "" {
 				continue
 			}
 		}
@@ -5493,9 +4493,10 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 		ImagePath:     cachedImg,
 		LinkURL:       xmaURL,
 		LinkTitle:     xmaTitle,
-		LinkDesc:      xmaDesc,
-		LinkImagePath: cachedXMA,
-		Suggestions:   suggestions,
+		LinkDesc:        xmaDesc,
+		LinkImagePath:   cachedXMA,
+		AudioDurationMs: audioDurMs,
+		Suggestions:     suggestions,
 		Reactions:     reactions,
 		TimestampMs:   wm.TimestampMs,
 		IsSelf:        wm.SenderId == m.userID,
@@ -5650,6 +4651,27 @@ func isMediaPlaceholder(text string) bool {
 		text == "[attachment]"
 }
 
+func isAudioMessage(msg *Message) bool {
+	if msg == nil {
+		return false
+	}
+	if msg.Kind == "audio" || msg.Kind == "voice" {
+		return true
+	}
+	lowerMime := strings.ToLower(msg.FileMime)
+	if strings.HasPrefix(lowerMime, "audio/") {
+		return true
+	}
+	lowerName := strings.ToLower(msg.FileName)
+	return strings.HasPrefix(lowerName, "voice_note") ||
+		strings.HasSuffix(lowerName, ".ogg") ||
+		strings.HasSuffix(lowerName, ".opus") ||
+		strings.HasSuffix(lowerName, ".m4a") ||
+		strings.HasSuffix(lowerName, ".mp3") ||
+		strings.HasSuffix(lowerName, ".wav") ||
+		strings.HasSuffix(lowerName, ".aac")
+}
+
 func messageSnippet(msg *Message) string {
 	if msg == nil {
 		return ""
@@ -5659,6 +4681,13 @@ func messageSnippet(msg *Message) string {
 	}
 	if msg.Kind == "call" {
 		return formatCallSummary(msg.CallType == "video", msg.CallMissed, false, 0)
+	}
+	if isAudioMessage(msg) {
+		if msg.AudioDurationMs >= 500 {
+			sec := int((msg.AudioDurationMs + 500) / 1000)
+			return fmt.Sprintf("🎤 Voice message (%d:%02d)", sec/60, sec%60)
+		}
+		return "🎤 Voice message"
 	}
 	if msg.FileName != "" {
 		return "[File] " + msg.FileName
@@ -5906,6 +4935,14 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 	m.messages[msg.ThreadID] = list
 
 	m.refreshThreadSnippetFromMsgLocked(msg, publish)
+	if th := m.threads[msg.ThreadID]; th != nil && th.PinnedMessageID == msg.ID && th.PinnedMessageText == "" {
+		th.PinnedMessageText = messageSnippet(msg)
+		th.PinnedMessageSender = msg.SenderName
+		if publish {
+			cp := *th
+			m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+		}
+	}
 
 	if publish {
 		cp := cloneMessage(msg)

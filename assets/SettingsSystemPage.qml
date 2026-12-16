@@ -1,4 +1,5 @@
 import bb.cascades 1.4
+import bb.system 1.2
 
 Page {
     id: systemPage
@@ -6,6 +7,10 @@ Page {
 
     titleBar: TitleBar {
         title: backend.i18n.secSystem
+    }
+
+    onCreationCompleted: {
+        backend.refreshCacheStats();
     }
 
     ScrollView {
@@ -73,6 +78,107 @@ Page {
                     }
                 ]
             }
+
+            StandardListItem {
+                imageSource: "asset:///icons/ic_unsend.png"
+                title: backend.i18n.mediaCache
+                description: (backend.cacheSizeText.length > 0 ? backend.cacheSizeText : "0 B") + " · " + backend.i18n.tapToClear
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            clearCacheDialog.show();
+                        }
+                    }
+                ]
+            }
+
+            StandardListItem {
+                imageSource: "asset:///icons/ic_refresh.png"
+                title: backend.i18n.checkUpdates
+                description: backend.updateStatusText.length > 0
+                    ? backend.updateStatusText
+                    : (backend.i18n.checkUpdatesDesc + " (v" + backend.appVersion + ")")
+                enabled: !backend.updateChecking
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            if (!backend.updateChecking) {
+                                backend.checkForUpdates(true);
+                            }
+                        }
+                    }
+                ]
+            }
+
+            Container {
+                visible: backend.updateAvailable || backend.updateDownloadedPath.length > 0
+                horizontalAlignment: HorizontalAlignment.Fill
+                topPadding: ui.du(0.8)
+                bottomPadding: ui.du(1.4)
+                leftPadding: ui.du(2.0)
+                rightPadding: ui.du(2.0)
+                layout: StackLayout {
+                    orientation: LayoutOrientation.TopToBottom
+                }
+
+                Label {
+                    visible: backend.updateChangelog.length > 0
+                    text: backend.updateChangelog
+                    textFormat: TextFormat.Plain
+                    multiline: true
+                    bottomMargin: ui.du(1.0)
+                    textStyle {
+                        base: SystemDefaults.TextStyles.SmallText
+                        color: Color.create(backend.secondaryText)
+                    }
+                }
+
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    layout: StackLayout {
+                        orientation: LayoutOrientation.LeftToRight
+                    }
+
+                    Button {
+                        text: backend.updateDownloading
+                            ? (backend.i18n.updateDownloading + " " + backend.updateProgress + "%")
+                            : backend.i18n.updateDownload
+                        enabled: !backend.updateDownloading && backend.updateDownloadedPath.length === 0
+                        layoutProperties: StackLayoutProperties {
+                            spaceQuota: 1
+                        }
+                        onClicked: {
+                            backend.downloadUpdate();
+                        }
+                    }
+
+                    Container {
+                        visible: backend.updateReleaseUrl.length > 0
+                        leftPadding: ui.du(1.0)
+                        Button {
+                            text: backend.i18n.updateOpenRelease
+                            onClicked: {
+                                backend.openUrl(backend.updateReleaseUrl);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+
+    attachedObjects: [
+        SystemDialog {
+            id: clearCacheDialog
+            title: backend.i18n.mediaCache
+            body: backend.i18n.clearCacheConfirm
+            confirmButton.label: backend.i18n.deleteLabel
+            cancelButton.label: backend.i18n.cancel
+            onFinished: {
+                if (result == SystemUiResult.ConfirmButtonSelection) {
+                    backend.clearMediaCache();
+                }
+            }
+        }
+    ]
 }

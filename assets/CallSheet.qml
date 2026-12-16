@@ -3,15 +3,46 @@ import bb.cascades 1.4
 Sheet {
     id: callSheet
     property bool swapVideos: false
+    property bool proximityNear: false
+    property variant proxSensor: null
+
+    function updateProximity() {
+        var need = (backend.callState == "connected" && !backend.callSpeaker && backend.callType != "video" && !backend.callMinimized);
+        if (!need) {
+            callSheet.proximityNear = false;
+        }
+        if (callSheet.proxSensor) {
+            try {
+                callSheet.proxSensor.active = need;
+            } catch (e) {
+            }
+        }
+    }
 
     onCreationCompleted: {
         backend.callChanged.connect(callSheet.checkClose);
+        try {
+            callSheet.proxSensor = Qt.createQmlObject('import QtMobility.sensors 1.2; ProximitySensor { active: false }', callSheet, "prox");
+            callSheet.proxSensor.readingChanged.connect(function() {
+                try {
+                    callSheet.proximityNear = callSheet.proxSensor.reading.close ? true : false;
+                } catch (e) {
+                }
+            });
+        } catch (e) {
+            callSheet.proxSensor = null;
+        }
+        callSheet.updateProximity();
     }
 
     function checkClose() {
+        if (typeof backend === "undefined" || !backend) {
+            return;
+        }
         if (!backend.callCameraEnabled) {
             callSheet.swapVideos = false;
         }
+        callSheet.updateProximity();
         if (!backend.callActive || backend.callMinimized) {
             callSheet.swapVideos = false;
             callSheet.close();
@@ -27,6 +58,15 @@ Sheet {
     }
 
     onClosed: {
+        if (callSheet.proxSensor) {
+            try {
+                callSheet.proxSensor.active = false;
+            } catch (e) {
+            }
+        }
+        if (typeof backend !== "undefined" && backend) {
+            backend.callChanged.disconnect(callSheet.checkClose);
+        }
         callSheet.destroy();
     }
 
@@ -730,6 +770,13 @@ Sheet {
                     }
                 }
             }
+            }
+
+            Container {
+                visible: callSheet.proximityNear && backend.callState == "connected" && !backend.callSpeaker && backend.callType != "video"
+                horizontalAlignment: HorizontalAlignment.Fill
+                verticalAlignment: VerticalAlignment.Fill
+                background: Color.Black
             }
         }
     }

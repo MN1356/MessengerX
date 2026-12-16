@@ -524,3 +524,51 @@ func (m *Manager) VotePoll(ctx context.Context, threadID, pollID int64, selected
 	go m.persistCacheSnapshot()
 	return nil
 }
+
+// CreatePoll creates a new poll with question and options in threadID.
+func (m *Manager) CreatePoll(ctx context.Context, threadID int64, question string, options []string) error {
+	q := strings.TrimSpace(question)
+	if threadID <= 0 || q == "" {
+		return fmt.Errorf("%w: question is required", ErrBadInput)
+	}
+	seen := make(map[string]bool)
+	var opts []string
+	for _, raw := range options {
+		o := strings.TrimSpace(raw)
+		if o == "" || seen[o] {
+			continue
+		}
+		seen[o] = true
+		opts = append(opts, o)
+	}
+	if len(opts) < 2 {
+		return fmt.Errorf("%w: at least 2 distinct options are required", ErrBadInput)
+	}
+
+	m.mu.RLock()
+	if !m.loggedIn || !m.connected || m.cli == nil {
+		m.mu.RUnlock()
+		return ErrNotConnected
+	}
+	cli := m.cli
+	m.mu.RUnlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	resp, err := cli.ExecuteTasks(reqCtx, &socket.CreatePollTask{
+		QuestionText: q,
+		ThreadKey:    threadID,
+		Options:      opts,
+		SyncGroup:    1,
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+	if resp != nil {
+		m.mu.Lock()
+		m.ingestTableLocked(resp, false)
+		m.mu.Unlock()
+	}
+	go m.persistCacheSnapshot()
+	return nil
+}

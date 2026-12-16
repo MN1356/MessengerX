@@ -15,7 +15,9 @@ public:
     ~CallAudioPlayer();
 
     void startPlayback(const QString &host, int port);
+    void startTone(bool incoming);
     void stopPlayback();
+    bool isCallAudioRunning() const;
 
     void setMuted(bool muted);
     void setSpeaker(bool speaker);
@@ -35,6 +37,14 @@ private:
     };
 
     void rxLoop();
+    void toneLoop();
+
+    enum Mode {
+        ModeIdle = 0,
+        ModeCall = 1,
+        ModeRingtone = 2,
+        ModeRingback = 3
+    };
 
     QMutex m_mu;
     QString m_host;
@@ -49,6 +59,7 @@ private:
     volatile bool m_muted;
     volatile bool m_speaker;
     volatile bool m_reopenRequested;
+    volatile int m_mode;
 };
 
 #endif

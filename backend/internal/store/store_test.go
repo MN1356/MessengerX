@@ -72,3 +72,34 @@ func TestStoreSaveLoadClear(t *testing.T) {
 		t.Fatalf("expected nil after Clear, got st=%v err=%v", got, err)
 	}
 }
+
+func TestStoreProfilesSaveListLoadDelete(t *testing.T) {
+	s := New(t.TempDir())
+	if err := s.SaveProfile(&State{UserID: 200, UserName: "Bob", UserEmail: "bob@example.com", Platform: "MESSENGER_LITE"}); err != nil {
+		t.Fatalf("SaveProfile 200: %v", err)
+	}
+	if err := s.SaveProfile(&State{UserID: 100, UserName: "Alice", UserEmail: "alice@example.com"}); err != nil {
+		t.Fatalf("SaveProfile 100: %v", err)
+	}
+
+	list, err := s.ListProfiles()
+	if err != nil {
+		t.Fatalf("ListProfiles: %v", err)
+	}
+	if len(list) != 2 || list[0].UserID != 100 || list[1].UserID != 200 {
+		t.Fatalf("unexpected profiles order: %+v", list)
+	}
+
+	loaded, err := s.LoadProfile(200)
+	if err != nil || loaded == nil || loaded.Platform != "MESSENGER_LITE" {
+		t.Fatalf("LoadProfile 200 mismatch: loaded=%+v err=%v", loaded, err)
+	}
+
+	if err := s.DeleteProfile(100); err != nil {
+		t.Fatalf("DeleteProfile 100: %v", err)
+	}
+	list2, err := s.ListProfiles()
+	if err != nil || len(list2) != 1 || list2[0].UserID != 200 {
+		t.Fatalf("expected 1 profile left, got %+v err=%v", list2, err)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"messenger-bb10/backend/internal/client"
+	"messenger-bb10/backend/internal/store"
 )
 
 // Service defines the backend operations exposed by the HTTP API.
@@ -28,17 +29,29 @@ type Service interface {
 	Messages(ctx context.Context, threadID int64) ([]client.Message, bool, error)
 	LoadHistory(ctx context.Context, threadID int64) ([]client.Message, bool, error)
 	Send(ctx context.Context, threadID int64, text, replyToID string) (*client.Message, error)
+	SendWithOptions(ctx context.Context, threadID int64, text, replyToID string, hotEmojiSize int32) (*client.Message, error)
 	SendMediaWithOptions(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int) (*client.Message, error)
+	SendMediaCompressed(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, compress bool) (*client.Message, error)
 	MarkRead(ctx context.Context, threadID int64) error
 	React(ctx context.Context, threadID int64, messageID, emoji string) error
 	EditMessage(ctx context.Context, threadID int64, messageID, newText string) error
 	ForwardMessage(ctx context.Context, fromThreadID int64, messageID string, toThreadID int64) error
 	SearchContacts(ctx context.Context, query string) ([]client.ContactView, error)
+	SearchMessages(query string, limit int) ([]client.MessageSearchResult, error)
+	RecentCalls(limit int) []client.CallHistoryEntry
+	SearchGifs(ctx context.Context, query, apiKey string, limit int) ([]client.GifItem, error)
+	SendGifURL(ctx context.Context, threadID int64, gifURL string) (*client.Message, error)
+	ListAccounts() []store.AccountSummary
+	SwitchAccount(ctx context.Context, userID int64) (*client.Status, error)
+	DeleteAccount(userID int64) error
 	VotePoll(ctx context.Context, threadID, pollID int64, selectedOptionIDs []int64) error
+	CreatePoll(ctx context.Context, threadID int64, question string, options []string) error
+	CreateGroup(ctx context.Context, participantIDs []int64, name string) (*client.Thread, error)
 	Unsend(ctx context.Context, threadID int64, messageID string) error
 	SetTyping(ctx context.Context, threadID int64, typing bool) error
 	WaitEvents(ctx context.Context, sinceSeq uint64, timeout time.Duration) (uint64, []client.Event)
 	ReconnectE2EE()
+	ForceReconnectAll()
 	RestoreHistoryPIN(ctx context.Context, pin string) error
 	StartCall(ctx context.Context, threadID int64, callType string) (*client.CallEvent, error)
 	AcceptCall(ctx context.Context) (*client.CallEvent, error)
@@ -48,7 +61,24 @@ type Service interface {
 	StreamCallVideoRx(ctx context.Context, w io.Writer, flush func()) error
 	WriteCallAudioTx(ctx context.Context, r io.Reader) error
 	WriteCallVideoTx(ctx context.Context, r io.Reader) error
+	CheckUpdate(ctx context.Context, currentVersion string, force bool) (*client.UpdateInfo, error)
+	DownloadUpdate(ctx context.Context, currentVersion string) (*client.UpdateInfo, error)
 	Logs() string
+	GetThreadParticipants(threadID int64) ([]client.ParticipantView, error)
+	RenameThread(ctx context.Context, threadID int64, name string) error
+	SetThreadImage(ctx context.Context, threadID int64, filePath string) error
+	AddParticipants(ctx context.Context, threadID int64, contactIDs []int64) error
+	RemoveParticipant(ctx context.Context, threadID int64, contactID int64) error
+	UpdateAdmin(ctx context.Context, threadID int64, contactID int64, isAdmin bool) error
+	MuteThread(ctx context.Context, threadID int64, expireMs int64) error
+	AcceptMessageRequest(ctx context.Context, threadID int64) error
+	DeleteThread(ctx context.Context, threadID int64) error
+	DeleteMessageForMe(ctx context.Context, threadID int64, messageID string) error
+	SetUserBlockStatus(ctx context.Context, userID int64, block bool) error
+	SetActiveStatus(ctx context.Context, visible bool) error
+	ActiveStatusVisible() bool
+	CacheStats() (int64, int)
+	ClearMediaCache() (int64, int, error)
 }
 
 // NewHandler returns an http.Handler serving all daemon REST and long-poll endpoints without auth.
@@ -77,10 +107,34 @@ func NewHandlerWithToken(svc Service, authToken string) http.Handler {
 	mux.HandleFunc("POST /threads/{id}/edit", h.edit)
 	mux.HandleFunc("POST /threads/{id}/forward", h.forward)
 	mux.HandleFunc("GET /contacts", h.contacts)
+	mux.HandleFunc("GET /search", h.searchMessages)
+	mux.HandleFunc("GET /calls", h.recentCalls)
+	mux.HandleFunc("GET /gifs", h.searchGifs)
+	mux.HandleFunc("POST /threads/{id}/send-gif", h.sendGif)
+	mux.HandleFunc("GET /accounts", h.listAccounts)
+	mux.HandleFunc("POST /accounts/switch", h.switchAccount)
+	mux.HandleFunc("DELETE /accounts/{id}", h.deleteAccount)
 	mux.HandleFunc("POST /threads/{id}/poll/vote", h.votePoll)
+	mux.HandleFunc("POST /threads/{id}/poll", h.createPoll)
+	mux.HandleFunc("POST /groups", h.createGroup)
 	mux.HandleFunc("POST /threads/{id}/unsend", h.unsend)
+	mux.HandleFunc("POST /threads/{id}/delete-for-me", h.deleteForMe)
 	mux.HandleFunc("POST /threads/{id}/typing", h.typing)
+	mux.HandleFunc("GET /threads/{id}/participants", h.participants)
+	mux.HandleFunc("POST /threads/{id}/rename", h.renameThread)
+	mux.HandleFunc("POST /threads/{id}/image", h.setThreadImage)
+	mux.HandleFunc("POST /threads/{id}/participants/add", h.addParticipants)
+	mux.HandleFunc("POST /threads/{id}/participants/remove", h.removeParticipant)
+	mux.HandleFunc("POST /threads/{id}/admin", h.updateAdmin)
+	mux.HandleFunc("POST /threads/{id}/mute", h.muteThread)
+	mux.HandleFunc("POST /threads/{id}/accept", h.acceptRequest)
+	mux.HandleFunc("POST /threads/{id}/delete", h.deleteThread)
+	mux.HandleFunc("POST /users/{id}/block", h.blockUser)
+	mux.HandleFunc("POST /settings/presence", h.setPresence)
+	mux.HandleFunc("GET /cache/stats", h.cacheStats)
+	mux.HandleFunc("POST /cache/clear", h.clearCache)
 	mux.HandleFunc("POST /e2ee/reconnect", h.reconnectE2EE)
+	mux.HandleFunc("POST /reconnect", h.reconnect)
 	mux.HandleFunc("POST /e2ee/pin", h.restorePIN)
 	mux.HandleFunc("POST /call/start", h.startCall)
 	mux.HandleFunc("POST /call/accept", h.acceptCall)
@@ -90,6 +144,8 @@ func NewHandlerWithToken(svc Service, authToken string) http.Handler {
 	mux.HandleFunc("GET /call/video/rx", h.callVideoRx)
 	mux.HandleFunc("POST /call/audio/tx", h.callAudioTx)
 	mux.HandleFunc("POST /call/video/tx", h.callVideoTx)
+	mux.HandleFunc("GET /update/check", h.checkUpdate)
+	mux.HandleFunc("POST /update/download", h.downloadUpdate)
 	mux.HandleFunc("GET /logs", h.logs)
 	mux.HandleFunc("GET /events", h.events)
 	if authToken == "" {
@@ -202,6 +258,11 @@ func (h *handler) reconnectE2EE(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (h *handler) reconnect(w http.ResponseWriter, _ *http.Request) {
+	go h.svc.ForceReconnectAll()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 type pinRequest struct {
 	PIN string `json:"pin"`
 }
@@ -288,8 +349,9 @@ func (h *handler) history(w http.ResponseWriter, r *http.Request) {
 }
 
 type sendRequest struct {
-	Text      string `json:"text"`
-	ReplyToID string `json:"reply_to_id"`
+	Text         string `json:"text"`
+	ReplyToID    string `json:"reply_to_id"`
+	HotEmojiSize int32  `json:"hot_emoji_size,omitempty"`
 }
 
 func (h *handler) send(w http.ResponseWriter, r *http.Request) {
@@ -303,7 +365,14 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	msg, err := h.svc.Send(r.Context(), threadID, req.Text, req.ReplyToID)
+	var (
+		msg *client.Message
+	)
+	if req.HotEmojiSize > 0 {
+		msg, err = h.svc.SendWithOptions(r.Context(), threadID, req.Text, req.ReplyToID, req.HotEmojiSize)
+	} else {
+		msg, err = h.svc.Send(r.Context(), threadID, req.Text, req.ReplyToID)
+	}
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -315,6 +384,7 @@ type sendMediaRequest struct {
 	Path       string `json:"path"`
 	IsVoice    bool   `json:"is_voice"`
 	DurationMS int    `json:"duration_ms"`
+	Compress   bool   `json:"compress"`
 }
 
 func (h *handler) sendMedia(w http.ResponseWriter, r *http.Request) {
@@ -328,7 +398,7 @@ func (h *handler) sendMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	msg, err := h.svc.SendMediaWithOptions(r.Context(), threadID, req.Path, req.IsVoice, req.DurationMS)
+	msg, err := h.svc.SendMediaCompressed(r.Context(), threadID, req.Path, req.IsVoice, req.DurationMS, req.Compress)
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -407,6 +477,54 @@ func (h *handler) votePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) createPoll(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Question string   `json:"question"`
+		Options  []string `json:"options"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.CreatePoll(r.Context(), threadID, req.Question, req.Options); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) createGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ParticipantIDs []json.RawMessage `json:"participant_ids"`
+		Name           string            `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	ids := make([]int64, 0, len(req.ParticipantIDs))
+	for _, raw := range req.ParticipantIDs {
+		s := strings.TrimSpace(strings.Trim(string(raw), `"`))
+		id, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || id <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid participant_id")
+			return
+		}
+		ids = append(ids, id)
+	}
+	th, err := h.svc.CreateGroup(r.Context(), ids, req.Name)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, th)
 }
 
 type unsendRequest struct {
@@ -491,6 +609,110 @@ func (h *handler) contacts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"contacts": items})
 }
 
+func (h *handler) searchMessages(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	limit := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	items, err := h.svc.SearchMessages(q, limit)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": items})
+}
+
+func (h *handler) recentCalls(w http.ResponseWriter, r *http.Request) {
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	items := h.svc.RecentCalls(limit)
+	writeJSON(w, http.StatusOK, map[string]any{"calls": items})
+}
+
+func (h *handler) searchGifs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	limit := 18
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	apiKey := r.Header.Get("X-Giphy-Key")
+	items, err := h.svc.SearchGifs(r.Context(), q, apiKey, limit)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gifs": items})
+}
+
+func (h *handler) sendGif(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		GifURL string `json:"gif_url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	msg, err := h.svc.SendGifURL(r.Context(), threadID, req.GifURL)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, msg)
+}
+
+func (h *handler) listAccounts(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": h.svc.ListAccounts()})
+}
+
+func (h *handler) switchAccount(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UserID json.RawMessage `json:"user_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	raw := strings.TrimSpace(strings.Trim(string(req.UserID), `"`))
+	uid, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || uid <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid user_id")
+		return
+	}
+	st, err := h.svc.SwitchAccount(r.Context(), uid)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *handler) deleteAccount(w http.ResponseWriter, r *http.Request) {
+	uid, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid user_id")
+		return
+	}
+	if err := h.svc.DeleteAccount(uid); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 type typingRequest struct {
 	Typing bool `json:"typing"`
 }
@@ -511,6 +733,273 @@ func (h *handler) typing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) participants(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	items, err := h.svc.GetThreadParticipants(threadID)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"participants": items})
+}
+
+func (h *handler) renameThread(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.RenameThread(r.Context(), threadID, req.Name); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) setThreadImage(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<13)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.SetThreadImage(r.Context(), threadID, req.Path); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func parseIDSlice(raws []json.RawMessage) ([]int64, error) {
+	ids := make([]int64, 0, len(raws))
+	for _, raw := range raws {
+		s := strings.TrimSpace(strings.Trim(string(raw), `"`))
+		id, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, errors.New("invalid participant_id")
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func (h *handler) addParticipants(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		ParticipantIDs []json.RawMessage `json:"participant_ids"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	ids, err := parseIDSlice(req.ParticipantIDs)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.svc.AddParticipants(r.Context(), threadID, ids); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) removeParticipant(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		ContactID json.RawMessage `json:"contact_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req)
+	}
+	var contactID int64
+	if raw := strings.TrimSpace(strings.Trim(string(req.ContactID), `"`)); raw != "" && raw != "null" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid contact_id")
+			return
+		}
+		contactID = v
+	}
+	if err := h.svc.RemoveParticipant(r.Context(), threadID, contactID); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) updateAdmin(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		ContactID json.RawMessage `json:"contact_id"`
+		IsAdmin   bool            `json:"is_admin"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	raw := strings.TrimSpace(strings.Trim(string(req.ContactID), `"`))
+	contactID, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || contactID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid contact_id")
+		return
+	}
+	if err := h.svc.UpdateAdmin(r.Context(), threadID, contactID, req.IsAdmin); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) muteThread(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		ExpireMs int64 `json:"expire_ms"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.MuteThread(r.Context(), threadID, req.ExpireMs); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) acceptRequest(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.svc.AcceptMessageRequest(r.Context(), threadID); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) deleteThread(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.svc.DeleteThread(r.Context(), threadID); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) deleteForMe(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req unsendRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.DeleteMessageForMe(r.Context(), threadID, req.MessageID); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) blockUser(w http.ResponseWriter, r *http.Request) {
+	userID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req struct {
+		Block bool `json:"block"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.SetUserBlockStatus(r.Context(), userID, req.Block); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) setPresence(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Visible bool `json:"visible"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.SetActiveStatus(r.Context(), req.Visible); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "visible": h.svc.ActiveStatusVisible()})
+}
+
+func (h *handler) cacheStats(w http.ResponseWriter, _ *http.Request) {
+	totalBytes, fileCount := h.svc.CacheStats()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total_bytes": totalBytes,
+		"file_count":  fileCount,
+	})
+}
+
+func (h *handler) clearCache(w http.ResponseWriter, _ *http.Request) {
+	freedBytes, removedFiles, err := h.svc.ClearMediaCache()
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"freed_bytes":   freedBytes,
+		"removed_files": removedFiles,
+	})
 }
 
 func (h *handler) startCall(w http.ResponseWriter, r *http.Request) {
@@ -605,6 +1094,36 @@ func (h *handler) callVideoTx(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) checkUpdate(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	cur := strings.TrimSpace(q.Get("current"))
+	force := q.Get("force") == "1" || q.Get("force") == "true"
+	info, err := h.svc.CheckUpdate(r.Context(), cur, force)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (h *handler) downloadUpdate(w http.ResponseWriter, r *http.Request) {
+	cur := strings.TrimSpace(r.URL.Query().Get("current"))
+	if r.Body != nil {
+		var req struct {
+			Current string `json:"current"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err == nil && strings.TrimSpace(req.Current) != "" {
+			cur = strings.TrimSpace(req.Current)
+		}
+	}
+	info, err := h.svc.DownloadUpdate(r.Context(), cur)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (h *handler) events(w http.ResponseWriter, r *http.Request) {

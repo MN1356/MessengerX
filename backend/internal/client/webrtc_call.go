@@ -45,13 +45,15 @@ type activeCallState struct {
 	sentE2eeEps    map[string]bool
 	remoteSDP      string
 	sdpMu          sync.Mutex
-	audioTrack     *webrtc.TrackLocalStaticSample
-	videoTrack     *webrtc.TrackLocalStaticRTP
-	audioTrackID   string
-	videoTrackID   string
-	mediaVersion   int64
-	audioEnabled   bool
-	videoEnabled   bool
+	audioTrack         *webrtc.TrackLocalStaticSample
+	videoTrack         *webrtc.TrackLocalStaticRTP
+	videoSender        *webrtc.RTPSender
+	audioTrackID       string
+	videoTrackID       string
+	mediaVersion       int64
+	mediaUpdateRetries int
+	audioEnabled       bool
+	videoEnabled       bool
 	audioRxCh      chan []byte
 	videoRxCh      chan []byte
 	videoPLIFn     func()
@@ -76,6 +78,7 @@ func (a *activeCallState) closeDone() {
 	a.closeOnce.Do(func() {
 		close(a.done)
 	})
+	p2p.forget(a)
 }
 
 // AcceptCall accepts the current incoming call by negotiating a WebRTC session with Meta's SFU.
@@ -352,7 +355,7 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 	if m.activeCall == active {
 		active.audioTrackID = trackID
 		active.videoTrackID = videoTrackID
-		active.mediaVersion = 1
+		active.mediaVersion = 0
 		active.audioEnabled = true
 		active.videoEnabled = sendVideo
 	}
@@ -430,7 +433,14 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 		Str("conference", info.ConferenceName).
 		Bool("outgoing", outgoing).
 		Str("tx_id", txID).
+		Str("self_uid", selfUserID).
+		Str("peer_id", info.CallerID).
+		Strs("users_to_ring", usersToRing).
+		Int("e2ee_len", len(e2eeState)).
+		Bool("video", sendVideo).
+		Int("ice_candidates", strings.Count(localSDP, "a=candidate:")).
 		Int("sdp_len", len(localSDP)).
+		Int("payload_len", len(payload)).
 		Msg("RP signaling: sent JoinRequest")
 
 	var resp *RTCMessage
@@ -442,7 +452,7 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 		return nil, ctx.Err()
 	}
 
-	if resp == nil || resp.Header.StatusCode != 200 || resp.JoinSDP == "" {
+	if resp == nil || resp.Header.StatusCode != 200 || (resp.JoinSDP == "" && resp.JoinRemoteOfferSDP == "" && resp.Header.ConferenceName == "") {
 		code := int32(0)
 		sdpLen := 0
 		errMsg := ""
@@ -461,20 +471,27 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 		info.ServerInfoData = resp.Header.ServerInfoData
 	}
 
-	var remoteCands []string
-	for _, line := range strings.Split(resp.JoinSDP, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "a=candidate:") {
-			remoteCands = append(remoteCands, strings.TrimPrefix(line, "a=candidate:"))
+	if resp.JoinSDP != "" {
+		var remoteCands []string
+		for _, line := range strings.Split(resp.JoinSDP, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "a=candidate:") {
+				remoteCands = append(remoteCands, strings.TrimPrefix(line, "a=candidate:"))
+			}
 		}
-	}
-	m.logger.Info().Strs("remote_candidates", remoteCands).Msg("WebRTC JoinResponse candidates")
+		m.logger.Info().Strs("remote_candidates", remoteCands).Msg("WebRTC JoinResponse candidates")
 
-	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
-		Type: webrtc.SDPTypeAnswer,
-		SDP:  resp.JoinSDP,
-	}); err != nil {
-		return nil, fmt.Errorf("set remote description: %w", err)
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+			Type: webrtc.SDPTypeAnswer,
+			SDP:  resp.JoinSDP,
+		}); err != nil {
+			return nil, fmt.Errorf("set remote description: %w", err)
+		}
+	} else {
+		m.logger.Info().
+			Str("conference", info.ConferenceName).
+			Int("remote_offer_len", len(resp.JoinRemoteOfferSDP)).
+			Msg("WebRTC JoinResponse without SDP; waiting for ServerMediaUpdateRequest")
 	}
 
 	cleanupPC = false
@@ -509,6 +526,10 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 	m.pushEventLocked(Event{Type: "call", Call: &callCopy})
 	m.mu.Unlock()
 
+	if resp.JoinSDP != "" {
+		m.flushEarlyCandidates(active, pc, resp.JoinSDP)
+	}
+
 	subTxID := nextRTCTxID()
 	subPayload := EncodeSubscriptionRequest(info.ConferenceName, info.ServerInfoData, subTxID, sessionID, selfUserID, subSeq)
 	go m.sendRPSignalingPayload(stream, subPayload, "SubscriptionRequest")
@@ -517,7 +538,11 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 	}
 
 	if resp.JoinRemoteOfferSDP != "" {
-		go m.applyJoinRemoteOffer(pc, resp.JoinSDP, resp.JoinRemoteOfferSDP, iceStartedCh, done)
+		if resp.JoinSDP != "" {
+			go m.applyJoinRemoteOffer(pc, resp.JoinSDP, resp.JoinRemoteOfferSDP, iceStartedCh, done)
+		} else {
+			go m.applyRemoteSDPUpdate(active, nil, resp.JoinRemoteOfferSDP)
+		}
 	}
 
 	go func(c *webrtc.PeerConnection, stop <-chan struct{}) {
@@ -652,8 +677,20 @@ func (m *Manager) createOfferPeerConnection(turn *RTCTurnInfo, streamID string, 
 	if err := me.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: "urn:ietf:params:rtp-hdrext:sdes:mid"}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, "", nil, "", nil, nil, err
 	}
+	if GFDIncoming && active != nil && active.info.Direction != "outgoing" {
+		if err := me.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: gfdURI}, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, "", nil, "", nil, nil, err
+		}
+	}
 
 	cfg := webrtc.Configuration{}
+	outgoingCall := active != nil && active.info.Direction == "outgoing"
+	if outgoingCall {
+		if turn == nil || turn.IPv4 == "" {
+			turn = p2p.recentRelay()
+		}
+		cfg.ICEServers = append(cfg.ICEServers, webrtc.ICEServer{URLs: []string{FacebookSTUN}})
+	}
 	if turn != nil && turn.IPv4 != "" {
 		var turnURLs []string
 		if turn.UDPPort > 0 {
@@ -663,11 +700,11 @@ func (m *Manager) createOfferPeerConnection(turn *RTCTurnInfo, streamID string, 
 			turnURLs = append(turnURLs, fmt.Sprintf("turn:%s:%d?transport=tcp", turn.IPv4, turn.TCPPort))
 		}
 		if len(turnURLs) > 0 {
-			cfg.ICEServers = []webrtc.ICEServer{{
+			cfg.ICEServers = append(cfg.ICEServers, webrtc.ICEServer{
 				URLs:       turnURLs,
 				Username:   turn.Username,
 				Credential: turn.Password,
-			}}
+			})
 		}
 	}
 
@@ -736,6 +773,9 @@ func (m *Manager) createOfferPeerConnection(turn *RTCTurnInfo, streamID string, 
 	if err != nil {
 		_ = pc.Close()
 		return nil, "", nil, "", nil, nil, fmt.Errorf("add local video track: %w", err)
+	}
+	if active != nil {
+		active.videoSender = videoSender
 	}
 	go func(s *webrtc.RTPSender, st *activeCallState) {
 		for {
@@ -946,7 +986,27 @@ func (m *Manager) applyRemoteSDPUpdate(active *activeCallState, updates map[int3
 	pc := active.pc
 	baseSDP := active.remoteSDP
 	m.mu.RUnlock()
-	if pc == nil || baseSDP == "" {
+	if pc == nil || (baseSDP == "" && fullOffer == "") {
+		return
+	}
+
+	if baseSDP == "" && pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
+		if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+			Type: webrtc.SDPTypeAnswer,
+			SDP:  fullOffer,
+		}); err != nil {
+			m.logger.Warn().Err(err).Int("sdp_len", len(fullOffer)).Msg("WebRTC deferred SDP answer SetRemoteDescription failed")
+			return
+		}
+		m.mu.Lock()
+		if m.activeCall == active {
+			active.remoteSDP = fullOffer
+		}
+		m.mu.Unlock()
+		m.logger.Info().
+			Int("sdp_len", len(fullOffer)).
+			Str("video_sdp", summarizeVideoSDP(fullOffer)).
+			Msg("WebRTC deferred SDP answer applied")
 		return
 	}
 
@@ -954,7 +1014,11 @@ func (m *Manager) applyRemoteSDPUpdate(active *activeCallState, updates map[int3
 	if offerSDP == "" {
 		offerSDP = mergeRemoteSDPUpdate(baseSDP, updates)
 	}
-	remoteOfferSDP, rewritten := matchSDPICEParams(baseSDP, offerSDP)
+	remoteOfferSDP := offerSDP
+	rewritten := false
+	if baseSDP != "" {
+		remoteOfferSDP, rewritten = matchSDPICEParams(baseSDP, offerSDP)
+	}
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
 		SDP:  remoteOfferSDP,
@@ -1343,6 +1407,9 @@ func encryptAnnexBVideoNALs(txSFrame *sframeKeyRing, kid uint64, nextCtr func() 
 			continue
 		}
 		nt := nal[0] & 0x1f
+		if nt == 7 {
+			nal = webrtcRewriteSPS(nal)
+		}
 		if (nt == 1 || nt == 5) && len(nal) >= 3 && txSFrame != nil {
 			ctr := nextCtr()
 			aadPrefix := make([]byte, 0, 64)
@@ -1461,6 +1528,10 @@ func (m *Manager) WriteCallVideoTx(ctx context.Context, r io.Reader) error {
 	var firstKeyAt time.Time
 	var lastPLISentAt time.Time
 	startupResendDone := false
+	gfdID := 0
+	gfdChecked := false
+	var gfdFrame uint16
+	gfdW, gfdH := 0, 0
 
 	sendAU := func(raw []byte, stepDur time.Duration) error {
 		var lastCtr uint64
@@ -1472,6 +1543,25 @@ func (m *Manager) WriteCallVideoTx(ctx context.Context, r io.Reader) error {
 			return fmt.Errorf("sframe encrypt video tx: %w", err)
 		}
 		payloads := packetizeH264NALsToRTP(nals, 1180)
+		if !gfdChecked && active.videoSender != nil {
+			gfdChecked = true
+			for _, e := range active.videoSender.GetParameters().HeaderExtensions {
+				if e.URI == gfdURI {
+					gfdID = e.ID
+					break
+				}
+			}
+		}
+		isKey := containsH264IDR(raw)
+		if gfdID > 0 && isKey && gfdW == 0 {
+			for _, nal := range splitAnnexBNALs(raw) {
+				if len(nal) > 0 && nal[0]&0x1f == 7 {
+					gfdW, gfdH = h264SPSResolution(nal)
+					break
+				}
+			}
+		}
+		gfdFrame++
 		if !lastSampleAt.IsZero() {
 			rtpTS += uint32(stepDur.Nanoseconds() * 90000 / int64(time.Second))
 		}
@@ -1485,6 +1575,9 @@ func (m *Manager) WriteCallVideoTx(ctx context.Context, r io.Reader) error {
 					Marker:         i == len(payloads)-1,
 				},
 				Payload: payload,
+			}
+			if gfdID > 0 {
+				_ = pkt.Header.SetExtension(uint8(gfdID), gfdBytes(i == 0, i == len(payloads)-1, isKey, gfdFrame, gfdW, gfdH))
 			}
 			rtpSeq++
 			if err := track.WriteRTP(pkt); err != nil {
@@ -1991,12 +2084,13 @@ func (m *Manager) SetCallMediaState(_ context.Context, audioEnabled, videoEnable
 			active.info.CallType = "video"
 		}
 	}
-	if active.mediaVersion <= 0 {
-		active.mediaVersion = 1
+	if active.mediaVersion < 0 {
+		active.mediaVersion = 0
 	}
+	active.mediaUpdateRetries = 0
 	fromVer := active.mediaVersion
-	active.mediaVersion++
-	toVer := active.mediaVersion
+	toVer := fromVer + 1
+	active.mediaVersion = toVer
 	active.seq++
 	seq := active.seq
 	confName := active.info.ConferenceName
@@ -2010,6 +2104,12 @@ func (m *Manager) SetCallMediaState(_ context.Context, audioEnabled, videoEnable
 	if audioID == "" && videoID == "" {
 		return nil
 	}
+	m.logger.Info().
+		Int64("from_ver", fromVer).
+		Int64("to_ver", toVer).
+		Bool("audio_enabled", aEn).
+		Bool("video_enabled", vEn).
+		Msg("RP signaling: sending ClientMediaUpdateRequest")
 	payload := EncodeClientMediaUpdateRequest(
 		confName,
 		srvInfo,

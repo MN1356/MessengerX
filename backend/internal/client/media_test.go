@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-meta/pkg/messagix"
+	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
@@ -244,12 +247,21 @@ func TestParseCookieBundleAndSyncRotation(t *testing.T) {
 	if err != nil || loaded == nil || mgr.lastSavedCookies["xs"] != "old" {
 		t.Fatalf("LoadSavedSync mismatch: err=%v loaded=%+v saved=%+v", err, loaded, mgr.lastSavedCookies)
 	}
+	if !mgr.NeedsSavedConnect() {
+		t.Fatalf("expected NeedsSavedConnect=true after LoadSavedSync")
+	}
 	if err := mgr.persistState(map[string]string{"xs": "rotated", "c_user": "1", "datr": "d", "fr": "newfr"}, 1, "U", nil); err != nil {
 		t.Fatal(err)
 	}
 	reloaded, err := st.Load()
 	if err != nil || reloaded.Cookies["xs"] != "rotated" || reloaded.Cookies["fr"] != "newfr" {
 		t.Fatalf("rotated cookies not persisted: %+v err=%v", reloaded, err)
+	}
+	if err := mgr.Logout(); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.NeedsSavedConnect() {
+		t.Fatalf("expected NeedsSavedConnect=false after Logout")
 	}
 }
 
@@ -786,6 +798,34 @@ func TestReadOutgoingMediaValidation(t *testing.T) {
 		t.Fatalf("expected VideoMessage content, got %T", wrappedVid)
 	}
 
+	// Outgoing E2EE GIFs must wrap in VideoMessage with GifPlayback=true (Meta E2EE spec).
+	gifPath := filepath.Join(dir, "anim.gif")
+	if err := os.WriteFile(gifPath, []byte("GIF89a\x01\x00\x01\x00\x00\x00\x00;"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gifOut, err := readOutgoingMedia(gifPath)
+	if err != nil || gifOut.mimeType != "image/gif" {
+		t.Fatalf("unexpected gif media: %+v err=%v", gifOut, err)
+	}
+	wrappedGif, err := wrapOutgoingE2EEMedia(gifOut, whatsmeow.UploadResponse{
+		ObjectID:      "gif-123",
+		DirectPath:    "/v/t62.7161-24/gif",
+		FileSHA256:    []byte{1, 2, 3},
+		FileEncSHA256: []byte{4, 5, 6},
+		MediaKey:      []byte{7, 8, 9},
+	})
+	if err != nil {
+		t.Fatalf("wrapOutgoingE2EEMedia gif failed: %v", err)
+	}
+	gifVid, ok := wrappedGif.(*waConsumerApplication.ConsumerApplication_Content_VideoMessage)
+	if !ok || gifVid.VideoMessage == nil {
+		t.Fatalf("expected GIF to wrap as VideoMessage, got %T", wrappedGif)
+	}
+	decodedGif, err := gifVid.VideoMessage.Decode()
+	if err != nil || decodedGif == nil || !decodedGif.GetAncillary().GetGifPlayback() {
+		t.Fatalf("expected decoded GIF VideoTransport with GifPlayback=true, got err=%v anc=%+v", err, decodedGif.GetAncillary())
+	}
+
 	for name, wantMime := range map[string]string{
 		"report.docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 		"archive.zip": "application/zip",
@@ -973,6 +1013,33 @@ func TestLoginDevicePersistsAcrossLogoutAndSessionCtxStaysAlive(t *testing.T) {
 	mgr2.nativeLoginMu.Unlock()
 	if ctx1.Err() == nil {
 		t.Fatalf("expected session context to be canceled after resetNativeLoginLocked")
+	}
+}
+
+func TestCancelNativeLoginKeepsSessionOnStepCancelError(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	cli := messagix.NewClient(
+		&cookies.Cookies{Platform: types.MessengerLiteAndroid},
+		zerolog.Nop(),
+		&messagix.Config{},
+	)
+	if cli == nil || cli.MessengerLite == nil {
+		t.Fatalf("expected MessengerLite client to be initialized")
+	}
+
+	mgr.nativeLoginMu.Lock()
+	mgr.nativeLoginCli = cli
+	mgr.nativeLoginPlat = types.MessengerLiteAndroid
+	mgr.nativeLoginMu.Unlock()
+
+	if _, err := mgr.CancelNativeLogin(context.Background()); err == nil {
+		t.Fatalf("expected CancelNativeLogin to return error when browser is not initialized")
+	}
+
+	mgr.nativeLoginMu.Lock()
+	defer mgr.nativeLoginMu.Unlock()
+	if mgr.nativeLoginCli != cli {
+		t.Fatalf("expected nativeLoginCli to remain active after CancelLoginStep error")
 	}
 }
 
@@ -1525,6 +1592,48 @@ func TestLSEditMessageAndSearchContacts(t *testing.T) {
 	}
 }
 
+func TestSearchContactsDiacriticsAndNo60Cutoff(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.userID = 1
+	mgr.contacts[101] = "Nguyễn Minh Tuấn"
+	mgr.contacts[102] = "Đỗ Lan"
+	for i := 0; i < 80; i++ {
+		id := int64(1000 + i)
+		mgr.contacts[id] = fmt.Sprintf("User %03d", i)
+	}
+	mgr.threads[102] = &Thread{ID: 102, Name: "Đỗ Lan", ThreadType: int64(table.ONE_TO_ONE), LastActivityMs: 1700000001000, Online: true}
+	mgr.mu.Unlock()
+
+	res, err := mgr.SearchContacts(t.Context(), "nguyen tuan")
+	if err != nil {
+		t.Fatalf("SearchContacts(nguyen tuan) failed: %v", err)
+	}
+	if len(res) != 1 || res[0].ID != 101 {
+		t.Fatalf("expected Nguyễn Minh Tuấn (101), got %+v", res)
+	}
+
+	res2, err := mgr.SearchContacts(t.Context(), "do")
+	if err != nil {
+		t.Fatalf("SearchContacts(do) failed: %v", err)
+	}
+	if len(res2) != 1 || res2[0].ID != 102 || !res2[0].Online || res2[0].Section != "suggested" {
+		t.Fatalf("expected Đỗ Lan (102) online suggested, got %+v", res2)
+	}
+
+	allRes, err := mgr.SearchContacts(t.Context(), "")
+	if err != nil {
+		t.Fatalf("SearchContacts('') failed: %v", err)
+	}
+	if len(allRes) <= 60 {
+		t.Fatalf("expected >60 contacts without old cutoff, got %d", len(allRes))
+	}
+	if allRes[0].ID != 102 || allRes[0].Section != "suggested" {
+		t.Fatalf("expected online thread 102 first in suggested, got %+v", allRes[0])
+	}
+}
+
 func TestMetaAIThreadAndMarkdownClean(t *testing.T) {
 	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
 	mgr.mu.Lock()
@@ -1558,6 +1667,27 @@ func TestMetaAIThreadAndMarkdownClean(t *testing.T) {
 				SenderId:    MetaAIMessengerID,
 				Text:        "",
 			},
+			{
+				ThreadKey:   MetaAIMessengerID,
+				TimestampMs: 1700000007000,
+				MessageId:   "mid.$ai-3",
+				SenderId:    MetaAIMessengerID,
+				Text:        "",
+			},
+			{
+				ThreadKey:   MetaAIMessengerID,
+				TimestampMs: 1700000008000,
+				MessageId:   "mid.$ai-4",
+				SenderId:    MetaAIMessengerID,
+				Text:        "",
+			},
+			{
+				ThreadKey:   MetaAIMessengerID,
+				TimestampMs: 1700000009000,
+				MessageId:   "mid.$ai-5",
+				SenderId:    MetaAIMessengerID,
+				Text:        "",
+			},
 		},
 		LSInsertXmaAttachment: []*table.LSInsertXmaAttachment{
 			{
@@ -1569,16 +1699,70 @@ func TestMetaAIThreadAndMarkdownClean(t *testing.T) {
 				Cta1Title:          "Make it watercolor",
 				Cta2Title:          "Add sunglasses",
 			},
+			{
+				ThreadKey:    MetaAIMessengerID,
+				MessageId:    "mid.$ai-3",
+				TitleText:    "Hello! Fresh start.",
+				XmaDataclass: `{"layout_type":"SINGLE","content_type":3040,"content":{"custom_template_data":{"unified_response":{"sections":[{"view_model":{"primitive":{"title":"Thinking","is_in_progress":true,"__typename":"GenAIBotProgressStatusPrimitive"}}},{"view_model":{"primitive":{"text":"**Hello!** Fresh start.","__typename":"GenAIMarkdownTextUXPrimitive"}}}]}}}}`,
+			},
+			{
+				ThreadKey:    MetaAIMessengerID,
+				MessageId:    "mid.$ai-4",
+				XmaDataclass: `{"content":{"custom_template_data":{"unified_response":{"sections":[{"view_model":{"primitive":{"title":"Thinking","__typename":"GenAIBotProgressStatusPrimitive"}}}]}}}}`,
+			},
+			{
+				ThreadKey: MetaAIMessengerID,
+				MessageId: "mid.$ai-5",
+				TitleText: "Fallback **TitleText** reply",
+			},
 		},
 	}, false)
 	got := mgr.messages[MetaAIMessengerID][0].Text
 	gotImgMsg := mgr.messages[MetaAIMessengerID][1]
+	gotRichMsg := mgr.messages[MetaAIMessengerID][2]
+	gotThinkingMsg := mgr.messages[MetaAIMessengerID][3]
+	gotTitleMsg := mgr.messages[MetaAIMessengerID][4]
 	mgr.mu.Unlock()
 	if got != wantClean {
 		t.Fatalf("expected cleaned Meta AI markdown %q, got %q", wantClean, got)
 	}
 	if gotImgMsg.Text != "Generated cat" || len(gotImgMsg.Suggestions) != 2 || gotImgMsg.Suggestions[0] != "Make it watercolor" {
 		t.Fatalf("expected Meta AI XMA body + suggestions, got %+v", gotImgMsg)
+	}
+	if gotRichMsg.Text != "Hello! Fresh start." || gotRichMsg.LinkTitle != "" {
+		t.Fatalf("expected Meta AI XmaDataclass rich text without link_title duplication, got %+v", gotRichMsg)
+	}
+	if gotThinkingMsg.Text != "[attachment]" {
+		t.Fatalf("expected Thinking-only XmaDataclass not to leak into Text, got %+v", gotThinkingMsg)
+	}
+	if gotTitleMsg.Text != "Fallback TitleText reply" || gotTitleMsg.LinkTitle != "" {
+		t.Fatalf("expected Meta AI XMA TitleText without ActionUrl to become Text, got %+v", gotTitleMsg)
+	}
+
+	// Verify loadCacheIntoMemory repairs legacy cached Meta AI replies stored in LinkTitle.
+	stCache := store.New(t.TempDir())
+	if err := stCache.SaveCache(&persistedCache{
+		Messages: map[int64][]*Message{
+			MetaAIMessengerID: {
+				{
+					ID:        "mid.$ai-legacy",
+					ThreadID:  MetaAIMessengerID,
+					SenderID:  MetaAIMessengerID,
+					Text:      "",
+					LinkTitle: "**Legacy** AI reply",
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveCache failed: %v", err)
+	}
+	mgr2 := NewManager(stCache, zerolog.Nop(), nil)
+	mgr2.loadCacheIntoMemory()
+	mgr2.mu.RLock()
+	repaired := mgr2.messages[MetaAIMessengerID]
+	mgr2.mu.RUnlock()
+	if len(repaired) != 1 || repaired[0].Text != "Legacy AI reply" || repaired[0].LinkTitle != "" {
+		t.Fatalf("expected repaired cached Meta AI message, got %+v", repaired)
 	}
 
 	contacts, err := mgr.SearchContacts(t.Context(), "meta")
@@ -1592,6 +1776,11 @@ func TestMetaAIThreadAndMarkdownClean(t *testing.T) {
 
 func TestE2EEEditMessageAndCachedUpdate(t *testing.T) {
 	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	t.Cleanup(func() {
+		time.Sleep(15 * time.Millisecond)
+		mgr.persistMu.Lock()
+		mgr.persistMu.Unlock()
+	})
 	mgr.mu.Lock()
 	mgr.loggedIn = true
 	mgr.userID = 1
@@ -1671,5 +1860,62 @@ func TestE2EEEditMessageAndCachedUpdate(t *testing.T) {
 	}
 	if gotPlaceholderGuard != "edited on laptop v2" {
 		t.Fatalf("expected placeholder not to overwrite edited text, got %q", gotPlaceholderGuard)
+	}
+}
+
+func TestMarkReadSkipsEmptyPlaceholderThread(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.mu.Unlock()
+
+	if _, _, err := mgr.Messages(t.Context(), MetaAIMessengerID); err != nil {
+		t.Fatalf("expected Meta AI placeholder thread to open cleanly, got err=%v", err)
+	}
+	mgr.mu.Lock()
+	mgr.connected = true
+	mgr.mu.Unlock()
+	if err := mgr.MarkRead(t.Context(), MetaAIMessengerID); err != nil {
+		t.Fatalf("expected MarkRead on empty placeholder thread to succeed without cli, got err=%v", err)
+	}
+}
+
+func TestMarkReadEncryptedThreadClearsUnreadWithoutLightspeed(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	t.Cleanup(func() {
+		time.Sleep(15 * time.Millisecond)
+		mgr.persistMu.Lock()
+		mgr.persistMu.Unlock()
+	})
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.connected = true
+	mgr.userID = 1
+	mgr.threads[300] = &Thread{
+		ID:             300,
+		Name:           "E2EE Peer",
+		ThreadType:     int64(table.ENCRYPTED_OVER_WA_ONE_TO_ONE),
+		Encrypted:      true,
+		UnreadCount:    3,
+		LastActivityMs: 1700000020000,
+	}
+	mgr.upsertMessageLocked(&Message{
+		ID:          "wa-peer-1",
+		ThreadID:    300,
+		SenderID:    300,
+		Text:        "hello",
+		TimestampMs: 1700000020000,
+		IsSelf:      false,
+	}, false)
+	mgr.mu.Unlock()
+
+	if err := mgr.MarkRead(t.Context(), 300); err != nil {
+		t.Fatalf("expected MarkRead on encrypted thread to succeed without Lightspeed task, got err=%v", err)
+	}
+	mgr.mu.RLock()
+	unread := mgr.threads[300].UnreadCount
+	mgr.mu.RUnlock()
+	if unread != 0 {
+		t.Fatalf("expected unread count to be cleared to 0, got %d", unread)
 	}
 }

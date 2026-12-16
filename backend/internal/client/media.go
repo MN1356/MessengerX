@@ -871,6 +871,61 @@ func readOutgoingMedia(filePath string) (*outgoingMediaData, error) {
 	}, nil
 }
 
+func compressOutgoingImage(media *outgoingMediaData) {
+	if media == nil || !media.isImage || media.mimeType == "image/gif" {
+		return
+	}
+	src, _, err := image.Decode(bytes.NewReader(media.data))
+	if err != nil {
+		return
+	}
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	const maxEdge = 1600
+	dw, dh := sw, sh
+	if sw > maxEdge || sh > maxEdge {
+		if sw >= sh {
+			dw = maxEdge
+			dh = int(math.Round(float64(sh) * float64(maxEdge) / float64(sw)))
+		} else {
+			dh = maxEdge
+			dw = int(math.Round(float64(sw) * float64(maxEdge) / float64(sh)))
+		}
+		if dw < 1 {
+			dw = 1
+		}
+		if dh < 1 {
+			dh = 1
+		}
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		sy := b.Min.Y + y*sh/dh
+		for x := 0; x < dw; x++ {
+			sx := b.Min.X + x*sw/dw
+			dst.Set(x, y, src.At(sx, sy))
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82}); err != nil {
+		return
+	}
+	if buf.Len() > 0 && (dw != sw || dh != sh || buf.Len() < len(media.data)) {
+		media.data = buf.Bytes()
+		media.mimeType = "image/jpeg"
+		media.width = uint32(dw)
+		media.height = uint32(dh)
+		base := strings.TrimSuffix(media.fileName, filepath.Ext(media.fileName))
+		if base == "" {
+			base = "photo"
+		}
+		media.fileName = base + ".jpg"
+	}
+}
+
 func clampThumb400(w, h uint32) (uint32, uint32) {
 	if w == 0 || h == 0 {
 		return 400, 400
@@ -909,7 +964,7 @@ func wrapOutgoingE2EEMedia(media *outgoingMediaData, up whatsmeow.UploadResponse
 		},
 		Ancillary: anc,
 	}
-	if media.isImage {
+	if media.isImage && !strings.EqualFold(media.mimeType, "image/gif") {
 		w := media.width
 		h := media.height
 		if w == 0 || h == 0 {
@@ -929,15 +984,26 @@ func wrapOutgoingE2EEMedia(media *outgoingMediaData, up whatsmeow.UploadResponse
 		}
 		return &waConsumerApplication.ConsumerApplication_Content_ImageMessage{ImageMessage: imgMsg}, nil
 	}
-	if media.isVideo {
+	if media.isVideo || strings.EqualFold(media.mimeType, "image/gif") {
+		isGif := strings.EqualFold(media.mimeType, "image/gif")
 		vidMsg := &waConsumerApplication.ConsumerApplication_VideoMessage{
 			Caption: &waCommon.MessageText{},
 		}
+		vidAnc := &waMediaTransport.VideoTransport_Ancillary{
+			Caption: &waCommon.MessageText{},
+		}
+		if isGif {
+			vidAnc.GifPlayback = proto.Bool(true)
+			if media.width > 0 {
+				vidAnc.Width = proto.Uint32(media.width)
+			}
+			if media.height > 0 {
+				vidAnc.Height = proto.Uint32(media.height)
+			}
+		}
 		if err := vidMsg.Set(&waMediaTransport.VideoTransport{
-			Integral: &waMediaTransport.VideoTransport_Integral{Transport: transport},
-			Ancillary: &waMediaTransport.VideoTransport_Ancillary{
-				Caption: &waCommon.MessageText{},
-			},
+			Integral:  &waMediaTransport.VideoTransport_Integral{Transport: transport},
+			Ancillary: vidAnc,
 		}); err != nil {
 			return nil, err
 		}

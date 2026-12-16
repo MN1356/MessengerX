@@ -46,6 +46,9 @@ type NativeLoginStep struct {
 
 // StartNativeLogin begins a MessengerLite Bloks login session (defaulting to Messenger Android).
 func (m *Manager) StartNativeLogin(_ context.Context, platformName string) (*NativeLoginStep, error) {
+	m.mu.Lock()
+	m.authBlocked = false
+	m.mu.Unlock()
 	plat := parseNativePlatform(platformName)
 
 	m.nativeLoginMu.Lock()
@@ -114,7 +117,8 @@ func (m *Manager) CancelNativeLogin(_ context.Context) (*NativeLoginStep, error)
 	m.mu.Unlock()
 	stepCtx := m.ensureNativeLoginCtxLocked()
 	if err := m.nativeLoginCli.MessengerLite.CancelLoginStep(stepCtx); err != nil {
-		m.resetNativeLoginLocked()
+		// Keep m.nativeLoginCli alive: CancelLoginStep fails on localized or non-cancellable
+		// steps, and wiping the session would break the user's ongoing 2FA code entry.
 		return nil, formatNativeLoginErr(err)
 	}
 	return m.runNativeLoginStepLocked(m.nativeLoginCli, m.nativeLoginPlat, nil)
@@ -300,10 +304,6 @@ func (m *Manager) completeNativeSession(
 		targetPlat = types.Facebook
 	}
 	err := m.loginWithSession(ctx, targetPlat, cookieMap, ns, cloneLoginDevice(dev), true)
-	if err != nil && targetPlat.IsMessengerLite() && errors.Is(err, httpclient.ErrPageInternalServerError) {
-		m.logger.Warn().Err(err).Msg("Retrying MessengerLite login on messenger.com after HTTP 500")
-		err = m.loginWithSession(ctx, types.Messenger, cookieMap, ns, cloneLoginDevice(dev), true)
-	}
 	return formatNativeLoginErr(err)
 }
 

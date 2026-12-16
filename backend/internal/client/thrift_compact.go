@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"strconv"
 
 	"go.mau.fi/libsignal/ecc"
 )
@@ -73,18 +74,30 @@ type RTCDismissRequest struct {
 	ReasonText string `json:"reason_text,omitempty"`
 }
 
+// RTCIceCandidate holds a decoded trickle ICE candidate from IceCandidateRequest (#6).
+type RTCIceCandidate struct {
+	Candidate  string `json:"candidate"`
+	MLineIndex int64  `json:"m_line_index"`
+	Mid        string `json:"mid,omitempty"`
+}
+
 // RTCMessage represents a decoded Multiway signaling envelope.
 type RTCMessage struct {
 	Header             RTCHeader          `json:"header"`
 	BodyType           int16              `json:"body_type"`
 	Ring               *RTCRingRequest    `json:"ring,omitempty"`
 	Dismiss            *RTCDismissRequest `json:"dismiss,omitempty"`
-	JoinSDP                  string             `json:"join_sdp,omitempty"`
-	JoinRemoteOfferSDP       string             `json:"join_remote_offer_sdp,omitempty"`
+	JoinSDP            string             `json:"join_sdp,omitempty"`
+	JoinRemoteOfferSDP string             `json:"join_remote_offer_sdp,omitempty"`
+	SMUPrAnswer        string             `json:"smu_pr_answer,omitempty"`
+	SMUAnswer          string             `json:"smu_answer,omitempty"`
+	IceCandidates      []RTCIceCandidate  `json:"ice_candidates,omitempty"`
 	MediaUpdates             map[int32]string   `json:"-"`
-	ConferenceVersion        int64              `json:"conference_version,omitempty"`
-	ServerMediaUpdateVersion int64              `json:"server_media_update_version,omitempty"`
-	ParticipantStates        map[string]int32   `json:"participant_states,omitempty"`
+	ConferenceVersion           int64            `json:"conference_version,omitempty"`
+	ServerMediaUpdateVersion    int64            `json:"server_media_update_version,omitempty"`
+	ClientMediaUpdateVersion    int64            `json:"client_media_update_version,omitempty"`
+	HasClientMediaUpdateVersion bool             `json:"-"`
+	ParticipantStates           map[string]int32 `json:"participant_states,omitempty"`
 	DataTopic                string             `json:"data_topic,omitempty"`
 	DataPayload        []byte             `json:"data_payload,omitempty"`
 	NotifyTopic        string             `json:"notify_topic,omitempty"`
@@ -506,6 +519,18 @@ func decodeBody(r *compactReader, msg *RTCMessage) error {
 					}
 					return true, mErr
 				}
+				if jt == ctStruct && sdp == "" {
+					return true, r.readStructFields(func(sf int16, st byte) (bool, error) {
+						if sf == 1 && st == ctBinary && sdp == "" {
+							s, sErr := r.readString(st)
+							if len(s) >= 3 && s[:3] == "v=0" {
+								sdp = s
+							}
+							return true, sErr
+						}
+						return false, nil
+					})
+				}
 				return false, nil
 			})
 			msg.JoinSDP = sdp
@@ -527,7 +552,14 @@ func decodeBody(r *compactReader, msg *RTCMessage) error {
 						if sdf == 1 && sdt == ctBinary {
 							s, sErr := r.readString(sdt)
 							if s != "" {
-								msg.JoinRemoteOfferSDP = s
+								switch sf {
+								case 4:
+									msg.JoinRemoteOfferSDP = s
+								case 6:
+									msg.SMUAnswer = s
+								case 9:
+									msg.SMUPrAnswer = s
+								}
 							}
 							return true, sErr
 						}
@@ -548,6 +580,52 @@ func decodeBody(r *compactReader, msg *RTCMessage) error {
 				default:
 					return false, nil
 				}
+			})
+		case 6: // IceCandidateRequest
+			if t != ctStruct {
+				return false, nil
+			}
+			return true, r.readStructFields(func(cf int16, ct byte) (bool, error) {
+				if cf != 1 || ct != ctList {
+					return false, nil
+				}
+				et, sz, lErr := r.readListHeader()
+				if lErr != nil {
+					return true, lErr
+				}
+				for i := 0; i < sz; i++ {
+					if et != ctStruct {
+						if sErr := r.skipValue(et, true); sErr != nil {
+							return true, sErr
+						}
+						continue
+					}
+					var c RTCIceCandidate
+					if sErr := r.readStructFields(func(ef int16, eT byte) (bool, error) {
+						var e error
+						switch {
+						case ef == 1 && eT == ctBinary:
+							c.Candidate, e = r.readString(eT)
+						case ef == 2 && (eT == ctI64 || eT == ctI32 || eT == ctI16):
+							c.MLineIndex, e = r.readI64(eT)
+						case ef == 2 && eT == ctBinary:
+							var v string
+							v, e = r.readString(eT)
+							c.MLineIndex, _ = strconv.ParseInt(v, 10, 64)
+						case ef == 3 && eT == ctBinary:
+							c.Mid, e = r.readString(eT)
+						default:
+							return false, nil
+						}
+						return true, e
+					}); sErr != nil {
+						return true, sErr
+					}
+					if c.Candidate != "" {
+						msg.IceCandidates = append(msg.IceCandidates, c)
+					}
+				}
+				return true, nil
 			})
 		case 8: // RingRequest
 			if t != ctStruct {
@@ -616,6 +694,21 @@ func decodeBody(r *compactReader, msg *RTCMessage) error {
 				default:
 					return false, nil
 				}
+			})
+		case 16: // ClientMediaUpdateResponse
+			if t != ctStruct {
+				return false, nil
+			}
+			return true, r.readStructFields(func(cf int16, ct byte) (bool, error) {
+				if (cf == 1 || (cf == 2 && !msg.HasClientMediaUpdateVersion)) && (ct == ctI16 || ct == ctI32 || ct == ctI64) {
+					v, cErr := r.readI64(ct)
+					if cErr == nil {
+						msg.ClientMediaUpdateVersion = v
+						msg.HasClientMediaUpdateVersion = true
+					}
+					return true, cErr
+				}
+				return false, nil
 			})
 		case 17: // DataMessageRequest
 			if t != ctStruct {
@@ -1627,11 +1720,8 @@ func encodeJoinRequestWithMedia(conferenceName, serverInfoData, txID, clientSess
 			e2ee.writeBool(2, false)
 			e2ee.writeI32(3, 0)
 		})
-		if len(usersToRing) > 0 {
-			jr.writeI32(19, 2)
-		} else {
-			jr.writeI32(19, 1)
-		}
+		// Always request SFU media path (1); P2P mode (2) yields empty-SDP JoinResponse on some accounts.
+		jr.writeI32(19, 1)
 		jr.writeStruct(20, func(es *compactWriter) {
 			es.writeI32(1, 0)
 		})
@@ -1659,6 +1749,26 @@ func EncodeServerMediaUpdateResponse(reqHdr RTCHeader, clientSessionID string, s
 	body.writeStruct(4, func(sub *compactWriter) {
 		sub.writeI64(1, version)
 	})
+	body.stop()
+	w.b = append(w.b, body.b...)
+	return EncodeSignalingWrapper(w.b)
+}
+
+// EncodeIceCandidateResponse builds a 200 OK acknowledgment for IceCandidateRequest (#6).
+func EncodeIceCandidateResponse(reqHdr RTCHeader, clientSessionID string, seq int64) []byte {
+	w := &compactWriter{}
+	writeResponseHeader(w, RTCHeader{
+		Type:            3,
+		ConferenceName:  reqHdr.ConferenceName,
+		TransactionID:   reqHdr.TransactionID,
+		ServerInfoData:  reqHdr.ServerInfoData,
+		StatusCode:      200,
+		Seq:             seq,
+		ClientSessionID: clientSessionID,
+		ConferenceType:  reqHdr.ConferenceType,
+		Version:         5,
+	})
+	body := &compactWriter{}
 	body.stop()
 	w.b = append(w.b, body.b...)
 	return EncodeSignalingWrapper(w.b)

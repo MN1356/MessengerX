@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"messenger-bb10/backend/internal/client"
+	"messenger-bb10/backend/internal/store"
 )
 
 type fakeService struct {
@@ -20,16 +21,22 @@ type fakeService struct {
 	status   client.Status
 	threads  []client.Thread
 	messages map[int64][]client.Message
-	events   []client.Event
-	seq      uint64
-	notify   chan struct{}
+	events          []client.Event
+	seq             uint64
+	notify          chan struct{}
+	presenceVisible bool
+	cacheBytes      int64
+	cacheFiles      int
 }
 
 func newFakeService() *fakeService {
 	return &fakeService{
-		status:   client.Status{OK: true},
-		messages: make(map[int64][]client.Message),
-		notify:   make(chan struct{}),
+		status:          client.Status{OK: true},
+		messages:        make(map[int64][]client.Message),
+		notify:          make(chan struct{}),
+		presenceVisible: true,
+		cacheBytes:      2048,
+		cacheFiles:      3,
 	}
 }
 
@@ -149,6 +156,10 @@ func (f *fakeService) LoadHistory(_ context.Context, threadID int64) ([]client.M
 }
 
 func (f *fakeService) Send(_ context.Context, threadID int64, text, replyToID string) (*client.Message, error) {
+	return f.SendWithOptions(context.Background(), threadID, text, replyToID, 0)
+}
+
+func (f *fakeService) SendWithOptions(_ context.Context, threadID int64, text, replyToID string, _ int32) (*client.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.status.LoggedIn {
@@ -163,6 +174,10 @@ func (f *fakeService) Send(_ context.Context, threadID int64, text, replyToID st
 }
 
 func (f *fakeService) SendMediaWithOptions(_ context.Context, threadID int64, filePath string, isVoice bool, _ int) (*client.Message, error) {
+	return f.SendMediaCompressed(context.Background(), threadID, filePath, isVoice, 0, false)
+}
+
+func (f *fakeService) SendMediaCompressed(_ context.Context, threadID int64, filePath string, isVoice bool, _ int, _ bool) (*client.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.status.LoggedIn {
@@ -242,6 +257,36 @@ func (f *fakeService) VotePoll(_ context.Context, threadID, pollID int64, _ []in
 	return nil
 }
 
+func (f *fakeService) CreatePoll(_ context.Context, threadID int64, question string, options []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.status.LoggedIn {
+		return client.ErrNotLoggedIn
+	}
+	if strings.TrimSpace(question) == "" || len(options) < 2 {
+		return client.ErrBadInput
+	}
+	if _, ok := f.messages[threadID]; !ok {
+		return client.ErrThreadNotFound
+	}
+	return nil
+}
+
+func (f *fakeService) CreateGroup(_ context.Context, participantIDs []int64, name string) (*client.Thread, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.status.LoggedIn {
+		return nil, client.ErrNotLoggedIn
+	}
+	if len(participantIDs) < 2 {
+		return nil, client.ErrBadInput
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "Group"
+	}
+	return &client.Thread{ID: 777, Name: name}, nil
+}
+
 func (f *fakeService) EditMessage(_ context.Context, threadID int64, messageID, newText string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -281,6 +326,36 @@ func (f *fakeService) SearchContacts(_ context.Context, query string) ([]client.
 	return []client.ContactView{{ID: 77, Name: "Alice " + strings.TrimSpace(query)}}, nil
 }
 
+func (f *fakeService) SearchMessages(query string, limit int) ([]client.MessageSearchResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.status.LoggedIn {
+		return nil, client.ErrNotLoggedIn
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return []client.MessageSearchResult{}, nil
+	}
+	var out []client.MessageSearchResult
+	for tid, msgs := range f.messages {
+		for _, m := range msgs {
+			if strings.Contains(strings.ToLower(m.Text), q) {
+				out = append(out, client.MessageSearchResult{
+					ThreadID:    tid,
+					MessageID:   m.ID,
+					SenderName:  m.SenderName,
+					Text:        m.Text,
+					TimestampMs: m.TimestampMs,
+				})
+			}
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (f *fakeService) Unsend(_ context.Context, threadID int64, messageID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -316,7 +391,8 @@ func (f *fakeService) SetTyping(_ context.Context, threadID int64, _ bool) error
 	return nil
 }
 
-func (f *fakeService) ReconnectE2EE() {}
+func (f *fakeService) ReconnectE2EE()     {}
+func (f *fakeService) ForceReconnectAll() {}
 func (f *fakeService) RestoreHistoryPIN(_ context.Context, pin string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -355,7 +431,116 @@ func (f *fakeService) WriteCallAudioTx(_ context.Context, _ io.Reader) error {
 func (f *fakeService) WriteCallVideoTx(_ context.Context, _ io.Reader) error {
 	return nil
 }
+func (f *fakeService) CheckUpdate(_ context.Context, currentVersion string, _ bool) (*client.UpdateInfo, error) {
+	return &client.UpdateInfo{CurrentVersion: currentVersion, LatestVersion: "0.1.3", TagName: "v0.1.3", HasUpdate: true}, nil
+}
+func (f *fakeService) DownloadUpdate(_ context.Context, currentVersion string) (*client.UpdateInfo, error) {
+	return &client.UpdateInfo{CurrentVersion: currentVersion, LatestVersion: "0.1.3", TagName: "v0.1.3", HasUpdate: true}, nil
+}
 func (f *fakeService) Logs() string { return "ok-logs" }
+
+func (f *fakeService) GetThreadParticipants(threadID int64) ([]client.ParticipantView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.status.LoggedIn {
+		return nil, client.ErrNotLoggedIn
+	}
+	if _, ok := f.messages[threadID]; !ok {
+		return nil, client.ErrThreadNotFound
+	}
+	return []client.ParticipantView{{ID: 99, Name: "Bob", IsAdmin: true}, {ID: 1, Name: "Alice"}}, nil
+}
+
+func (f *fakeService) RenameThread(_ context.Context, threadID int64, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return client.ErrBadInput
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.threads {
+		if f.threads[i].ID == threadID {
+			f.threads[i].Name = name
+			return nil
+		}
+	}
+	return client.ErrThreadNotFound
+}
+
+func (f *fakeService) SetThreadImage(_ context.Context, _ int64, path string) error {
+	if strings.TrimSpace(path) == "" {
+		return client.ErrBadInput
+	}
+	return nil
+}
+
+func (f *fakeService) AddParticipants(_ context.Context, _ int64, ids []int64) error {
+	if len(ids) == 0 {
+		return client.ErrBadInput
+	}
+	return nil
+}
+
+func (f *fakeService) RemoveParticipant(_ context.Context, _ int64, _ int64) error { return nil }
+func (f *fakeService) UpdateAdmin(_ context.Context, _ int64, _ int64, _ bool) error {
+	return nil
+}
+func (f *fakeService) MuteThread(_ context.Context, _ int64, _ int64) error    { return nil }
+func (f *fakeService) AcceptMessageRequest(_ context.Context, _ int64) error { return nil }
+func (f *fakeService) DeleteThread(_ context.Context, threadID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.messages, threadID)
+	return nil
+}
+func (f *fakeService) DeleteMessageForMe(_ context.Context, _ int64, msgID string) error {
+	if msgID == "" {
+		return client.ErrBadInput
+	}
+	return nil
+}
+func (f *fakeService) SetUserBlockStatus(_ context.Context, _ int64, _ bool) error { return nil }
+func (f *fakeService) SetActiveStatus(_ context.Context, visible bool) error {
+	f.mu.Lock()
+	f.presenceVisible = visible
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeService) ActiveStatusVisible() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.presenceVisible
+}
+func (f *fakeService) CacheStats() (int64, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cacheBytes, f.cacheFiles
+}
+func (f *fakeService) ClearMediaCache() (int64, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, c := f.cacheBytes, f.cacheFiles
+	f.cacheBytes, f.cacheFiles = 0, 0
+	return b, c, nil
+}
+func (f *fakeService) RecentCalls(limit int) []client.CallHistoryEntry {
+	return []client.CallHistoryEntry{}
+}
+func (f *fakeService) SearchGifs(_ context.Context, _, _ string, _ int) ([]client.GifItem, error) {
+	return []client.GifItem{}, nil
+}
+func (f *fakeService) SendGifURL(_ context.Context, threadID int64, gifURL string) (*client.Message, error) {
+	return &client.Message{ID: "gif1", ThreadID: threadID, Text: gifURL}, nil
+}
+func (f *fakeService) ListAccounts() []store.AccountSummary {
+	return []store.AccountSummary{}
+}
+func (f *fakeService) SwitchAccount(_ context.Context, _ int64) (*client.Status, error) {
+	st := f.Status()
+	return &st, nil
+}
+func (f *fakeService) DeleteAccount(_ int64) error {
+	return nil
+}
 
 func (f *fakeService) pushEvent(ev client.Event) {
 	f.mu.Lock()
@@ -694,5 +879,144 @@ func TestAPIAuthTokenMiddleware(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with valid token, got %d", res.StatusCode)
+	}
+}
+
+func TestReconnectEndpoint(t *testing.T) {
+	svc := newFakeService()
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Post(srv.URL+"/reconnect", "application/json", bytes.NewBufferString("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /reconnect status = %d, want 200", res.StatusCode)
+	}
+}
+
+func TestThreadManagementAndCacheEndpoints(t *testing.T) {
+	svc := newFakeService()
+	_, _ = svc.Login(context.Background(), "xs", "1", "datr")
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Get(srv.URL + "/threads/42/participants")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /threads/42/participants status = %d, want 200", res.StatusCode)
+	}
+
+	res, err = http.Post(srv.URL+"/threads/42/rename", "application/json", bytes.NewBufferString(`{"name":"Team Chat"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /threads/42/rename status = %d, want 200", res.StatusCode)
+	}
+
+	res, err = http.Post(srv.URL+"/threads/42/mute", "application/json", bytes.NewBufferString(`{"expire_ms":-1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /threads/42/mute status = %d, want 200", res.StatusCode)
+	}
+
+	res, err = http.Post(srv.URL+"/threads/42/delete-for-me", "application/json", bytes.NewBufferString(`{"message_id":"m1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /threads/42/delete-for-me status = %d, want 200", res.StatusCode)
+	}
+
+	res, err = http.Post(srv.URL+"/settings/presence", "application/json", bytes.NewBufferString(`{"visible":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || svc.ActiveStatusVisible() {
+		t.Fatalf("POST /settings/presence failed: code=%d visible=%v", res.StatusCode, svc.ActiveStatusVisible())
+	}
+
+	res, err = http.Post(srv.URL+"/cache/clear", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cacheRes struct {
+		OK           bool  `json:"ok"`
+		FreedBytes   int64 `json:"freed_bytes"`
+		RemovedFiles int   `json:"removed_files"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&cacheRes)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || !cacheRes.OK || cacheRes.FreedBytes != 2048 || cacheRes.RemovedFiles != 3 {
+		t.Fatalf("POST /cache/clear unexpected response: %+v", cacheRes)
+	}
+}
+
+func TestSearchMessagesEndpoint(t *testing.T) {
+	svc := newFakeService()
+	_, _ = svc.Login(context.Background(), "xs", "1", "datr")
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Get(srv.URL + "/search?q=hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /search status = %d, want 200", res.StatusCode)
+	}
+	var payload struct {
+		Results []client.MessageSearchResult `json:"results"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Results) != 1 || payload.Results[0].ThreadID != 42 {
+		t.Fatalf("unexpected search results: %+v", payload.Results)
+	}
+}
+
+func TestCreatePollAndCreateGroupEndpoints(t *testing.T) {
+	svc := newFakeService()
+	_, _ = svc.Login(context.Background(), "xs", "1", "datr")
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Post(srv.URL+"/threads/42/poll", "application/json", bytes.NewBufferString(`{"question":"Lunch?","options":["Pho","Bun"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /threads/42/poll status = %d, want 200", res.StatusCode)
+	}
+
+	res, err = http.Post(srv.URL+"/groups", "application/json", bytes.NewBufferString(`{"participant_ids":["10","20"],"name":"Team"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /groups status = %d, want 200", res.StatusCode)
+	}
+	var th client.Thread
+	if err := json.NewDecoder(res.Body).Decode(&th); err != nil {
+		t.Fatal(err)
+	}
+	if th.ID != 777 || th.Name != "Team" {
+		t.Fatalf("unexpected group thread: %+v", th)
 	}
 }

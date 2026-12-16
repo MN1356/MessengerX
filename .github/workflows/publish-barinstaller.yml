@@ -1,0 +1,48 @@
+name: Publish to BAR Installer
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to latest release)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish release BAR to BAR Installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BI_TOKEN: ${{ secrets.BI_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BI_TOKEN:-}" ]; then
+            echo "BI_TOKEN secret is not configured; skipping BAR Installer publish."
+            exit 0
+          fi
+
+          TAG="${EVENT_TAG:-${INPUT_TAG:-}}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq '.tagName')
+          fi
+          echo "Publishing tag: $TAG"
+
+          mkdir -p /tmp/bi
+          gh release download "$TAG" --repo "${GITHUB_REPOSITORY}" -p "MessengerX-release.bar" -D /tmp/bi
+          gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body // ""' | head -c 1450 > /tmp/bi/CHANGES.txt
+
+          curl -fsSL https://barinstaller.online/assets/barinstaller-publish.sh -o /tmp/bi/barinstaller-publish.sh
+          if [ -s /tmp/bi/CHANGES.txt ]; then
+            sh /tmp/bi/barinstaller-publish.sh --bar /tmp/bi/MessengerX-release.bar --changelog-file /tmp/bi/CHANGES.txt --wait
+          else
+            sh /tmp/bi/barinstaller-publish.sh --bar /tmp/bi/MessengerX-release.bar --wait
+          fi

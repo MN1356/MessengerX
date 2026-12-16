@@ -4,10 +4,11 @@ Container {
     id: picker
     property int activeCat: 0
     signal picked(string emoji)
+    signal gifPicked(string gifUrl)
     signal backspaceRequested()
 
     horizontalAlignment: HorizontalAlignment.Fill
-    preferredHeight: ui.du(28.0)
+    preferredHeight: picker.activeCat === 5 ? ui.du(34.0) : ui.du(28.0)
     background: Color.create(backend.composerBarBg)
     layout: StackLayout {
         orientation: LayoutOrientation.TopToBottom
@@ -71,8 +72,25 @@ Container {
         emojiModel.append(items);
     }
 
+    function selectGifTab() {
+        picker.activeCat = 5;
+        if (gifModel.size() === 0 && !backend.gifLoading) {
+            backend.searchGifs(gifSearchField.text);
+        }
+    }
+
+    function syncGifs() {
+        gifModel.clear();
+        var list = backend.gifResults;
+        if (list && list.length > 0) {
+            gifModel.append(list);
+        }
+    }
+
     onCreationCompleted: {
         picker.selectCategory(0);
+        backend.gifResultsChanged.connect(picker.syncGifs);
+        picker.syncGifs();
     }
 
     // Category tabs + Backspace
@@ -187,6 +205,28 @@ Container {
         }
 
         Container {
+            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+            preferredHeight: ui.du(5.4)
+            background: picker.activeCat === 5 ? Color.create(backend.surfaceBg) : Color.Transparent
+            layout: DockLayout {}
+            gestureHandlers: [
+                TapHandler {
+                    onTapped: { picker.selectGifTab(); }
+                }
+            ]
+            Label {
+                text: "GIF"
+                horizontalAlignment: HorizontalAlignment.Center
+                verticalAlignment: VerticalAlignment.Center
+                textStyle {
+                    fontSize: FontSize.Small
+                    fontWeight: FontWeight.Bold
+                    color: Color.create(picker.activeCat === 5 ? "#0084FF" : backend.secondaryText)
+                }
+            }
+        }
+
+        Container {
             preferredWidth: ui.du(7.2)
             preferredHeight: ui.du(5.4)
             layout: DockLayout {}
@@ -216,7 +256,8 @@ Container {
 
     ListView {
         id: emojiGrid
-        scrollRole: picker.visible ? ScrollRole.Main : ScrollRole.None
+        visible: picker.activeCat !== 5
+        scrollRole: (picker.visible && picker.activeCat !== 5) ? ScrollRole.Main : ScrollRole.None
         horizontalAlignment: HorizontalAlignment.Fill
         layoutProperties: StackLayoutProperties {
             spaceQuota: 1
@@ -257,6 +298,110 @@ Container {
             var item = emojiModel.data(indexPath);
             if (item && item.ch) {
                 picker.picked(item.ch);
+            }
+        }
+    }
+
+    Container {
+        visible: picker.activeCat === 5
+        horizontalAlignment: HorizontalAlignment.Fill
+        layoutProperties: StackLayoutProperties {
+            spaceQuota: 1
+        }
+        layout: StackLayout {
+            orientation: LayoutOrientation.TopToBottom
+        }
+
+        Container {
+            horizontalAlignment: HorizontalAlignment.Fill
+            leftPadding: ui.du(1.0)
+            rightPadding: ui.du(1.0)
+            topPadding: ui.du(0.6)
+            bottomPadding: ui.du(0.6)
+            layout: StackLayout {
+                orientation: LayoutOrientation.LeftToRight
+            }
+            TextField {
+                id: gifSearchField
+                hintText: backend.i18n.gifSearchHint
+                layoutProperties: StackLayoutProperties {
+                    spaceQuota: 1
+                }
+                input {
+                    submitKey: SubmitKey.Search
+                    onSubmitted: {
+                        backend.searchGifs(gifSearchField.text);
+                    }
+                }
+            }
+            Button {
+                leftMargin: ui.du(0.8)
+                text: backend.i18n.search
+                appearance: ControlAppearance.Primary
+                focusPolicy: FocusPolicy.None
+                onClicked: {
+                    backend.searchGifs(gifSearchField.text);
+                }
+            }
+        }
+
+        Label {
+            visible: backend.gifLoading || backend.gifError.length > 0
+            horizontalAlignment: HorizontalAlignment.Center
+            leftMargin: ui.du(1.2)
+            rightMargin: ui.du(1.2)
+            topMargin: ui.du(0.4)
+            bottomMargin: ui.du(0.4)
+            multiline: true
+            text: backend.gifLoading ? backend.i18n.loading : backend.gifError
+            textStyle {
+                fontSize: FontSize.XSmall
+                color: Color.create(backend.gifError.length > 0 ? "#EF4444" : backend.secondaryText)
+            }
+        }
+
+        ListView {
+            id: gifGrid
+            scrollRole: (picker.visible && picker.activeCat === 5) ? ScrollRole.Main : ScrollRole.None
+            horizontalAlignment: HorizontalAlignment.Fill
+            layoutProperties: StackLayoutProperties {
+                spaceQuota: 1
+            }
+            leftPadding: ui.du(0.8)
+            rightPadding: ui.du(0.8)
+            bottomPadding: ui.du(0.6)
+            layout: GridListLayout {
+                columnCount: 3
+                cellAspectRatio: 1.3
+                horizontalCellSpacing: ui.du(0.5)
+                verticalCellSpacing: ui.du(0.5)
+            }
+            dataModel: ArrayDataModel {
+                id: gifModel
+            }
+            listItemComponents: [
+                ListItemComponent {
+                    type: ""
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        verticalAlignment: VerticalAlignment.Fill
+                        background: Color.create(backend.surfaceBg)
+                        layout: DockLayout {}
+                        ImageView {
+                            imageSource: ListItemData.preview_url || ""
+                            loadEffect: ImageViewLoadEffect.None
+                            scalingMethod: ScalingMethod.AspectFill
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            verticalAlignment: VerticalAlignment.Fill
+                        }
+                    }
+                }
+            ]
+            onTriggered: {
+                var item = gifModel.data(indexPath);
+                if (item && item.gif_url) {
+                    picker.gifPicked(item.gif_url);
+                }
             }
         }
     }

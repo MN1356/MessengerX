@@ -2,6 +2,7 @@
 
 #include <bb/data/JsonDataAccess>
 #include <bb/platform/Notification>
+#include <bb/platform/NotificationType>
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDebug>
@@ -22,6 +23,15 @@
 #include <unistd.h>
 
 using namespace bb::data;
+
+static const char *kIncomingCallNotifKey = "incoming_call";
+
+static void clearIncomingCallSystemNotification()
+{
+    const QString key = QString::fromLatin1(kIncomingCallNotifKey);
+    bb::platform::Notification::clearEffects(key);
+    bb::platform::Notification::deleteFromInbox(key);
+}
 
 static QString firstExistingPath(const QStringList &candidates)
 {
@@ -51,8 +61,10 @@ HeadlessService::HeadlessService(QObject *parent)
     : QObject(parent)
     , m_daemon(new QProcess(this))
     , m_nam(new QNetworkAccessManager(this))
+    , m_netConfig(new QNetworkConfigurationManager(this))
     , m_healthTimer(new QTimer(this))
     , m_restartTimer(new QTimer(this))
+    , m_netReconnectTimer(new QTimer(this))
     , m_eventsReply(0)
     , m_hub(new HubIntegration(this))
     , m_invoke(new bb::system::InvokeManager(this))
@@ -79,6 +91,13 @@ HeadlessService::HeadlessService(QObject *parent)
     m_restartTimer->setInterval(3000);
     connect(m_restartTimer, SIGNAL(timeout()), this, SLOT(restartDaemonLater()));
 
+    m_netReconnectTimer->setSingleShot(true);
+    m_netReconnectTimer->setInterval(1500);
+    connect(m_netReconnectTimer, SIGNAL(timeout()), this, SLOT(sendNetworkReconnect()));
+
+    connect(m_netConfig, SIGNAL(onlineStateChanged(bool)), this, SLOT(onNetworkChanged()));
+    connect(m_netConfig, SIGNAL(configurationChanged(const QNetworkConfiguration &)), this, SLOT(onNetworkChanged()));
+
     connect(m_invoke, SIGNAL(invoked(const bb::system::InvokeRequest &)),
             this, SLOT(onInvoked(const bb::system::InvokeRequest &)));
 
@@ -100,6 +119,7 @@ void HeadlessService::shutdown()
     m_shuttingDown = true;
     m_healthTimer->stop();
     m_restartTimer->stop();
+    m_netReconnectTimer->stop();
     dismissIncomingCallDialog();
     if (m_eventsReply) {
         m_eventsReply->abort();
@@ -192,6 +212,22 @@ void HeadlessService::onDaemonFinished(int exitCode, QProcess::ExitStatus exitSt
     qWarning() << "Daemon exited unexpectedly:" << exitCode << exitStatus;
     m_daemonReady = false;
     m_restartTimer->start();
+}
+
+void HeadlessService::onNetworkChanged()
+{
+    if (!m_shuttingDown && m_daemonReady && m_netConfig && m_netConfig->isOnline()) {
+        m_netReconnectTimer->start();
+    }
+}
+
+void HeadlessService::sendNetworkReconnect()
+{
+    if (!m_shuttingDown && m_daemonReady && m_netConfig && m_netConfig->isOnline()) {
+        qDebug() << "[Net] network changed -> POST /reconnect";
+        QNetworkReply *reply = postJson("/reconnect", QVariantMap());
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    }
 }
 
 void HeadlessService::onInvoked(const bb::system::InvokeRequest &req)
@@ -381,6 +417,7 @@ void HeadlessService::onEventsFinished()
     bool pendingRinging = false;
     QString pendingCallerName;
     QString pendingCallType;
+    QString pendingConference;
 
     const QVariantList evts = payload.value("events").toList();
     for (int i = 0; i < evts.size(); ++i) {
@@ -409,27 +446,51 @@ void HeadlessService::onEventsFinished()
         } else if (type == "call" && ev.contains("call")) {
             const QVariantMap c = ev.value("call").toMap();
             const QString st = c.value("state").toString();
+            const QString conf = c.value("conference_name").toString();
+            QString caller = c.value("caller_name").toString().trimmed();
+            if (caller.isEmpty()) {
+                caller = c.value("caller_id").toString().trimmed();
+            }
+            QString ctype = c.value("call_type").toString().trimmed();
+            if (ctype.isEmpty()) {
+                ctype = "voice";
+            }
+            qDebug() << "[Call] event state=" << st << "conf=" << conf
+                     << "caller=" << caller << "type=" << ctype
+                     << "uiFg=" << isUiForeground();
             if (st == "ringing") {
                 m_ringing = true;
                 pendingRinging = true;
-                pendingCallerName = c.value("caller_name").toString().trimmed();
-                if (pendingCallerName.isEmpty()) {
-                    pendingCallerName = c.value("caller_id").toString().trimmed();
-                }
-                pendingCallType = c.value("call_type").toString().trimmed();
-                if (pendingCallType.isEmpty()) {
-                    pendingCallType = "voice";
-                }
+                pendingCallerName = caller;
+                pendingCallType = ctype;
+                pendingConference = conf;
             } else if (st == "connected" || st == "dismissed" || st == "ended") {
                 m_ringing = false;
                 pendingRinging = false;
                 dismissIncomingCallDialog();
+                clearIncomingCallSystemNotification();
             }
         }
     }
 
     if (pendingRinging && !isUiForeground()) {
-        showIncomingCallDialog(pendingCallerName, pendingCallType);
+        if (!m_callNotifDialog || m_ringingConference != pendingConference) {
+            showIncomingCallDialog(pendingCallerName, pendingCallType);
+        }
+        m_ringingConference = pendingConference;
+
+        bb::system::InvokeRequest callReq;
+        callReq.setTarget("com.NhatLee.MessengerX");
+        callReq.setAction("bb.action.OPEN");
+        callReq.setMimeType("text/plain");
+        callReq.setData(QByteArray("call_open"));
+
+        bb::platform::Notification notif(QString::fromLatin1(kIncomingCallNotifKey));
+        notif.setIconUrl(QUrl::fromLocalFile(HubIntegration::publicAssetPath() + QLatin1String("ic_hub_in_unread_logo.png")));
+        notif.setTitle(pendingCallType == "video" ? QString("Incoming video call") : QString("Incoming voice call"));
+        notif.setBody(pendingCallerName.isEmpty() ? QString("Messenger call") : pendingCallerName);
+        notif.setInvokeRequest(callReq);
+        notif.notify();
     }
 
     QTimer::singleShot(50, this, SLOT(pollEvents()));
@@ -478,8 +539,9 @@ void HeadlessService::postMessageNotification(const QString &threadId, const QVa
     }
 
     const qint64 ts = msg.value("timestamp_ms").toLongLong();
-    if (m_hub && m_hub->upsertThreadItem(threadId, title, body, ts, true)) {
-        return;
+    const bool hubOk = (m_hub && m_hub->upsertThreadItem(threadId, title, body, ts, false));
+    if (!hubOk) {
+        qWarning() << "[Hub] upsertThreadItem failed for" << threadId << "- falling back to system Notification";
     }
 
     bb::system::InvokeRequest req;
@@ -489,6 +551,10 @@ void HeadlessService::postMessageNotification(const QString &threadId, const QVa
     req.setData(threadId.toUtf8());
 
     bb::platform::Notification notif(notifKeyForThread(threadId));
+    if (hubOk) {
+        notif.setType(bb::platform::NotificationType::HubOff);
+        notif.setIconUrl(QUrl::fromLocalFile(HubIntegration::publicAssetPath() + QLatin1String("ic_hub_in_unread_logo.png")));
+    }
     notif.setTitle(title);
     notif.setBody(body);
     notif.setInvokeRequest(req);
@@ -497,6 +563,7 @@ void HeadlessService::postMessageNotification(const QString &threadId, const QVa
 
 void HeadlessService::dismissIncomingCallDialog()
 {
+    m_ringingConference.clear();
     if (!m_callNotifDialog) {
         m_callNotifAcceptBtn = 0;
         m_callNotifDeclineBtn = 0;
@@ -548,10 +615,12 @@ void HeadlessService::onIncomingCallDialogFinished(bb::platform::NotificationRes
     dismissIncomingCallDialog();
 
     if (result == bb::platform::NotificationResult::Error) {
+        qWarning() << "[Call] NotificationDialog error";
         return;
     }
     if (wasDecline && m_ringing) {
         m_ringing = false;
+        clearIncomingCallSystemNotification();
         QNetworkReply *reply = postJson("/call/hangup", QVariantMap());
         connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
     }

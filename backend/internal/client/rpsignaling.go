@@ -145,7 +145,7 @@ func (m *Manager) handleRPSignalingFrame(_ context.Context, frame []byte) error 
 		Str("conference", msg.Header.ConferenceName).
 		Str("tx_id", msg.Header.TransactionID).
 		Int64("seq", msg.Header.Seq)
-	if msg.BodyType == 0 {
+	if msg.BodyType == 0 || (msg.BodyType == 16 && msg.Header.StatusCode != 200) || (msg.BodyType == 2 && msg.JoinSDP == "") {
 		if len(msg.Header.ExtraMap) > 0 {
 			ev = ev.Interface("extra", msg.Header.ExtraMap)
 		}
@@ -161,7 +161,7 @@ func (m *Manager) handleRPSignalingFrame(_ context.Context, frame []byte) error 
 		m.mu.Lock()
 		ch := m.rtcJoinWaiters[msg.Header.TransactionID]
 		m.mu.Unlock()
-		if ch != nil {
+		if ch != nil && (msg.BodyType == 2 || msg.Header.StatusCode >= 300) {
 			m.handleRPJoinResponse(msg, ch)
 		}
 	}
@@ -169,12 +169,16 @@ func (m *Manager) handleRPSignalingFrame(_ context.Context, frame []byte) error 
 	switch {
 	case msg.BodyType == 3:
 		m.handleRPServerMediaUpdateRequest(msg)
+	case msg.BodyType == 6:
+		m.handleRPIceCandidateRequest(msg)
 	case msg.BodyType == 8 && msg.Ring != nil:
 		m.handleRPRingRequest(msg)
 	case msg.BodyType == 10 && msg.Dismiss != nil:
 		m.handleRPDismissRequest(msg)
 	case msg.BodyType == 11:
 		m.handleRPConferenceStateRequest(msg)
+	case msg.BodyType == 16:
+		m.handleRPClientMediaUpdateResponse(msg)
 	case msg.BodyType == 17:
 		m.handleRPDataMessageRequest(msg)
 	case msg.BodyType == 32:
@@ -203,30 +207,44 @@ func (m *Manager) handleRPConferenceStateRequest(msg *RTCMessage) {
 		go m.sendRPSignalingPayload(stream, ack, "ConferenceStateResponse")
 	}
 
-	if len(msg.ParticipantStates) == 0 {
-		return
-	}
+	var activeConf, direction, callerID, prevState, nextState string
 	m.mu.Lock()
 	active := m.activeCall
-	if active != nil && active.info.Direction == "outgoing" && active.info.ConferenceName == msg.Header.ConferenceName {
-		if st, ok := msg.ParticipantStates[active.info.CallerID]; ok {
-			nextState := ""
-			if st >= 8 && active.info.State != "connected" {
-				nextState = "connected"
-				if active.connectedAt.IsZero() {
-					active.connectedAt = time.Now()
+	if active != nil {
+		activeConf = active.info.ConferenceName
+		direction = active.info.Direction
+		callerID = active.info.CallerID
+		prevState = active.info.State
+		if len(msg.ParticipantStates) > 0 && active.info.Direction == "outgoing" && active.info.ConferenceName == msg.Header.ConferenceName {
+			if st, ok := msg.ParticipantStates[active.info.CallerID]; ok {
+				if st >= 8 && active.info.State != "connected" {
+					nextState = "connected"
+					if active.connectedAt.IsZero() {
+						active.connectedAt = time.Now()
+					}
+				} else if (st == 6 || st == 7) && active.info.State == "calling" {
+					nextState = "ringing_out"
 				}
-			} else if (st == 6 || st == 7) && active.info.State == "calling" {
-				nextState = "ringing_out"
-			}
-			if nextState != "" {
-				active.info.State = nextState
-				evCopy := active.info
-				m.pushEventLocked(Event{Type: "call", Call: &evCopy})
+				if nextState != "" {
+					active.info.State = nextState
+					evCopy := active.info
+					m.pushEventLocked(Event{Type: "call", Call: &evCopy})
+				}
 			}
 		}
 	}
 	m.mu.Unlock()
+
+	m.logger.Info().
+		Str("conference", msg.Header.ConferenceName).
+		Int64("version", msg.ConferenceVersion).
+		Interface("participants", msg.ParticipantStates).
+		Str("active_conf", activeConf).
+		Str("direction", direction).
+		Str("caller_id", callerID).
+		Str("state", prevState).
+		Str("next_state", nextState).
+		Msg("RP signaling: ConferenceStateRequest")
 }
 
 func (m *Manager) handleRPServerMediaUpdateRequest(msg *RTCMessage) {
@@ -234,6 +252,18 @@ func (m *Manager) handleRPServerMediaUpdateRequest(msg *RTCMessage) {
 	if stream != nil {
 		ack := EncodeServerMediaUpdateResponse(msg.Header, sessionID, seq, msg.ServerMediaUpdateVersion)
 		go m.sendRPSignalingPayload(stream, ack, "ServerMediaUpdateResponse")
+	}
+
+	if msg.SMUAnswer != "" || msg.SMUPrAnswer != "" {
+		m.mu.RLock()
+		ansCall := m.activeCall
+		if ansCall != nil && ansCall.info.ConferenceName != msg.Header.ConferenceName {
+			ansCall = nil
+		}
+		m.mu.RUnlock()
+		if m.handleLateAnswer(ansCall, msg) && len(msg.PeerE2eeBundles) == 0 && len(msg.MediaUpdates) == 0 && msg.JoinRemoteOfferSDP == "" {
+			return
+		}
 	}
 
 	if len(msg.PeerE2eeBundles) == 0 && len(msg.MediaUpdates) == 0 && msg.JoinRemoteOfferSDP == "" {
@@ -277,6 +307,82 @@ func (m *Manager) handleRPServerMediaUpdateRequest(msg *RTCMessage) {
 		for _, payload := range e2eeMsgs {
 			go m.sendRPSignalingPayload(streamRef, payload, "DataMessageRequest(E2eeKey)")
 		}
+	}
+}
+
+func (m *Manager) handleRPClientMediaUpdateResponse(msg *RTCMessage) {
+	if msg == nil {
+		return
+	}
+	m.mu.Lock()
+	active := m.activeCall
+	stream := m.rtcStream
+	sessionID := m.rtcSessionID
+	selfUserID := ""
+	if m.userID > 0 {
+		selfUserID = strconv.FormatInt(m.userID, 10)
+	}
+	if active == nil || active.info.ConferenceName != msg.Header.ConferenceName {
+		m.mu.Unlock()
+		return
+	}
+	if msg.Header.StatusCode == 200 {
+		if msg.HasClientMediaUpdateVersion && msg.ClientMediaUpdateVersion > active.mediaVersion {
+			active.mediaVersion = msg.ClientMediaUpdateVersion
+		}
+		active.mediaUpdateRetries = 0
+		m.mu.Unlock()
+		return
+	}
+	if msg.Header.StatusCode != 409 || active.mediaUpdateRetries >= 2 {
+		m.mu.Unlock()
+		return
+	}
+	serverVer := int64(0)
+	if msg.HasClientMediaUpdateVersion {
+		serverVer = msg.ClientMediaUpdateVersion
+	}
+	active.mediaUpdateRetries++
+	retry := active.mediaUpdateRetries
+	fromVer := serverVer
+	toVer := serverVer + 1
+	active.mediaVersion = toVer
+	active.seq++
+	seq := active.seq
+	confName := active.info.ConferenceName
+	srvInfo := active.info.ServerInfoData
+	audioID := active.audioTrackID
+	videoID := active.videoTrackID
+	aEn := active.audioEnabled
+	vEn := active.videoEnabled
+	m.mu.Unlock()
+
+	if audioID == "" && videoID == "" {
+		return
+	}
+	m.logger.Info().
+		Int64("from_ver", fromVer).
+		Int64("to_ver", toVer).
+		Int("retry", retry).
+		Bool("audio_enabled", aEn).
+		Bool("video_enabled", vEn).
+		Msg("RP signaling: retrying ClientMediaUpdateRequest after 409")
+	payload := EncodeClientMediaUpdateRequest(
+		confName,
+		srvInfo,
+		nextRTCTxID(),
+		sessionID,
+		selfUserID,
+		seq,
+		fromVer,
+		toVer,
+		audioID,
+		aEn,
+		videoID,
+		vEn,
+	)
+	if stream != nil {
+		go m.sendRPSignalingPayload(stream, payload, "ClientMediaUpdateRequest")
 	}
 }
 
@@ -363,6 +469,7 @@ func (m *Manager) handleRPJoinResponse(msg *RTCMessage, ch chan *RTCMessage) {
 		Str("err_msg", msg.Header.ErrorMessage).
 		Str("tx_id", msg.Header.TransactionID).
 		Int("sdp_len", len(msg.JoinSDP)).
+		Int("remote_offer_len", len(msg.JoinRemoteOfferSDP)).
 		Msg("RP signaling: JoinResponse")
 
 	select {
@@ -434,6 +541,7 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 	if m.activeCall != nil {
 		m.activeCall.closeDone()
 	}
+	p2p.rememberRelay(msg.Ring.Turn)
 	tid := m.mapThreadKeyLocked(callerID)
 	if tid == 0 {
 		tid = callerID

@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <qnx xmlns="http://www.qnx.com/schemas/application/1.0">
-    <!-- Do NOT change <id> or Hub invoke target IDs; changing them creates permanent ghost Hub accounts on BB10. -->
+    <!-- Do NOT change the app ID or Hub invoke target IDs; changing them creates permanent ghost Hub accounts on BB10. -->
     <id>com.NhatLee.MessengerX</id>
     <name>MessengerX</name>
-    <versionNumber>0.1.2</versionNumber>
+    <versionNumber>0.1.3</versionNumber>
     <buildId>1</buildId>
     <description>Native BlackBerry 10 Messenger client powered by Go messagix daemon.</description>
     <author>MessengerX</author>
@@ -23,7 +23,7 @@
 
     <configuration name="Device-Release">
         <platformArchitecture>armle-v7</platformArchitecture>
-        <asset entryPointId="Messenger10" path="build/app-ui/app/messenger10" entry="true" type="Qnx/Elf">messenger10</asset>
+        <asset entryPointId="Messenger10" path="build/app-ui/app/libmessenger10.so" entry="true" type="Qnx/Elf">libmessenger10.so</asset>
         <asset entryPointId="Messenger10Headless" path="build/headless/app/Messenger10Headless" type="Qnx/Elf">Messenger10Headless</asset>
         <asset path="build/messenger-daemon-qnx-arm" type="Qnx/Elf">messenger-daemon</asset>
         <asset path="build/m10-install-patcher" type="Qnx/Elf">m10-install-patcher</asset>
@@ -33,6 +33,7 @@
 
     <entryPoint id="Messenger10">
         <name>MessengerX</name>
+        <entryPointType>Qnx/Cascades</entryPointType>
     </entryPoint>
     <entryPoint id="Messenger10Headless">
         <name>MessengerX Service</name>

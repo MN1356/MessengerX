@@ -85,3 +85,35 @@ func TestFileStoreRoundTripAndSignalStores(t *testing.T) {
 		t.Fatalf("dev2.Delete failed: %v", err)
 	}
 }
+
+func TestGetManySessionsIncludesMissingForWithCachedSessions(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	fs := New(dir)
+	dev, _, err := fs.LoadOrCreateDevice(waLog.Noop)
+	if err != nil {
+		t.Fatalf("LoadOrCreateDevice failed: %v", err)
+	}
+	if err := dev.Sessions.PutSession(ctx, "mobile:440", []byte(" invalid-not-read-for-missing ")); err != nil {
+		t.Fatalf("PutSession failed: %v", err)
+	}
+
+	got, err := dev.Sessions.GetManySessions(ctx, []string{"mobile:440", "web:442"})
+	if err != nil {
+		t.Fatalf("GetManySessions failed: %v", err)
+	}
+	if val, present := got["web:442"]; !present || val != nil {
+		t.Fatalf("expected missing session key web:442 to be present with nil slice so whatsmeow fetches prekeys, got present=%v val=%v", present, val)
+	}
+
+	// Verify WithCachedSessions marks missing addresses as false (present in map) so retryDevices is populated.
+	existing, _, err := dev.WithCachedSessions(ctx, []string{"web:442"})
+	if err != nil {
+		t.Fatalf("WithCachedSessions failed: %v", err)
+	}
+	hasSession, present := existing["web:442"]
+	if !present || hasSession {
+		t.Fatalf("expected existing[\"web:442\"] = (false, true), got (%v, %v)", hasSession, present)
+	}
+}

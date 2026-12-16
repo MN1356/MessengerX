@@ -10,6 +10,8 @@
 #include <bb/system/SystemUiButton>
 #include <QMap>
 #include <QNetworkAccessManager>
+#include <QNetworkConfiguration>
+#include <QNetworkConfigurationManager>
 #include <QNetworkReply>
 #include <QObject>
 #include <QProcess>
@@ -39,6 +41,8 @@ private Q_SLOTS:
     void onDaemonFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void onInvoked(const bb::system::InvokeRequest &req);
     void onIncomingCallDialogFinished(bb::platform::NotificationResult::Type result);
+    void onNetworkChanged();
+    void sendNetworkReconnect();
 
 private:
     void startDaemon();
@@ -52,8 +56,10 @@ private:
 
     QProcess *m_daemon;
     QNetworkAccessManager *m_nam;
+    QNetworkConfigurationManager *m_netConfig;
     QTimer *m_healthTimer;
     QTimer *m_restartTimer;
+    QTimer *m_netReconnectTimer;
     QNetworkReply *m_eventsReply;
     HubIntegration *m_hub;
     bb::system::InvokeManager *m_invoke;
@@ -69,6 +75,7 @@ private:
     qulonglong m_sinceSeq;
     QString m_baseUrl;
     QString m_daemonExePath;
+    QString m_ringingConference;
     QMap<QString, QString> m_threadNames;
 };
 

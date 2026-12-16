@@ -36,6 +36,7 @@ public:
 
     static bool isPlaceholderTitle(const QString &title);
     static QString publicAssetPath();
+    static void ensureNotificationDefaults();
 
 private:
     Q_DISABLE_COPY(HubIntegration)
@@ -50,12 +51,14 @@ private:
         ThreadItemState() : timestampMs(0), outState(-1), unread(0), total(0) {}
     };
 
+    bool initInternal(bool forceRegister);
     void dropConnection();
     void setAccountUnread(bool unread);
     bool anyUnread() const;
     bool ensureState(const QString &threadId);
     void saveState(const QString &threadId);
     void forgetState(const QString &threadId);
+    int submitInboxItemRaw(const QString &threadId, const ThreadItemState &st, bool notify, bool allowAdd);
     bool submitInboxItem(const QString &threadId, const ThreadItemState &st, bool notify, bool allowAdd);
     bool publishState(const QString &threadId, bool notify, bool allowAdd);
 

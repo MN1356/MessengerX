@@ -43,14 +43,36 @@ func main() {
 	if err != nil {
 		logger.Warn().Err(err).Msg("Failed to load saved session on startup")
 	}
+	startupCtx, startupCancel := context.WithCancel(context.Background())
 	if savedState != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := mgr.ConnectSaved(ctx, savedState); err != nil {
-				logger.Warn().Err(err).Msg("Failed to connect saved session on startup")
+		go func(ctx context.Context) {
+			backoff := 5 * time.Second
+			for mgr.NeedsSavedConnect() {
+				attemptCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				err := mgr.ConnectSaved(attemptCtx, savedState)
+				cancel()
+				if err == nil || !mgr.NeedsSavedConnect() || ctx.Err() != nil {
+					if err != nil && ctx.Err() == nil {
+						logger.Warn().Err(err).Msg("Failed to connect saved session on startup")
+					}
+					return
+				}
+				logger.Warn().Err(err).Dur("retry_in", backoff).Msg("Failed to connect saved session on startup, retrying")
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if backoff < 30*time.Second {
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+				}
 			}
-		}()
+		}(startupCtx)
 	}
 
 	srv := &http.Server{
@@ -80,6 +102,7 @@ func main() {
 		}
 	}
 
+	startupCancel()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)

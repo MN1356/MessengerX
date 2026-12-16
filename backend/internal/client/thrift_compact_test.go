@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"encoding/base64"
 	"testing"
 )
@@ -257,5 +258,152 @@ func TestEncodeJoinRequest(t *testing.T) {
 	}
 	if decodedCMU.Header.Type != 9 || decodedCMU.BodyType != 15 {
 		t.Fatalf("unexpected ClientMediaUpdateRequest header=%d body=%d", decodedCMU.Header.Type, decodedCMU.BodyType)
+	}
+}
+
+func TestClientMediaUpdateResponseDecodeAnd409Retry(t *testing.T) {
+	w := &compactWriter{}
+	writeResponseHeader(w, RTCHeader{
+		Type:           9,
+		ConferenceName: "ROOM:1",
+		TransactionID:  "4419",
+		Seq:            10,
+		StatusCode:     409,
+	})
+	body := &compactWriter{}
+	body.writeStruct(16, func(sub *compactWriter) {
+		sub.writeI64(1, 0)
+	})
+	body.stop()
+	w.b = append(w.b, body.b...)
+	rawResp := EncodeSignalingWrapper(w.b)
+
+	decoded, err := DecodeSignalingMessage(rawResp)
+	if err != nil {
+		t.Fatalf("decode ClientMediaUpdateResponse: %v", err)
+	}
+	if decoded.BodyType != 16 || decoded.Header.StatusCode != 409 || !decoded.HasClientMediaUpdateVersion || decoded.ClientMediaUpdateVersion != 0 {
+		t.Fatalf("unexpected ClientMediaUpdateResponse: %+v", decoded)
+	}
+
+	mgr := &Manager{}
+	active := &activeCallState{
+		info:         CallEvent{ConferenceName: "ROOM:1"},
+		audioTrackID: "track-a",
+		videoTrackID: "track-v",
+		audioEnabled: true,
+		videoEnabled: true,
+		mediaVersion: 2,
+	}
+	mgr.activeCall = active
+
+	mgr.handleRPClientMediaUpdateResponse(decoded)
+	if active.mediaVersion != 1 || active.mediaUpdateRetries != 1 {
+		t.Fatalf("expected 409 serverVer=0 to advance mediaVersion=1 retry=1, got ver=%d retry=%d", active.mediaVersion, active.mediaUpdateRetries)
+	}
+
+	// Verify Retry cap prevents infinite loops after 2 retries.
+	mgr.handleRPClientMediaUpdateResponse(decoded)
+	mgr.handleRPClientMediaUpdateResponse(decoded)
+	if active.mediaUpdateRetries != 2 {
+		t.Fatalf("expected retry cap at 2, got %d", active.mediaUpdateRetries)
+	}
+}
+
+func TestJoinResponseAlternateSDPField(t *testing.T) {
+	w := &compactWriter{}
+	writeResponseHeader(w, RTCHeader{
+		Type:           0,
+		ConferenceName: "ROOM:999",
+		TransactionID:  "777",
+		StatusCode:     200,
+	})
+	const wantSDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+	body := &compactWriter{}
+	body.writeStruct(2, func(jf *compactWriter) {
+		jf.writeStruct(9, func(sf *compactWriter) {
+			sf.writeString(1, wantSDP)
+		})
+	})
+	body.stop()
+	w.b = append(w.b, body.b...)
+	raw := EncodeSignalingWrapper(w.b)
+
+	decoded, err := DecodeSignalingMessage(raw)
+	if err != nil {
+		t.Fatalf("decode JoinResponse: %v", err)
+	}
+	if decoded.BodyType != 2 || decoded.JoinSDP != wantSDP {
+		t.Fatalf("expected alternate field SDP %q, got body=%d sdp=%q", wantSDP, decoded.BodyType, decoded.JoinSDP)
+	}
+}
+
+func TestP2PSignalingAndSPSRewrite(t *testing.T) {
+	// 1. IceCandidateRequest decode + EncodeIceCandidateResponse.
+	w := &compactWriter{}
+	writeResponseHeader(w, RTCHeader{
+		Type:           3,
+		ConferenceName: "ROOM:p2p",
+		TransactionID:  "888",
+		ServerInfoData: "srv",
+		Seq:            4,
+	})
+	body := &compactWriter{}
+	body.writeStruct(6, func(cf *compactWriter) {
+		cf.writeListStruct(1, 1, func(_ int, ef *compactWriter) {
+			ef.writeString(1, "candidate:1 1 UDP 2122252543 1.2.3.4 5555 typ host")
+			ef.writeI64(2, 1)
+			ef.writeString(3, "1")
+		})
+	})
+	body.stop()
+	w.b = append(w.b, body.b...)
+	decodedICE, err := DecodeSignalingMessage(EncodeSignalingWrapper(w.b))
+	if err != nil {
+		t.Fatalf("decode IceCandidateRequest: %v", err)
+	}
+	if decodedICE.BodyType != 6 || len(decodedICE.IceCandidates) != 1 || decodedICE.IceCandidates[0].Mid != "1" || decodedICE.IceCandidates[0].MLineIndex != 1 {
+		t.Fatalf("unexpected IceCandidateRequest: %+v", decodedICE)
+	}
+	ack := EncodeIceCandidateResponse(decodedICE.Header, "sess-1", 5)
+	decodedAck, err := DecodeSignalingMessage(ack)
+	if err != nil {
+		t.Fatalf("decode EncodeIceCandidateResponse: %v", err)
+	}
+	if decodedAck.Header.Type != 3 || decodedAck.Header.StatusCode != 200 {
+		t.Fatalf("unexpected IceCandidateResponse header: %+v", decodedAck.Header)
+	}
+
+	// 2. ServerMediaUpdateRequest provisional answer (field 9) + activateProvisional.
+	w2 := &compactWriter{}
+	writeResponseHeader(w2, RTCHeader{Type: 1, ConferenceName: "ROOM:p2p", TransactionID: "889", Seq: 5})
+	b2 := &compactWriter{}
+	b2.writeStruct(3, func(sf *compactWriter) {
+		sf.writeI64(2, 3)
+		sf.writeStruct(9, func(sdf *compactWriter) {
+			sdf.writeString(1, "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n")
+		})
+	})
+	b2.stop()
+	w2.b = append(w2.b, b2.b...)
+	decodedPr, err := DecodeSignalingMessage(EncodeSignalingWrapper(w2.b))
+	if err != nil {
+		t.Fatalf("decode SMUPrAnswer: %v", err)
+	}
+	if decodedPr.BodyType != 3 || decodedPr.SMUPrAnswer == "" || decodedPr.JoinRemoteOfferSDP != "" {
+		t.Fatalf("unexpected SMUPrAnswer decode: %+v", decodedPr)
+	}
+	if act := activateProvisional(decodedPr.SMUPrAnswer); !bytes.Contains([]byte(act), []byte("a=sendrecv")) || bytes.Contains([]byte(act), []byte("a=inactive")) {
+		t.Fatalf("activateProvisional failed: %q", act)
+	}
+
+	// 3. BB10 H.264 SPS VUI rewrite (should rewrite once, then remain idempotent).
+	bb10SPS := []byte{0x67, 0x42, 0x00, 0x1e, 0x8d, 0xa4, 0x0a, 0x0f, 0xd3, 0x60, 0x20}
+	rewritten := webrtcRewriteSPS(bb10SPS)
+	if bytes.Equal(rewritten, bb10SPS) || len(rewritten) <= len(bb10SPS) {
+		t.Fatalf("expected BB10 SPS rewrite to append bitstream_restriction, got %x", rewritten)
+	}
+	if again := webrtcRewriteSPS(rewritten); !bytes.Equal(again, rewritten) {
+		t.Fatalf("expected webrtcRewriteSPS to be idempotent: first=%x second=%x", rewritten, again)
 	}
 }

@@ -185,6 +185,105 @@ Page {
                     }
                 }
             }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.0)
+                rightPadding: ui.du(2.0)
+                topPadding: ui.du(1.4)
+                bottomPadding: ui.du(1.4)
+                layout: StackLayout {
+                    orientation: LayoutOrientation.LeftToRight
+                }
+
+                Container {
+                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    verticalAlignment: VerticalAlignment.Center
+                    rightPadding: ui.du(1.4)
+                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    Label {
+                        text: backend.i18n.compressPhotos
+                        topMargin: 0
+                        bottomMargin: 0
+                        textStyle {
+                            base: SystemDefaults.TextStyles.TitleText
+                            color: Color.create(backend.primaryText)
+                        }
+                    }
+                    Label {
+                        text: backend.i18n.compressPhotosDesc
+                        multiline: true
+                        topMargin: ui.du(0.3)
+                        bottomMargin: 0
+                        textStyle {
+                            base: SystemDefaults.TextStyles.SmallText
+                            color: Color.create(backend.secondaryText)
+                        }
+                    }
+                }
+
+                ToggleButton {
+                    verticalAlignment: VerticalAlignment.Center
+                    checked: backend.compressImages
+                    onCheckedChanged: {
+                        if (generalPage.ready && checked != backend.compressImages) {
+                            backend.setCompressImages(checked);
+                        }
+                    }
+                }
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.0)
+                rightPadding: ui.du(2.0)
+                topPadding: ui.du(1.4)
+                bottomPadding: ui.du(1.4)
+                layout: StackLayout {
+                    orientation: LayoutOrientation.TopToBottom
+                }
+                Label {
+                    text: backend.i18n.giphyApiKey
+                    topMargin: 0
+                    bottomMargin: 0
+                    textStyle {
+                        base: SystemDefaults.TextStyles.TitleText
+                        color: Color.create(backend.primaryText)
+                    }
+                }
+                Label {
+                    text: backend.i18n.giphyApiKeyDesc
+                    multiline: true
+                    topMargin: ui.du(0.3)
+                    bottomMargin: ui.du(0.8)
+                    textStyle {
+                        base: SystemDefaults.TextStyles.SmallText
+                        color: Color.create(backend.secondaryText)
+                    }
+                }
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    layout: StackLayout {
+                        orientation: LayoutOrientation.LeftToRight
+                    }
+                    TextField {
+                        id: giphyKeyField
+                        text: backend.giphyApiKey
+                        hintText: "GIPHY API key"
+                        inputMode: TextFieldInputMode.Password
+                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    }
+                    Button {
+                        leftMargin: ui.du(0.8)
+                        text: backend.i18n.save
+                        appearance: ControlAppearance.Primary
+                        focusPolicy: FocusPolicy.None
+                        onClicked: {
+                            backend.setGiphyApiKey(giphyKeyField.text);
+                        }
+                    }
+                }
+            }
         }
     }
 }

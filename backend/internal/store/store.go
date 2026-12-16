@@ -6,7 +6,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 )
+
+// AccountSummary identifies a saved account profile on disk without exposing credentials.
+type AccountSummary struct {
+	UserID    int64  `json:"user_id"`
+	UserName  string `json:"user_name"`
+	UserEmail string `json:"user_email,omitempty"`
+}
 
 // State holds the persisted session cookies, E2EE history device, and basic account metadata.
 type State struct {
@@ -125,4 +134,84 @@ func writeAtomicJSON(path string, v any, indent bool) error {
 		return fmt.Errorf("rename file: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) profilePath(userID int64) string {
+	return filepath.Join(s.dir, "profiles", fmt.Sprintf("%d.json", userID))
+}
+
+// SaveProfile writes a per-user State snapshot to profiles/<user_id>.json with 0600 permissions.
+func (s *Store) SaveProfile(st *State) error {
+	if st == nil || st.UserID <= 0 {
+		return nil
+	}
+	return writeAtomicJSON(s.profilePath(st.UserID), st, true)
+}
+
+// LoadProfile reads a saved per-user State snapshot, returning nil, nil if not found.
+func (s *Store) LoadProfile(userID int64) (*State, error) {
+	if userID <= 0 {
+		return nil, nil
+	}
+	data, err := os.ReadFile(s.profilePath(userID))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read profile: %w", err)
+	}
+	var st State
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, fmt.Errorf("decode profile: %w", err)
+	}
+	return &st, nil
+}
+
+// DeleteProfile removes a saved per-user profile snapshot if present.
+func (s *Store) DeleteProfile(userID int64) error {
+	if userID <= 0 {
+		return nil
+	}
+	err := os.Remove(s.profilePath(userID))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// ListProfiles returns summaries of all saved account profiles sorted by name/ID.
+func (s *Store) ListProfiles() ([]AccountSummary, error) {
+	entries, err := os.ReadDir(filepath.Join(s.dir, "profiles"))
+	if errors.Is(err, os.ErrNotExist) {
+		return []AccountSummary{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read profiles dir: %w", err)
+	}
+	out := make([]AccountSummary, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.dir, "profiles", e.Name()))
+		if err != nil {
+			continue
+		}
+		var st State
+		if err := json.Unmarshal(data, &st); err != nil || st.UserID <= 0 {
+			continue
+		}
+		out = append(out, AccountSummary{
+			UserID:    st.UserID,
+			UserName:  st.UserName,
+			UserEmail: st.UserEmail,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].UserName != out[j].UserName {
+			return out[i].UserName < out[j].UserName
+		}
+		return out[i].UserID < out[j].UserID
+	})
+	return out, nil
 }
