@@ -136,6 +136,7 @@ func (m *Manager) sendE2EE(
 	userName string,
 	text string,
 	replyToID string,
+	replySenderID int64,
 	replySender string,
 	replyText string,
 ) (*Message, error) {
@@ -163,10 +164,18 @@ func (m *Manager) sendE2EE(
 	}
 	appMeta := &waMsgApplication.MessageApplication_Metadata{}
 	if replyToID != "" {
-		appMeta.QuotedMessage = &waMsgApplication.MessageApplication_Metadata_QuotedMessage{
+		qm := &waMsgApplication.MessageApplication_Metadata_QuotedMessage{
 			StanzaID:  proto.String(replyToID),
 			RemoteJID: proto.String(chatJID.String()),
 		}
+		if replySenderID > 0 {
+			pcp := waTypes.JID{
+				User:   strconv.FormatInt(replySenderID, 10),
+				Server: waTypes.MessengerServer,
+			}
+			qm.Participant = proto.String(pcp.String())
+		}
+		appMeta.QuotedMessage = qm
 	}
 	m.logger.Info().Stringer("chat_jid", chatJID).Int64("thread_type", th.ThreadType).Msg("Sending E2EE message")
 	resp, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, appMeta, whatsmeow.SendRequestExtra{
@@ -524,9 +533,11 @@ type waExtractedContent struct {
 	audioDurationMs int64
 	imagePath       string
 	linkURL     string
-	linkTitle   string
-	linkDesc    string
-	linkImgPath string
+	linkTitle       string
+	linkDesc        string
+	linkImgPath     string
+	replyToID       string
+	replyToSenderID int64
 }
 
 func (w waExtractedContent) isEmpty() bool {
@@ -705,6 +716,9 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	isSelf := evt.Info.IsFromMe || (senderID != 0 && senderID == m.userID)
 	msg.IsSelf = isSelf
 	msg.SenderName = m.resolveSenderNameLocked(senderID, isSelf, evt.Info.PushName)
+	if wa.replyToID != "" {
+		msg.ReplyToID, msg.ReplyToSender, msg.ReplyToText = m.resolveReplyFieldsLocked(threadID, wa.replyToID, wa.replyToSenderID, "", 0, "")
+	}
 	m.upsertThreadLocked(threadID, "", snippet, ts, 0, false, tt, m.contactAvatars[threadID], false)
 	m.upsertMessageLocked(msg, true)
 	m.mu.Unlock()
@@ -738,6 +752,16 @@ func (m *Manager) extractWAContent(
 	msgID string,
 ) waExtractedContent {
 	var res waExtractedContent
+	if evt != nil && evt.FBApplication != nil {
+		if qm := evt.FBApplication.GetMetadata().GetQuotedMessage(); qm != nil && qm.GetStanzaID() != "" {
+			res.replyToID = qm.GetStanzaID()
+			if p := qm.GetParticipant(); p != "" {
+				if pcp, err := waTypes.ParseJID(p); err == nil {
+					res.replyToSenderID, _ = strconv.ParseInt(pcp.User, 10, 64)
+				}
+			}
+		}
+	}
 	switch msg := evt.Message.(type) {
 	case *waConsumerApplication.ConsumerApplication:
 		payload := msg.GetPayload()
@@ -775,6 +799,9 @@ func (m *Manager) extractWAContent(
 				res.text = c.ImageMessage.GetCaption().GetText()
 				if imgT, err := c.ImageMessage.Decode(); err == nil {
 					res.imagePath = m.downloadImageTransport(ctx, e2ee, imgT, archivePaths, "wa-img-"+msgID)
+					if strings.HasSuffix(strings.ToLower(res.imagePath), ".gif") || (imgT != nil && strings.EqualFold(imgT.GetIntegral().GetTransport().GetAncillary().GetMimetype(), "image/gif")) {
+						res.kind = "gif"
+					}
 				}
 			}
 			if res.imagePath == "" && res.text == "" {
@@ -801,11 +828,11 @@ func (m *Manager) extractWAContent(
 				if stT, err := c.StickerMessage.Decode(); err == nil && stT != nil {
 					if rfID := stT.GetAncillary().GetReceiverFetchID(); rfID != "" && cli != nil {
 						if media, rErr := cli.FetchReceiverFetchMedia(ctx, rfID); rErr == nil && media != nil && media.URL != "" {
-							res.imagePath = m.downloadHTTPImage(ctx, media.URL, media.MimeType, "wa-rf-"+rfID)
+							res.imagePath = m.downloadHTTPImage(ctx, media.URL, media.MimeType, "wa-rf2-"+rfID)
 						}
 					} else {
 						tr := stT.GetIntegral().GetTransport()
-						res.imagePath = m.downloadWAMedia(ctx, e2ee, tr, archivePaths, tr.GetAncillary().GetMimetype(), "wa-stk-"+msgID)
+						res.imagePath = m.downloadWAMedia(ctx, e2ee, tr, archivePaths, tr.GetAncillary().GetMimetype(), "wa-stk2-"+msgID)
 					}
 				}
 			}
@@ -841,8 +868,15 @@ func (m *Manager) extractWAContent(
 						if gifPath != "" {
 							res.imagePath = gifPath
 						}
+						if isGif {
+							res.kind = "gif"
+						}
 					} else {
-						res.kind = "file"
+						if isGif {
+							res.kind = "gif"
+						} else {
+							res.kind = "file"
+						}
 						res.fileMime = mime
 						res.fileSize = int64(tr.GetAncillary().GetFileLength())
 						if isGif {
@@ -1335,6 +1369,59 @@ func extractExtURL(ext *waArmadilloXMA.ExtendedContentMessage) string {
 		}
 	}
 	return ""
+}
+
+func (m *Manager) resolveReplyFieldsLocked(
+	threadID int64,
+	replyToID string,
+	replySenderID int64,
+	rawText string,
+	attType table.AttachmentType,
+	mediaURL string,
+) (string, string, string) {
+	replyToID = strings.TrimSpace(replyToID)
+	if replyToID == "" {
+		return "", "", ""
+	}
+	replyToText := strings.TrimSpace(rawText)
+	replyToSender := ""
+	if replySenderID > 0 {
+		replyToSender = m.resolveSenderNameLocked(replySenderID, replySenderID == m.userID, "")
+	}
+	if replyToText == "" || replyToSender == "" {
+		for _, prev := range m.messages[threadID] {
+			if prev != nil && prev.ID == replyToID {
+				if replyToSender == "" {
+					replyToSender = prev.SenderName
+				}
+				if replyToText == "" {
+					replyToText = messageSnippet(prev)
+				}
+				break
+			}
+		}
+	}
+	if replyToText == "" {
+		switch attType {
+		case table.AttachmentTypeImage:
+			replyToText = "[Photo]"
+		case table.AttachmentTypeVideo:
+			replyToText = "[Video]"
+		case table.AttachmentTypeAudio:
+			replyToText = "[Voice message]"
+		case table.AttachmentTypeAnimatedImage:
+			replyToText = "[GIF]"
+		case table.AttachmentTypeSticker:
+			replyToText = "[Sticker]"
+		default:
+			if mediaURL != "" {
+				replyToText = "[Media]"
+			} else {
+				replyToText = "[Message]"
+			}
+		}
+	}
+	return replyToID, replyToSender, replyToText
 }
 
 func (m *Manager) resolveSenderNameLocked(senderID int64, isSelf bool, fallback string) string {

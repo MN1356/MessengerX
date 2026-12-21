@@ -30,8 +30,12 @@ type Service interface {
 	LoadHistory(ctx context.Context, threadID int64) ([]client.Message, bool, error)
 	Send(ctx context.Context, threadID int64, text, replyToID string) (*client.Message, error)
 	SendWithOptions(ctx context.Context, threadID int64, text, replyToID string, hotEmojiSize int32) (*client.Message, error)
+	SendWithMentions(ctx context.Context, threadID int64, text, replyToID string, hotEmojiSize int32, mentions []client.MentionInput) (*client.Message, error)
 	SendMediaWithOptions(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int) (*client.Message, error)
 	SendMediaCompressed(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, compress bool) (*client.Message, error)
+	SendMediaFull(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, compress bool, caption string) (*client.Message, error)
+	ExtractGifFrames(rawPath string) (*client.GifFramesResult, error)
+	RotateImage90(rawPath string) (string, error)
 	MarkRead(ctx context.Context, threadID int64) error
 	React(ctx context.Context, threadID int64, messageID, emoji string) error
 	EditMessage(ctx context.Context, threadID int64, messageID, newText string) error
@@ -40,6 +44,7 @@ type Service interface {
 	SearchMessages(query string, limit int) ([]client.MessageSearchResult, error)
 	RecentCalls(limit int) []client.CallHistoryEntry
 	SearchGifs(ctx context.Context, query, apiKey string, limit int) ([]client.GifItem, error)
+	SearchStickers(ctx context.Context, query, apiKey string, limit int) ([]client.GifItem, error)
 	SendGifURL(ctx context.Context, threadID int64, gifURL string) (*client.Message, error)
 	ListAccounts() []store.AccountSummary
 	SwitchAccount(ctx context.Context, userID int64) (*client.Status, error)
@@ -77,6 +82,15 @@ type Service interface {
 	SetUserBlockStatus(ctx context.Context, userID int64, block bool) error
 	SetActiveStatus(ctx context.Context, visible bool) error
 	ActiveStatusVisible() bool
+	SetNickname(ctx context.Context, threadID, contactID int64, nickname string) error
+	SetQuickEmoji(ctx context.Context, threadID int64, emoji string) error
+	SetPinnedMessage(ctx context.Context, threadID int64, messageID string, pinned bool) error
+	SetDisappearing(ctx context.Context, threadID int64, ttlSeconds int64) error
+	MarkUnread(ctx context.Context, threadID int64) error
+	RestrictThread(ctx context.Context, threadID int64, restrict bool) error
+	SetReadReceipts(enabled bool)
+	ReadReceiptsEnabled() bool
+	RefreshThreadInfo(ctx context.Context, threadID int64) (*client.Thread, error)
 	CacheStats() (int64, int)
 	ClearMediaCache() (int64, int, error)
 }
@@ -110,6 +124,9 @@ func NewHandlerWithToken(svc Service, authToken string) http.Handler {
 	mux.HandleFunc("GET /search", h.searchMessages)
 	mux.HandleFunc("GET /calls", h.recentCalls)
 	mux.HandleFunc("GET /gifs", h.searchGifs)
+	mux.HandleFunc("GET /stickers", h.searchStickers)
+	mux.HandleFunc("GET /gif-frames", h.gifFrames)
+	mux.HandleFunc("POST /media/rotate", h.rotateMedia)
 	mux.HandleFunc("POST /threads/{id}/send-gif", h.sendGif)
 	mux.HandleFunc("GET /accounts", h.listAccounts)
 	mux.HandleFunc("POST /accounts/switch", h.switchAccount)
@@ -131,6 +148,14 @@ func NewHandlerWithToken(svc Service, authToken string) http.Handler {
 	mux.HandleFunc("POST /threads/{id}/delete", h.deleteThread)
 	mux.HandleFunc("POST /users/{id}/block", h.blockUser)
 	mux.HandleFunc("POST /settings/presence", h.setPresence)
+	mux.HandleFunc("POST /settings/read-receipts", h.setReadReceipts)
+	mux.HandleFunc("POST /threads/{id}/nickname", h.setNickname)
+	mux.HandleFunc("POST /threads/{id}/emoji", h.setQuickEmoji)
+	mux.HandleFunc("POST /threads/{id}/pin", h.setPinnedMessage)
+	mux.HandleFunc("POST /threads/{id}/disappearing", h.setDisappearing)
+	mux.HandleFunc("POST /threads/{id}/unread", h.markUnread)
+	mux.HandleFunc("POST /threads/{id}/restrict", h.restrictThread)
+	mux.HandleFunc("POST /threads/{id}/refresh-info", h.refreshThreadInfo)
 	mux.HandleFunc("GET /cache/stats", h.cacheStats)
 	mux.HandleFunc("POST /cache/clear", h.clearCache)
 	mux.HandleFunc("POST /e2ee/reconnect", h.reconnectE2EE)
@@ -349,9 +374,10 @@ func (h *handler) history(w http.ResponseWriter, r *http.Request) {
 }
 
 type sendRequest struct {
-	Text         string `json:"text"`
-	ReplyToID    string `json:"reply_to_id"`
-	HotEmojiSize int32  `json:"hot_emoji_size,omitempty"`
+	Text         string                `json:"text"`
+	ReplyToID    string                `json:"reply_to_id"`
+	HotEmojiSize int32                 `json:"hot_emoji_size,omitempty"`
+	Mentions     []client.MentionInput `json:"mentions,omitempty"`
 }
 
 func (h *handler) send(w http.ResponseWriter, r *http.Request) {
@@ -365,12 +391,13 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	var (
-		msg *client.Message
-	)
-	if req.HotEmojiSize > 0 {
+	var msg *client.Message
+	switch {
+	case len(req.Mentions) > 0:
+		msg, err = h.svc.SendWithMentions(r.Context(), threadID, req.Text, req.ReplyToID, req.HotEmojiSize, req.Mentions)
+	case req.HotEmojiSize > 0:
 		msg, err = h.svc.SendWithOptions(r.Context(), threadID, req.Text, req.ReplyToID, req.HotEmojiSize)
-	} else {
+	default:
 		msg, err = h.svc.Send(r.Context(), threadID, req.Text, req.ReplyToID)
 	}
 	if err != nil {
@@ -385,6 +412,7 @@ type sendMediaRequest struct {
 	IsVoice    bool   `json:"is_voice"`
 	DurationMS int    `json:"duration_ms"`
 	Compress   bool   `json:"compress"`
+	Caption    string `json:"caption,omitempty"`
 }
 
 func (h *handler) sendMedia(w http.ResponseWriter, r *http.Request) {
@@ -398,7 +426,7 @@ func (h *handler) sendMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	msg, err := h.svc.SendMediaCompressed(r.Context(), threadID, req.Path, req.IsVoice, req.DurationMS, req.Compress)
+	msg, err := h.svc.SendMediaFull(r.Context(), threadID, req.Path, req.IsVoice, req.DurationMS, req.Compress, req.Caption)
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -646,6 +674,23 @@ func (h *handler) searchGifs(w http.ResponseWriter, r *http.Request) {
 	}
 	apiKey := r.Header.Get("X-Giphy-Key")
 	items, err := h.svc.SearchGifs(r.Context(), q, apiKey, limit)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gifs": items})
+}
+
+func (h *handler) searchStickers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	limit := 18
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	apiKey := r.Header.Get("X-Giphy-Key")
+	items, err := h.svc.SearchStickers(r.Context(), q, apiKey, limit)
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -981,12 +1026,197 @@ func (h *handler) setPresence(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "visible": h.svc.ActiveStatusVisible()})
 }
 
+func (h *handler) setReadReceipts(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	h.svc.SetReadReceipts(req.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": h.svc.ReadReceiptsEnabled()})
+}
+
+func (h *handler) setNickname(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		ContactID string `json:"contact_id"`
+		Nickname  string `json:"nickname"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	cid, err := parseThreadID(strings.TrimSpace(req.ContactID))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid contact_id")
+		return
+	}
+	if err := h.svc.SetNickname(r.Context(), threadID, cid, req.Nickname); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) setQuickEmoji(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Emoji string `json:"emoji"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.SetQuickEmoji(r.Context(), threadID, req.Emoji); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) setPinnedMessage(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		MessageID string `json:"message_id"`
+		Pin       *bool  `json:"pin"`
+		Pinned    *bool  `json:"pinned"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	pinned := false
+	if req.Pin != nil {
+		pinned = *req.Pin
+	} else if req.Pinned != nil {
+		pinned = *req.Pinned
+	}
+	if err := h.svc.SetPinnedMessage(r.Context(), threadID, req.MessageID, pinned); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) setDisappearing(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		TtlSeconds int64 `json:"ttl_seconds"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := h.svc.SetDisappearing(r.Context(), threadID, req.TtlSeconds); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) markUnread(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.svc.MarkUnread(r.Context(), threadID); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) restrictThread(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Restrict   *bool `json:"restrict"`
+		Restricted *bool `json:"restricted"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	restricted := false
+	if req.Restrict != nil {
+		restricted = *req.Restrict
+	} else if req.Restricted != nil {
+		restricted = *req.Restricted
+	}
+	if err := h.svc.RestrictThread(r.Context(), threadID, restricted); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) refreshThreadInfo(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	th, err := h.svc.RefreshThreadInfo(r.Context(), threadID)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, th)
+}
+
 func (h *handler) cacheStats(w http.ResponseWriter, _ *http.Request) {
 	totalBytes, fileCount := h.svc.CacheStats()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total_bytes": totalBytes,
 		"file_count":  fileCount,
 	})
+}
+
+func (h *handler) gifFrames(w http.ResponseWriter, r *http.Request) {
+	res, err := h.svc.ExtractGifFrames(r.URL.Query().Get("path"))
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *handler) rotateMedia(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	outPath, err := h.svc.RotateImage90(req.Path)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"path": outPath})
 }
 
 func (h *handler) clearCache(w http.ResponseWriter, _ *http.Request) {

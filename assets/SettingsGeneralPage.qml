@@ -21,14 +21,15 @@ Page {
 
         Container {
             horizontalAlignment: HorizontalAlignment.Fill
+            background: Color.create(backend.pageBg)
             bottomPadding: ui.du(2.5)
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
                 topPadding: ui.du(1.8)
-                bottomPadding: ui.du(1.2)
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
+                bottomPadding: ui.du(1.4)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
 
                 DropDown {
                     id: langDropDown
@@ -56,10 +57,21 @@ Page {
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
-                topPadding: ui.du(1.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                topPadding: ui.du(1.4)
                 bottomPadding: ui.du(1.6)
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
                 layout: StackLayout {
                     orientation: LayoutOrientation.TopToBottom
                 }
@@ -94,12 +106,34 @@ Page {
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
                 topPadding: ui.du(1.4)
                 bottomPadding: ui.du(1.4)
                 layout: StackLayout {
                     orientation: LayoutOrientation.LeftToRight
+                }
+
+                ImageView {
+                    imageSource: "asset:///icons/ic_theme.png"
+                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: ui.du(5.2)
+                    preferredHeight: ui.du(5.2)
+                    rightMargin: ui.du(1.8)
+                    verticalAlignment: VerticalAlignment.Center
                 }
 
                 Container {
@@ -112,17 +146,18 @@ Page {
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.TitleText
+                            fontSize: FontSize.Medium
+                            fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
                     }
                     Label {
                         text: backend.i18n.lightModeDesc
                         multiline: true
-                        topMargin: ui.du(0.3)
+                        topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.SmallText
+                            fontSize: FontSize.XSmall
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -141,12 +176,34 @@ Page {
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
                 topPadding: ui.du(1.4)
                 bottomPadding: ui.du(1.4)
                 layout: StackLayout {
                     orientation: LayoutOrientation.LeftToRight
+                }
+
+                ImageView {
+                    imageSource: "asset:///icons/ic_compact.png"
+                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: ui.du(5.2)
+                    preferredHeight: ui.du(5.2)
+                    rightMargin: ui.du(1.8)
+                    verticalAlignment: VerticalAlignment.Center
                 }
 
                 Container {
@@ -159,17 +216,18 @@ Page {
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.TitleText
+                            fontSize: FontSize.Medium
+                            fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
                     }
                     Label {
                         text: backend.i18n.compactModeDesc
                         multiline: true
-                        topMargin: ui.du(0.3)
+                        topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.SmallText
+                            fontSize: FontSize.XSmall
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -188,12 +246,104 @@ Page {
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
                 topPadding: ui.du(1.4)
                 bottomPadding: ui.du(1.4)
                 layout: StackLayout {
                     orientation: LayoutOrientation.LeftToRight
+                }
+
+                ImageView {
+                    imageSource: "asset:///icons/ic_account.png"
+                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: ui.du(5.2)
+                    preferredHeight: ui.du(5.2)
+                    rightMargin: ui.du(1.8)
+                    verticalAlignment: VerticalAlignment.Center
+                }
+
+                Container {
+                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    verticalAlignment: VerticalAlignment.Center
+                    rightPadding: ui.du(1.4)
+                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    Label {
+                        text: backend.i18n.showNicknames
+                        topMargin: 0
+                        bottomMargin: 0
+                        textStyle {
+                            fontSize: FontSize.Medium
+                            fontWeight: FontWeight.Normal
+                            color: Color.create(backend.primaryText)
+                        }
+                    }
+                    Label {
+                        text: backend.i18n.showNicknamesDesc
+                        multiline: true
+                        topMargin: ui.du(0.15)
+                        bottomMargin: 0
+                        textStyle {
+                            fontSize: FontSize.XSmall
+                            color: Color.create(backend.secondaryText)
+                        }
+                    }
+                }
+
+                ToggleButton {
+                    verticalAlignment: VerticalAlignment.Center
+                    checked: backend.showNicknames
+                    onCheckedChanged: {
+                        if (generalPage.ready && checked != backend.showNicknames) {
+                            backend.setShowNicknames(checked);
+                        }
+                    }
+                }
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                topPadding: ui.du(1.4)
+                bottomPadding: ui.du(1.4)
+                layout: StackLayout {
+                    orientation: LayoutOrientation.LeftToRight
+                }
+
+                ImageView {
+                    imageSource: "asset:///icons/ic_image.png"
+                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: ui.du(5.2)
+                    preferredHeight: ui.du(5.2)
+                    rightMargin: ui.du(1.8)
+                    verticalAlignment: VerticalAlignment.Center
                 }
 
                 Container {
@@ -206,17 +356,18 @@ Page {
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.TitleText
+                            fontSize: FontSize.Medium
+                            fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
                     }
                     Label {
                         text: backend.i18n.compressPhotosDesc
                         multiline: true
-                        topMargin: ui.du(0.3)
+                        topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.SmallText
+                            fontSize: FontSize.XSmall
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -235,9 +386,20 @@ Page {
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
-                topPadding: ui.du(1.4)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                topPadding: ui.du(1.6)
                 bottomPadding: ui.du(1.4)
                 layout: StackLayout {
                     orientation: LayoutOrientation.TopToBottom
@@ -247,17 +409,18 @@ Page {
                     topMargin: 0
                     bottomMargin: 0
                     textStyle {
-                        base: SystemDefaults.TextStyles.TitleText
+                        fontSize: FontSize.Medium
+                        fontWeight: FontWeight.Normal
                         color: Color.create(backend.primaryText)
                     }
                 }
                 Label {
                     text: backend.i18n.giphyApiKeyDesc
                     multiline: true
-                    topMargin: ui.du(0.3)
-                    bottomMargin: ui.du(0.8)
+                    topMargin: ui.du(0.15)
+                    bottomMargin: ui.du(0.9)
                     textStyle {
-                        base: SystemDefaults.TextStyles.SmallText
+                        fontSize: FontSize.XSmall
                         color: Color.create(backend.secondaryText)
                     }
                 }

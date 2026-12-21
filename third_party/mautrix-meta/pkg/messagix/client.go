@@ -54,6 +54,7 @@ type Client struct {
 	eventHandler EventHandler
 	configs      *httpclient.Configs
 	syncManager  *SyncManager
+	lastReload   time.Time
 
 	cookies *cookies.Cookies
 
@@ -149,7 +150,7 @@ func (c *Client) DumpState() (json.RawMessage, error) {
 		Configs:     c.configs,
 		SyncStore:   c.syncManager.store,
 		PacketsSent: uint16(c.packetsSent.Load()),
-		Timestamp:   time.Now(),
+		Timestamp:   c.lastReload,
 	})
 }
 
@@ -171,6 +172,7 @@ func (c *Client) LoadState(state json.RawMessage) error {
 	c.configs = dumped.Configs
 	c.configs.SetClient(c)
 	c.http.SetConfigs(c.configs)
+	c.lastReload = dumped.Timestamp
 	c.syncManager = c.newSyncManager()
 	c.syncManager.store = dumped.SyncStore
 	c.updateSocketIDs()
@@ -198,6 +200,7 @@ func (c *Client) LoadMessagesPage(ctx context.Context) (types.UserInfo, *table.L
 	if err != nil {
 		return nil, nil, err
 	}
+	c.lastReload = time.Now()
 	currentUser := &c.configs.BrowserConfigTable.CurrentUserInitialData
 	return currentUser, ls, nil
 }

@@ -6,11 +6,16 @@ Page {
     property string boundThreadId: "156025504001094"
     property variant emojiStyle
     property bool imagineMode: false
+    property real pageWidth: ui.du(90)
     property string draftText: ""
     property bool hasDraftText: false
 
     signal backRequested()
     signal openImageRequested(string url)
+
+    function cleanup() {
+        backend.messageSent.disconnect(metaAiPage.clearComposer);
+    }
 
     onCreationCompleted: {
         backend.messageSent.connect(metaAiPage.clearComposer);
@@ -57,6 +62,15 @@ Page {
         layout: StackLayout {
             orientation: LayoutOrientation.TopToBottom
         }
+        attachedObjects: [
+            LayoutUpdateHandler {
+                onLayoutFrameChanged: {
+                    if (layoutFrame.width > 0) {
+                        metaAiPage.pageWidth = layoutFrame.width;
+                    }
+                }
+            }
+        ]
 
         // Top Meta AI Header
         Container {
@@ -181,6 +195,7 @@ Page {
         ListView {
             id: aiMsgList
             property variant emojiStyle: metaAiPage.emojiStyle
+            property real bubbleMaxW: Math.round(metaAiPage.pageWidth * 5.0 / 9.0)
             scrollRole: ScrollRole.Main
             horizontalAlignment: HorizontalAlignment.Fill
             layoutProperties: StackLayoutProperties {
@@ -240,10 +255,10 @@ Page {
             }
 
             function photoDispW(w, h) {
+                var maxW = Math.max(ui.du(20), aiMsgList.bubbleMaxW - ui.du(3));
                 if (!w || !h || w <= 0 || h <= 0) {
-                    return ui.du(36);
+                    return Math.min(ui.du(36), maxW);
                 }
-                var maxW = ui.du(46);
                 var maxH = ui.du(44);
                 var scale = Math.min(maxW / w, maxH / h);
                 if (scale > 1.8) {
@@ -253,10 +268,10 @@ Page {
             }
 
             function photoDispH(w, h) {
+                var maxW = Math.max(ui.du(20), aiMsgList.bubbleMaxW - ui.du(3));
                 if (!w || !h || w <= 0 || h <= 0) {
-                    return ui.du(36);
+                    return Math.min(ui.du(36), maxW);
                 }
-                var maxW = ui.du(46);
                 var maxH = ui.du(44);
                 var scale = Math.min(maxW / w, maxH / h);
                 if (scale > 1.8) {
@@ -326,7 +341,7 @@ Page {
                             }
 
                             Container {
-                                maxWidth: ui.du(58)
+                                maxWidth: aiRow.ListItem.view.bubbleMaxW
                                 layout: DockLayout {
                                 }
 
@@ -415,7 +430,7 @@ Page {
                                         bottomMargin: 0
                                         textStyle {
                                             fontSize: FontSize.XXSmall
-                                            color: Color.create(ListItemData.is_self ? "#D6EAFF" : backend.incomingTimeText)
+                                            color: Color.create(ListItemData.is_self ? "#D6EAFF" : backend.secondaryText)
                                         }
                                     }
                                 }
@@ -525,7 +540,7 @@ Page {
                     }
                     Button {
                         rightMargin: ui.du(0.8)
-                        text: "\uD83C\uDFA8 " + backend.i18n.imagine
+                        text: backend.i18n.imagine
                         appearance: metaAiPage.imagineMode ? ControlAppearance.Primary : ControlAppearance.Default
                         focusPolicy: FocusPolicy.None
                         onClicked: {

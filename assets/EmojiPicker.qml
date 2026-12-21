@@ -8,7 +8,7 @@ Container {
     signal backspaceRequested()
 
     horizontalAlignment: HorizontalAlignment.Fill
-    preferredHeight: picker.activeCat === 5 ? ui.du(34.0) : ui.du(28.0)
+    preferredHeight: (picker.activeCat === 5 || picker.activeCat === 6) ? ui.du(34.0) : ui.du(28.0)
     background: Color.create(backend.composerBarBg)
     layout: StackLayout {
         orientation: LayoutOrientation.TopToBottom
@@ -74,22 +74,37 @@ Container {
 
     function selectGifTab() {
         picker.activeCat = 5;
+        picker.syncGifs();
         if (gifModel.size() === 0 && !backend.gifLoading) {
             backend.searchGifs(gifSearchField.text);
         }
     }
 
+    function selectStickerTab() {
+        picker.activeCat = 6;
+        picker.syncGifs();
+        if (gifModel.size() === 0 && !backend.stickerLoading) {
+            backend.searchStickers(gifSearchField.text);
+        }
+    }
+
     function syncGifs() {
         gifModel.clear();
-        var list = backend.gifResults;
+        var list = (picker.activeCat === 6) ? backend.stickerResults : backend.gifResults;
         if (list && list.length > 0) {
             gifModel.append(list);
         }
     }
 
+    function cleanup() {
+        backend.gifResultsChanged.disconnect(picker.syncGifs);
+        backend.stickerResultsChanged.disconnect(picker.syncGifs);
+    }
+
     onCreationCompleted: {
         picker.selectCategory(0);
         backend.gifResultsChanged.connect(picker.syncGifs);
+        backend.stickerResultsChanged.connect(picker.syncGifs);
         picker.syncGifs();
     }
 
@@ -227,6 +242,28 @@ Container {
         }
 
         Container {
+            layoutProperties: StackLayoutProperties { spaceQuota: 1.4 }
+            preferredHeight: ui.du(5.4)
+            background: picker.activeCat === 6 ? Color.create(backend.surfaceBg) : Color.Transparent
+            layout: DockLayout {}
+            gestureHandlers: [
+                TapHandler {
+                    onTapped: { picker.selectStickerTab(); }
+                }
+            ]
+            Label {
+                text: backend.i18n.stickersTab
+                horizontalAlignment: HorizontalAlignment.Center
+                verticalAlignment: VerticalAlignment.Center
+                textStyle {
+                    fontSize: FontSize.XXSmall
+                    fontWeight: FontWeight.Bold
+                    color: Color.create(picker.activeCat === 6 ? "#0084FF" : backend.secondaryText)
+                }
+            }
+        }
+
+        Container {
             preferredWidth: ui.du(7.2)
             preferredHeight: ui.du(5.4)
             layout: DockLayout {}
@@ -256,21 +293,21 @@ Container {
 
     ListView {
         id: emojiGrid
-        visible: picker.activeCat !== 5
-        scrollRole: (picker.visible && picker.activeCat !== 5) ? ScrollRole.Main : ScrollRole.None
+        visible: picker.activeCat < 5
+        scrollRole: (picker.visible && picker.activeCat < 5) ? ScrollRole.Main : ScrollRole.None
         horizontalAlignment: HorizontalAlignment.Fill
         layoutProperties: StackLayoutProperties {
             spaceQuota: 1
         }
-        leftPadding: ui.du(0.8)
-        rightPadding: ui.du(0.8)
-        topPadding: ui.du(0.6)
-        bottomPadding: ui.du(0.6)
+        leftPadding: ui.du(0.4)
+        rightPadding: ui.du(0.4)
+        topPadding: ui.du(0.4)
+        bottomPadding: ui.du(0.4)
         layout: GridListLayout {
-            columnCount: 7
+            columnCount: 9
             cellAspectRatio: 1.0
-            horizontalCellSpacing: ui.du(0.4)
-            verticalCellSpacing: ui.du(0.4)
+            horizontalCellSpacing: ui.du(0.2)
+            verticalCellSpacing: ui.du(0.2)
         }
         dataModel: ArrayDataModel {
             id: emojiModel
@@ -286,8 +323,8 @@ Container {
                         imageSource: ListItemData.hex ? ("asset:///emoji/" + ListItemData.hex + ".png") : ""
                         loadEffect: ImageViewLoadEffect.None
                         scalingMethod: ScalingMethod.AspectFit
-                        preferredWidth: ui.du(5.4)
-                        preferredHeight: ui.du(5.4)
+                        preferredWidth: ui.du(6.4)
+                        preferredHeight: ui.du(6.4)
                         horizontalAlignment: HorizontalAlignment.Center
                         verticalAlignment: VerticalAlignment.Center
                     }
@@ -303,7 +340,7 @@ Container {
     }
 
     Container {
-        visible: picker.activeCat === 5
+        visible: picker.activeCat === 5 || picker.activeCat === 6
         horizontalAlignment: HorizontalAlignment.Fill
         layoutProperties: StackLayoutProperties {
             spaceQuota: 1
@@ -330,7 +367,11 @@ Container {
                 input {
                     submitKey: SubmitKey.Search
                     onSubmitted: {
-                        backend.searchGifs(gifSearchField.text);
+                        if (picker.activeCat === 6) {
+                            backend.searchStickers(gifSearchField.text);
+                        } else {
+                            backend.searchGifs(gifSearchField.text);
+                        }
                     }
                 }
             }
@@ -340,29 +381,33 @@ Container {
                 appearance: ControlAppearance.Primary
                 focusPolicy: FocusPolicy.None
                 onClicked: {
-                    backend.searchGifs(gifSearchField.text);
+                    if (picker.activeCat === 6) {
+                        backend.searchStickers(gifSearchField.text);
+                    } else {
+                        backend.searchGifs(gifSearchField.text);
+                    }
                 }
             }
         }
 
         Label {
-            visible: backend.gifLoading || backend.gifError.length > 0
+            visible: (picker.activeCat === 6) ? (backend.stickerLoading || backend.stickerError.length > 0) : (backend.gifLoading || backend.gifError.length > 0)
             horizontalAlignment: HorizontalAlignment.Center
             leftMargin: ui.du(1.2)
             rightMargin: ui.du(1.2)
             topMargin: ui.du(0.4)
             bottomMargin: ui.du(0.4)
             multiline: true
-            text: backend.gifLoading ? backend.i18n.loading : backend.gifError
+            text: (picker.activeCat === 6) ? (backend.stickerLoading ? backend.i18n.loading : backend.stickerError) : (backend.gifLoading ? backend.i18n.loading : backend.gifError)
             textStyle {
                 fontSize: FontSize.XSmall
-                color: Color.create(backend.gifError.length > 0 ? "#EF4444" : backend.secondaryText)
+                color: Color.create(((picker.activeCat === 6 ? backend.stickerError.length : backend.gifError.length) > 0) ? "#EF4444" : backend.secondaryText)
             }
         }
 
         ListView {
             id: gifGrid
-            scrollRole: (picker.visible && picker.activeCat === 5) ? ScrollRole.Main : ScrollRole.None
+            scrollRole: (picker.visible && (picker.activeCat === 5 || picker.activeCat === 6)) ? ScrollRole.Main : ScrollRole.None
             horizontalAlignment: HorizontalAlignment.Fill
             layoutProperties: StackLayoutProperties {
                 spaceQuota: 1

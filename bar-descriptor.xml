@@ -3,7 +3,7 @@
     <!-- Do NOT change the app ID or Hub invoke target IDs; changing them creates permanent ghost Hub accounts on BB10. -->
     <id>com.NhatLee.MessengerX</id>
     <name>MessengerX</name>
-    <versionNumber>0.1.3</versionNumber>
+    <versionNumber>0.1.4</versionNumber>
     <buildId>1</buildId>
     <description>Native BlackBerry 10 Messenger client powered by Go messagix daemon.</description>
     <author>MessengerX</author>
@@ -29,6 +29,14 @@
         <asset path="build/m10-install-patcher" type="Qnx/Elf">m10-install-patcher</asset>
         <asset path="lib/libq10dsp.so" type="Qnx/Elf">lib/libq10dsp.so</asset>
         <asset path="lib/libq10video.so" type="Qnx/Elf">lib/libq10video.so</asset>
+    </configuration>
+
+    <configuration name="Simulator-Debug">
+        <platformArchitecture>x86</platformArchitecture>
+        <asset entryPointId="Messenger10" path="build/app-ui-x86/app/libmessenger10.so" entry="true" type="Qnx/Elf">libmessenger10.so</asset>
+        <asset entryPointId="Messenger10Headless" path="build/headless-x86/app/Messenger10Headless" type="Qnx/Elf">Messenger10Headless</asset>
+        <asset path="build/messenger-daemon-qnx-x86" type="Qnx/Elf">messenger-daemon</asset>
+        <asset path="build/m10-install-patcher-x86" type="Qnx/Elf">m10-install-patcher</asset>
     </configuration>
 
     <entryPoint id="Messenger10">

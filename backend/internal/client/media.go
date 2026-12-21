@@ -38,7 +38,16 @@ const (
 	maxMediaUploadSize   = 25 << 20 // 25 MiB
 )
 
-var mediaHTTP = &http.Client{Timeout: mediaDownloadTimeout}
+var mediaHTTP = &http.Client{
+	Timeout: mediaDownloadTimeout,
+	Transport: &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 12,
+		MaxConnsPerHost:     12,
+		IdleConnTimeout:     60 * time.Second,
+		ForceAttemptHTTP2:   true,
+	},
+}
 
 func mediaHashKey(key string) string {
 	sum := sha256.Sum256([]byte(key))
@@ -60,7 +69,7 @@ func findCachedMedia(mediaDir, key string) string {
 		return ""
 	}
 	base := mediaFileBase(key)
-	for _, ext := range []string{".jpg", ".png", ".gif"} {
+	for _, ext := range []string{".png", ".jpg", ".gif"} {
 		p := filepath.Join(mediaDir, base+ext)
 		if info, err := os.Stat(p); err == nil && info.Size() > 0 {
 			return p
@@ -143,7 +152,21 @@ func extForFile(fileName, mimeType string, data []byte) string {
 	case "image/webp":
 		return ".webp"
 	}
-	if baseMime != "" {
+	if len(data) >= 4 {
+		if bytes.HasPrefix(data, []byte("OggS")) {
+			return ".ogg"
+		}
+		if len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WAVE")) {
+			return ".wav"
+		}
+		if len(data) >= 12 && bytes.Equal(data[4:8], []byte("ftyp")) {
+			return ".m4a"
+		}
+		if bytes.HasPrefix(data, []byte("ID3")) || (data[0] == 0xFF && (data[1]&0xE0) == 0xE0) {
+			return ".mp3"
+		}
+	}
+	if baseMime != "" && baseMime != "application/octet-stream" {
 		if exts, err := mime.ExtensionsByType(baseMime); err == nil && len(exts) > 0 {
 			return exts[0]
 		}
@@ -184,33 +207,68 @@ func writeMediaAtomic(mediaDir, finalName string, data []byte) (string, error) {
 	return finalPath, nil
 }
 
+func imageHasAlpha(img image.Image) bool {
+	if op, ok := img.(interface{ Opaque() bool }); ok {
+		return !op.Opaque()
+	}
+	return true
+}
+
 func saveMediaBytes(mediaDir, key, mimeType string, data []byte) (string, error) {
 	if mediaDir == "" || key == "" || len(data) == 0 {
 		return "", errors.New("empty media payload")
 	}
+	sniffed := strings.ToLower(http.DetectContentType(data))
 	if mimeType == "" {
-		mimeType = http.DetectContentType(data)
+		mimeType = sniffed
 	}
 	mimeLower := strings.ToLower(mimeType)
 
-	// BB10 Qt 4.8 ImageView cannot decode WebP, so transcode WebP images to JPEG.
+	// BB10 Qt 4.8 ImageView cannot decode WebP: transcode alpha WebP (e.g. stickers) to PNG
+	// to avoid turning transparent backgrounds black, and opaque WebP to compact JPEG.
+	// Prioritize sniffed content type over caller mimeType hint (e.g. WebP served under image/gif).
 	ext := ".jpg"
 	switch {
-	case strings.Contains(mimeLower, "webp") || strings.Contains(http.DetectContentType(data), "webp"):
+	case strings.Contains(sniffed, "webp"):
 		img, err := webp.Decode(bytes.NewReader(data))
 		if err != nil {
 			return "", fmt.Errorf("decode webp: %w", err)
 		}
 		var out bytes.Buffer
-		if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 85}); err != nil {
-			return "", fmt.Errorf("encode webp to jpeg: %w", err)
+		if imageHasAlpha(img) {
+			if err := png.Encode(&out, img); err != nil {
+				return "", fmt.Errorf("encode webp to png: %w", err)
+			}
+			ext = ".png"
+		} else {
+			if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 85}); err != nil {
+				return "", fmt.Errorf("encode webp to jpeg: %w", err)
+			}
+			ext = ".jpg"
 		}
 		data = out.Bytes()
-		ext = ".jpg"
-	case strings.Contains(mimeLower, "png"):
-		ext = ".png"
-	case strings.Contains(mimeLower, "gif"):
+	case strings.Contains(sniffed, "gif") || strings.Contains(mimeLower, "gif") && !strings.Contains(mimeLower, "webp"):
 		ext = ".gif"
+	case strings.Contains(mimeLower, "webp"):
+		img, err := webp.Decode(bytes.NewReader(data))
+		if err != nil {
+			return "", fmt.Errorf("decode webp: %w", err)
+		}
+		var out bytes.Buffer
+		if imageHasAlpha(img) {
+			if err := png.Encode(&out, img); err != nil {
+				return "", fmt.Errorf("encode webp to png: %w", err)
+			}
+			ext = ".png"
+		} else {
+			if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 85}); err != nil {
+				return "", fmt.Errorf("encode webp to jpeg: %w", err)
+			}
+			ext = ".jpg"
+		}
+		data = out.Bytes()
+	case strings.Contains(sniffed, "png") || strings.Contains(mimeLower, "png"):
+		ext = ".png"
 	}
 	return writeMediaAtomic(mediaDir, mediaFileBase(key)+ext, data)
 }
@@ -490,6 +548,31 @@ func blendOver(dst *image.NRGBA, x, y int, c color.NRGBA, cov float64) {
 	})
 }
 
+func pixelNRGBA(src image.Image, x, y int) color.NRGBA {
+	switch im := src.(type) {
+	case *image.NRGBA:
+		return im.NRGBAAt(x, y)
+	case *image.RGBA:
+		c := im.RGBAAt(x, y)
+		if c.A == 0 || c.A == 255 {
+			return color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+		}
+		return color.NRGBA{
+			R: uint8(uint32(c.R) * 255 / uint32(c.A)),
+			G: uint8(uint32(c.G) * 255 / uint32(c.A)),
+			B: uint8(uint32(c.B) * 255 / uint32(c.A)),
+			A: c.A,
+		}
+	case *image.YCbCr:
+		yi := im.YOffset(x, y)
+		ci := im.COffset(x, y)
+		r, g, b := color.YCbCrToRGB(im.Y[yi], im.Cb[ci], im.Cr[ci])
+		return color.NRGBA{R: r, G: g, B: b, A: 255}
+	default:
+		return color.NRGBAModel.Convert(src.At(x, y)).(color.NRGBA)
+	}
+}
+
 func sampleSquareImage(src image.Image, u, v float64) color.NRGBA {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
@@ -516,10 +599,10 @@ func sampleSquareImage(src image.Image, u, v float64) color.NRGBA {
 	}
 	fx := sx - float64(x0)
 	fy := sy - float64(y0)
-	c00 := color.NRGBAModel.Convert(src.At(x0, y0)).(color.NRGBA)
-	c10 := color.NRGBAModel.Convert(src.At(x1, y0)).(color.NRGBA)
-	c01 := color.NRGBAModel.Convert(src.At(x0, y1)).(color.NRGBA)
-	c11 := color.NRGBAModel.Convert(src.At(x1, y1)).(color.NRGBA)
+	c00 := pixelNRGBA(src, x0, y0)
+	c10 := pixelNRGBA(src, x1, y0)
+	c01 := pixelNRGBA(src, x0, y1)
+	c11 := pixelNRGBA(src, x1, y1)
 	lerp := func(a, b, t float64) float64 { return a + (b-a)*t }
 	ch := func(v00, v10, v01, v11 uint8) uint8 {
 		top := lerp(float64(v00), float64(v10), fx)
@@ -597,7 +680,8 @@ func buildCircleAvatarPNG(raw []byte) ([]byte, error) {
 	dst := image.NewNRGBA(image.Rect(0, 0, 96, 96))
 	drawCircleAvatar(dst, img, 48, 48, 46.5)
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, dst); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, dst); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -618,7 +702,8 @@ func buildGroupCollagePNG(path1, path2 string) ([]byte, error) {
 	punchCircleCutout(dst, 33, 63, 30.5)
 	drawCircleAvatar(dst, img2, 33, 63, 27)
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, dst); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, dst); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -798,8 +883,12 @@ func isBlockedOutgoingPath(filePath, blockedDataDir string) bool {
 		return false
 	}
 	target := resolvePathForCheck(cleaned)
-	if blockedDataDir != "" && pathWithinDir(target, resolvePathForCheck(blockedDataDir)) {
-		return true
+	if blockedDataDir != "" {
+		resolvedStore := resolvePathForCheck(blockedDataDir)
+		resolvedMedia := resolvePathForCheck(filepath.Join(blockedDataDir, "media"))
+		if pathWithinDir(target, resolvedStore) && !pathWithinDir(target, resolvedMedia) {
+			return true
+		}
 	}
 	for _, sysDir := range []string{"/etc", "/proc", "/dev", "/var/rootdata"} {
 		if pathWithinDir(target, resolvePathForCheck(sysDir)) {
@@ -851,6 +940,9 @@ func readOutgoingMedia(filePath string) (*outgoingMediaData, error) {
 	} else if mimeType == "application/ogg" {
 		mimeType = "audio/ogg"
 	}
+	if mimeType == "image/png" {
+		data = trimPNGTrailing(data)
+	}
 	isImage := strings.HasPrefix(mimeType, "image/")
 	isVideo := strings.HasPrefix(mimeType, "video/")
 	var w, h uint32
@@ -869,6 +961,30 @@ func readOutgoingMedia(filePath string) (*outgoingMediaData, error) {
 		width:    w,
 		height:   h,
 	}, nil
+}
+
+func trimPNGTrailing(data []byte) []byte {
+	const pngSig = "\x89PNG\r\n\x1a\n"
+	if len(data) < 20 || string(data[:8]) != pngSig {
+		return data
+	}
+	pos := 8
+	for pos+12 <= len(data) {
+		chunkLen := uint32(data[pos])<<24 | uint32(data[pos+1])<<16 | uint32(data[pos+2])<<8 | uint32(data[pos+3])
+		if chunkLen > uint32(len(data)-pos-12) {
+			return data
+		}
+		chunkType := string(data[pos+4 : pos+8])
+		next := pos + 12 + int(chunkLen)
+		if chunkType == "IEND" {
+			if next < len(data) {
+				return data[:next]
+			}
+			return data
+		}
+		pos = next
+	}
+	return data
 }
 
 func compressOutgoingImage(media *outgoingMediaData) {
@@ -940,6 +1056,17 @@ func clampThumb400(w, h uint32) (uint32, uint32) {
 }
 
 func wrapOutgoingE2EEMedia(media *outgoingMediaData, up whatsmeow.UploadResponse) (waConsumerApplication.ConsumerApplication_Content_Content, error) {
+	return wrapOutgoingE2EEMediaWithCaption(media, up, "")
+}
+
+func captionTextProto(caption string) *waCommon.MessageText {
+	if strings.TrimSpace(caption) == "" {
+		return &waCommon.MessageText{}
+	}
+	return &waCommon.MessageText{Text: proto.String(caption)}
+}
+
+func wrapOutgoingE2EEMediaWithCaption(media *outgoingMediaData, up whatsmeow.UploadResponse, caption string) (waConsumerApplication.ConsumerApplication_Content_Content, error) {
 	tw, th := clampThumb400(media.width, media.height)
 	anc := &waMediaTransport.WAMediaTransport_Ancillary{
 		FileLength: proto.Uint64(uint64(len(media.data))),
@@ -971,7 +1098,7 @@ func wrapOutgoingE2EEMedia(media *outgoingMediaData, up whatsmeow.UploadResponse
 			w, h = tw, th
 		}
 		imgMsg := &waConsumerApplication.ConsumerApplication_ImageMessage{
-			Caption: &waCommon.MessageText{},
+			Caption: captionTextProto(caption),
 		}
 		if err := imgMsg.Set(&waMediaTransport.ImageTransport{
 			Integral: &waMediaTransport.ImageTransport_Integral{Transport: transport},
@@ -987,10 +1114,10 @@ func wrapOutgoingE2EEMedia(media *outgoingMediaData, up whatsmeow.UploadResponse
 	if media.isVideo || strings.EqualFold(media.mimeType, "image/gif") {
 		isGif := strings.EqualFold(media.mimeType, "image/gif")
 		vidMsg := &waConsumerApplication.ConsumerApplication_VideoMessage{
-			Caption: &waCommon.MessageText{},
+			Caption: captionTextProto(caption),
 		}
 		vidAnc := &waMediaTransport.VideoTransport_Ancillary{
-			Caption: &waCommon.MessageText{},
+			Caption: captionTextProto(caption),
 		}
 		if isGif {
 			vidAnc.GifPlayback = proto.Bool(true)

@@ -388,6 +388,7 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 	if desc := pc.LocalDescription(); desc != nil && desc.SDP != "" {
 		localSDP = desc.SDP
 	}
+	localSDP = m.injectLocalDtlsAuth(localSDP)
 
 	txID := nextRTCTxID()
 	ch := make(chan *RTCMessage, 1)
@@ -499,9 +500,6 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 		info.State = "calling"
 	} else {
 		info.State = "connected"
-		if active.connectedAt.IsZero() {
-			active.connectedAt = time.Now()
-		}
 	}
 
 	m.mu.Lock()
@@ -513,6 +511,9 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 			go m.sendRPSignalingPayload(stream, hPayload, "HangupRequest(canceled)")
 		}
 		return nil, errors.New("call was canceled")
+	}
+	if !outgoing && active.connectedAt.IsZero() {
+		active.connectedAt = time.Now()
 	}
 	active.pc = pc
 	active.audioTrack = audioTrack
@@ -597,7 +598,17 @@ func (m *Manager) HangupCall(ctx context.Context) error {
 	stream := m.rtcStream
 	sessionID := m.rtcSessionID
 	userID := m.userID
+	var (
+		pc       *webrtc.PeerConnection
+		seq      int64
+		confName string
+		srvInfo  string
+	)
 	if active != nil {
+		pc = active.pc
+		seq = active.seq
+		confName = active.info.ConferenceName
+		srvInfo = active.info.ServerInfoData
 		m.recordCompletedCallLocked(active)
 		ended := active.info
 		ended.State = "ended"
@@ -609,22 +620,22 @@ func (m *Manager) HangupCall(ctx context.Context) error {
 		return nil
 	}
 	active.closeDone()
-	if active.pc != nil {
-		_ = active.pc.Close()
+	if pc != nil {
+		_ = pc.Close()
 	}
-	if stream != nil && active.info.ConferenceName != "" {
+	if stream != nil && confName != "" {
 		txID := nextRTCTxID()
 		selfUserID := ""
 		if userID > 0 {
 			selfUserID = strconv.FormatInt(userID, 10)
 		}
 		payload := EncodeHangupRequest(
-			active.info.ConferenceName,
-			active.info.ServerInfoData,
+			confName,
+			srvInfo,
 			txID,
 			sessionID,
 			selfUserID,
-			active.seq+1,
+			seq+1,
 			1,
 		)
 		sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1940,10 +1951,7 @@ func (m *Manager) probeVideoTrack(active *activeCallState, track *webrtc.TrackRe
 	var loggedSPS bool
 	var loggedIDR bool
 	var lastMissPLI time.Time
-	var curTS uint32
-	var hasCurTS bool
-	var framePkts [][]byte
-	var frameBytes int
+	jitter := newVideoJitter()
 
 	for {
 		pkt, _, readErr := track.ReadRTP()
@@ -1953,111 +1961,110 @@ func (m *Manager) probeVideoTrack(active *activeCallState, track *webrtc.TrackRe
 			}
 			return
 		}
-
-		if hasCurTS && pkt.Timestamp != curTS {
-			framePkts = nil
-			frameBytes = 0
-		}
-		curTS = pkt.Timestamp
-		hasCurTS = true
-		if len(pkt.Payload) > 0 && len(framePkts) < maxFramePkts && frameBytes+len(pkt.Payload) <= maxFrameBuf {
-			cp := make([]byte, len(pkt.Payload))
-			copy(cp, pkt.Payload)
-			framePkts = append(framePkts, cp)
-			frameBytes += len(cp)
-		}
-
-		if !pkt.Marker {
+		if len(pkt.Payload) == 0 || len(pkt.Payload) > maxFrameBuf {
 			continue
 		}
-
-		frameCount++
-		nals := extractH264NALs(framePkts)
-		var au bytes.Buffer
-		var preNALs [][]byte
-		hasSPS := false
-		hasPPS := false
-		hasIDR := false
-		for _, nal := range nals {
-			decNal, decMode, ok := decryptMetaVideoNAL(sframe, nal, preNALs)
-			if !ok || len(decNal) == 0 {
-				missCount++
-				if time.Since(lastMissPLI) >= 1500*time.Millisecond {
-					lastMissPLI = time.Now()
-					sendPLI()
-				}
-				if missCount <= 5 {
-					m.logger.Warn().
-						Uint64("frame", frameCount).
-						Uint8("nal_hdr", nal[0]).
-						Int("len", len(nal)).
-						Int("pre_nals", len(preNALs)).
-						Str("hex_prefix", sliceHex(nal, 16, false)).
-						Str("hex_suffix", sliceHex(nal, 16, true)).
-						Msg("WebRTC video NAL SFrame decrypt failed")
-				}
-				continue
-			}
-			nt := decNal[0] & 0x1f
-			if nt == 7 {
-				hasSPS = true
-				preNALs = append(preNALs, decNal)
-			} else if nt == 8 {
-				hasPPS = true
-				preNALs = append(preNALs, decNal)
-			} else if nt == 6 {
-				preNALs = append(preNALs, decNal)
-			} else if nt == 5 {
-				hasIDR = true
-				if decMode != "" && !loggedIDR {
-					m.logger.Info().Str("idr_mode", decMode).Int("pre_nals", len(preNALs)).Int("len", len(decNal)).Msg("WebRTC video IDR SFrame OK")
-				}
-			}
-			au.Write([]byte{0x00, 0x00, 0x00, 0x01})
-			au.Write(decNal)
+		cp := make([]byte, len(pkt.Payload))
+		copy(cp, pkt.Payload)
+		frames, wantKey := jitter.push(rxPkt{
+			seq:     pkt.SequenceNumber,
+			ts:      pkt.Timestamp,
+			marker:  pkt.Marker,
+			payload: cp,
+		}, time.Now())
+		if wantKey && time.Since(lastMissPLI) >= 800*time.Millisecond {
+			lastMissPLI = time.Now()
+			sendPLI()
 		}
-		if au.Len() > 0 {
-			okCount++
-			if (hasSPS && !loggedSPS) || (hasIDR && !loggedIDR) || okCount == 1 || (okCount%100) == 0 {
-				if hasSPS {
-					loggedSPS = true
-				}
-				if hasIDR {
-					loggedIDR = true
-				}
-				m.logger.Info().
-					Uint64("ok", okCount).
-					Uint64("miss", missCount).
-					Int("nals", len(nals)).
-					Int("au_len", au.Len()).
-					Bool("sps", hasSPS).
-					Bool("pps", hasPPS).
-					Bool("idr", hasIDR).
-					Msg("WebRTC video Annex-B frame")
+		for _, jf := range frames {
+			frameCount++
+			pkts := jf.pkts
+			if len(pkts) > maxFramePkts {
+				pkts = pkts[:maxFramePkts]
 			}
-			if active != nil && active.videoRxCh != nil {
-				out := make([]byte, au.Len())
-				copy(out, au.Bytes())
-				select {
-				case active.videoRxCh <- out:
-				default:
-					select {
-					case <-active.videoRxCh:
-					default:
+			nals := extractH264NALs(pkts)
+			var au bytes.Buffer
+			var preNALs [][]byte
+			hasSPS := false
+			hasPPS := false
+			hasIDR := false
+			for _, nal := range nals {
+				decNal, decMode, ok := decryptMetaVideoNAL(sframe, nal, preNALs)
+				if !ok || len(decNal) == 0 {
+					missCount++
+					if time.Since(lastMissPLI) >= 800*time.Millisecond {
+						lastMissPLI = time.Now()
+						sendPLI()
 					}
+					if missCount <= 5 {
+						m.logger.Warn().
+							Uint64("frame", frameCount).
+							Uint8("nal_hdr", nal[0]).
+							Int("len", len(nal)).
+							Int("pre_nals", len(preNALs)).
+							Str("hex_prefix", sliceHex(nal, 16, false)).
+							Str("hex_suffix", sliceHex(nal, 16, true)).
+							Msg("WebRTC video NAL SFrame decrypt failed")
+					}
+					continue
+				}
+				nt := decNal[0] & 0x1f
+				if nt == 7 {
+					hasSPS = true
+					preNALs = append(preNALs, decNal)
+				} else if nt == 8 {
+					hasPPS = true
+					preNALs = append(preNALs, decNal)
+				} else if nt == 6 {
+					preNALs = append(preNALs, decNal)
+				} else if nt == 5 {
+					hasIDR = true
+					if decMode != "" && !loggedIDR {
+						m.logger.Info().Str("idr_mode", decMode).Int("pre_nals", len(preNALs)).Int("len", len(decNal)).Msg("WebRTC video IDR SFrame OK")
+					}
+				}
+				au.Write([]byte{0x00, 0x00, 0x00, 0x01})
+				au.Write(decNal)
+			}
+			if au.Len() > 0 {
+				okCount++
+				if (hasSPS && !loggedSPS) || (hasIDR && !loggedIDR) || okCount == 1 || (okCount%100) == 0 {
+					if hasSPS {
+						loggedSPS = true
+					}
+					if hasIDR {
+						loggedIDR = true
+					}
+					m.logger.Info().
+						Uint64("ok", okCount).
+						Uint64("miss", missCount).
+						Int("nals", len(nals)).
+						Int("au_len", au.Len()).
+						Bool("sps", hasSPS).
+						Bool("pps", hasPPS).
+						Bool("idr", hasIDR).
+						Msg("WebRTC video Annex-B frame")
+				}
+				if active != nil && active.videoRxCh != nil {
+					out := make([]byte, au.Len())
+					copy(out, au.Bytes())
 					select {
 					case active.videoRxCh <- out:
 					default:
+						select {
+						case <-active.videoRxCh:
+						default:
+						}
+						select {
+						case active.videoRxCh <- out:
+						default:
+						}
 					}
 				}
+			} else if frameCount <= 3 {
+				sendPLI()
 			}
-		} else if frameCount <= 3 {
-			sendPLI()
 		}
-
-		framePkts = nil
-		frameBytes = 0
-		hasCurTS = false
 	}
 }
 

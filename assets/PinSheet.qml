@@ -12,6 +12,7 @@ Sheet {
     }
 
     onClosed: {
+        backend.pinSucceeded.disconnect(pinSheet.onPinDone);
         pinSheet.destroy();
     }
 

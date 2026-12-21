@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QTextCodec>
 
 #include <cstring>
 #include <fcntl.h>
@@ -96,6 +97,9 @@ Q_DECL_EXPORT int main(int argc, char **argv)
 {
     ::signal(SIGPIPE, SIG_IGN);
     qInstallMsgHandler(headlessMessageHandler);
+
+    QTextCodec::setCodecForCStrings(QTextCodec::codecForName("UTF-8"));
+    QTextCodec::setCodecForTr(QTextCodec::codecForName("UTF-8"));
 
     if (!acquireSingleInstanceLock()) {
         qDebug() << "Another Messenger10Headless instance is already running; exiting";

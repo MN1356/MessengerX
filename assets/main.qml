@@ -7,21 +7,12 @@ NavigationPane {
 
     Menu.definition: MenuDefinition {
         helpAction: HelpActionItem {
-            title: backend.i18n.info
+            title: backend.i18n.about
             imageSource: "asset:///icons/ic_info.png"
             onTriggered: {
                 rootPage.openInfo();
             }
         }
-        actions: [
-            ActionItem {
-                title: backend.i18n.logs
-                imageSource: "asset:///icons/ic_logs.png"
-                onTriggered: {
-                    rootPage.openLogs();
-                }
-            }
-        ]
         settingsAction: SettingsActionItem {
             title: backend.i18n.settings
             imageSource: "asset:///icons/ic_settings.png"
@@ -42,8 +33,14 @@ NavigationPane {
     }
 
     onPopTransitionEnded: {
-        if (page.boundThreadId == backend.activeThreadId) {
+        if (page.boundThreadId && page.boundThreadId == backend.activeThreadId) {
             backend.closeThread();
+        }
+        if (page.boundCommunityId && page.boundCommunityId == backend.activeCommunityId) {
+            backend.closeCommunity();
+        }
+        if (page.cleanup) {
+            page.cleanup();
         }
         page.destroy();
     }
@@ -56,6 +53,7 @@ NavigationPane {
         property bool pendingPinAfterLogin: false
         property bool bulkSelectMode: false
         property int bulkSelectedCount: 0
+        property bool bulkHasUnread: false
         property string pendingDeleteThreadId: ""
 
         function showToast(msg) {
@@ -171,18 +169,33 @@ NavigationPane {
             nav.pop();
         }
 
+        function syncBulkSelectionState() {
+            var sel = threadList.selectionList();
+            rootPage.bulkSelectedCount = sel.length;
+            var hasUnread = false;
+            for (var i = 0; i < sel.length; ++i) {
+                var item = threadList.dataModel.data(sel[i]);
+                if (item && !item.is_community_folder && item.unread_count > 0) {
+                    hasUnread = true;
+                    break;
+                }
+            }
+            rootPage.bulkHasUnread = hasUnread;
+        }
+
         function enterBulkSelect(indexPath) {
             rootPage.bulkSelectMode = true;
             threadList.clearSelection();
             if (indexPath && indexPath.length > 0) {
                 threadList.select(indexPath, true);
             }
-            rootPage.bulkSelectedCount = threadList.selectionList().length;
+            rootPage.syncBulkSelectionState();
         }
 
         function exitBulkSelect() {
             threadList.clearSelection();
             rootPage.bulkSelectedCount = 0;
+            rootPage.bulkHasUnread = false;
             rootPage.bulkSelectMode = false;
         }
 
@@ -191,7 +204,7 @@ NavigationPane {
             var ids = [];
             for (var i = 0; i < sel.length; ++i) {
                 var item = threadList.dataModel.data(sel[i]);
-                if (item && item.id) {
+                if (item && item.id && !item.is_community_folder) {
                     ids.push("" + item.id);
                 }
             }
@@ -205,7 +218,7 @@ NavigationPane {
             } else {
                 threadList.selectAll();
             }
-            rootPage.bulkSelectedCount = threadList.selectionList().length;
+            rootPage.syncBulkSelectionState();
         }
 
         function openImageViewer(url) {
@@ -231,6 +244,21 @@ NavigationPane {
             page.backRequested.connect(rootPage.popChat);
             page.openImageRequested.connect(rootPage.openImageViewer);
             nav.push(page);
+        }
+
+        function openSubThread(tid, tname, enc) {
+            if (!tid || tid.length == 0) {
+                return;
+            }
+            backend.openThread(tid, tname, enc);
+            var page = chatPageDef.createObject();
+            page.emojiStyle = nav.emojiStyle;
+            page.boundThreadId = tid;
+            page.backRequested.connect(rootPage.popChat);
+            nav.push(page);
+            if (backend.pendingShareLabel.length > 0) {
+                backend.sendPendingShareToActiveThread();
+            }
         }
 
         function openThreadFromNotification(tid, tname, enc) {
@@ -1002,16 +1030,16 @@ NavigationPane {
                 Container {
                     visible: rootPage.bulkSelectMode
                     horizontalAlignment: HorizontalAlignment.Fill
-                    background: Color.create(backend.surfaceBg)
-                    leftPadding: ui.du(1.4)
-                    rightPadding: ui.du(1.4)
-                    topPadding: ui.du(0.8)
-                    bottomPadding: ui.du(0.8)
+                    background: Color.create(backend.pageBg)
                     layout: StackLayout {
                         orientation: LayoutOrientation.TopToBottom
                     }
                     Container {
                         horizontalAlignment: HorizontalAlignment.Fill
+                        leftPadding: ui.du(1.4)
+                        rightPadding: ui.du(1.4)
+                        topPadding: ui.du(0.75)
+                        bottomPadding: ui.du(0.75)
                         layout: StackLayout {
                             orientation: LayoutOrientation.LeftToRight
                         }
@@ -1020,60 +1048,134 @@ NavigationPane {
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
-                            text: rootPage.bulkSelectedCount + " " + backend.i18n.selectedCount
+                            text: "" + rootPage.bulkSelectedCount
+                            topMargin: 0
+                            bottomMargin: 0
                             textStyle {
                                 fontSize: FontSize.Small
                                 fontWeight: FontWeight.Bold
                                 color: Color.create("#0084FF")
                             }
                         }
-                        Button {
+                        Container {
                             rightMargin: ui.du(0.6)
-                            text: backend.i18n.selectAll
-                            focusPolicy: FocusPolicy.None
-                            onClicked: {
-                                rootPage.toggleSelectAllThreads();
+                            leftPadding: ui.du(1.0)
+                            rightPadding: ui.du(1.0)
+                            topPadding: ui.du(0.5)
+                            bottomPadding: ui.du(0.5)
+                            verticalAlignment: VerticalAlignment.Center
+                            background: Color.create(backend.surfaceBg)
+                            opacity: rootPage.bulkSelectedCount > 0 ? 1.0 : 0.4
+                            gestureHandlers: [
+                                TapHandler {
+                                    onTapped: {
+                                        if (rootPage.bulkSelectedCount > 0) {
+                                            backend.bulkArchiveThreads(rootPage.selectedThreadIds(), !backend.showArchived);
+                                            rootPage.exitBulkSelect();
+                                        }
+                                    }
+                                }
+                            ]
+                            Label {
+                                text: backend.showArchived ? backend.i18n.unarchive : backend.i18n.archive
+                                topMargin: 0
+                                bottomMargin: 0
+                                textStyle {
+                                    fontSize: FontSize.XXSmall
+                                    color: Color.create(backend.primaryText)
+                                }
                             }
                         }
-                        Button {
-                            text: backend.i18n.cancel
-                            focusPolicy: FocusPolicy.None
-                            onClicked: {
-                                rootPage.exitBulkSelect();
+                        Container {
+                            rightMargin: ui.du(0.6)
+                            leftPadding: ui.du(1.0)
+                            rightPadding: ui.du(1.0)
+                            topPadding: ui.du(0.5)
+                            bottomPadding: ui.du(0.5)
+                            verticalAlignment: VerticalAlignment.Center
+                            background: Color.create("#0084FF")
+                            opacity: rootPage.bulkSelectedCount > 0 ? 1.0 : 0.4
+                            gestureHandlers: [
+                                TapHandler {
+                                    onTapped: {
+                                        if (rootPage.bulkSelectedCount > 0) {
+                                            var ids = rootPage.selectedThreadIds();
+                                            if (rootPage.bulkHasUnread) {
+                                                backend.bulkMarkReadThreads(ids);
+                                            } else {
+                                                for (var i = 0; i < ids.length; ++i) {
+                                                    backend.markThreadUnread(ids[i]);
+                                                }
+                                            }
+                                            rootPage.exitBulkSelect();
+                                        }
+                                    }
+                                }
+                            ]
+                            Label {
+                                text: (rootPage.bulkSelectedCount == 0 || rootPage.bulkHasUnread) ? backend.i18n.markRead : backend.i18n.markUnread
+                                topMargin: 0
+                                bottomMargin: 0
+                                textStyle {
+                                    fontSize: FontSize.XXSmall
+                                    fontWeight: FontWeight.Bold
+                                    color: Color.White
+                                }
+                            }
+                        }
+                        Container {
+                            rightMargin: ui.du(0.3)
+                            leftPadding: ui.du(0.7)
+                            rightPadding: ui.du(0.7)
+                            topPadding: ui.du(0.5)
+                            bottomPadding: ui.du(0.5)
+                            verticalAlignment: VerticalAlignment.Center
+                            gestureHandlers: [
+                                TapHandler {
+                                    onTapped: {
+                                        rootPage.toggleSelectAllThreads();
+                                    }
+                                }
+                            ]
+                            Label {
+                                text: backend.i18n.selectAll
+                                topMargin: 0
+                                bottomMargin: 0
+                                textStyle {
+                                    fontSize: FontSize.XXSmall
+                                    fontWeight: FontWeight.Bold
+                                    color: Color.create("#0084FF")
+                                }
+                            }
+                        }
+                        Container {
+                            leftPadding: ui.du(0.6)
+                            rightPadding: ui.du(0.6)
+                            topPadding: ui.du(0.5)
+                            bottomPadding: ui.du(0.5)
+                            verticalAlignment: VerticalAlignment.Center
+                            gestureHandlers: [
+                                TapHandler {
+                                    onTapped: {
+                                        rootPage.exitBulkSelect();
+                                    }
+                                }
+                            ]
+                            Label {
+                                text: backend.i18n.cancel
+                                topMargin: 0
+                                bottomMargin: 0
+                                textStyle {
+                                    fontSize: FontSize.XXSmall
+                                    color: Color.create(backend.secondaryText)
+                                }
                             }
                         }
                     }
                     Container {
-                        topPadding: ui.du(0.6)
                         horizontalAlignment: HorizontalAlignment.Fill
-                        layout: StackLayout {
-                            orientation: LayoutOrientation.LeftToRight
-                        }
-                        Button {
-                            rightMargin: ui.du(0.8)
-                            layoutProperties: StackLayoutProperties {
-                                spaceQuota: 1
-                            }
-                            text: backend.showArchived ? backend.i18n.unarchive : backend.i18n.archive
-                            enabled: rootPage.bulkSelectedCount > 0
-                            focusPolicy: FocusPolicy.None
-                            onClicked: {
-                                backend.bulkArchiveThreads(rootPage.selectedThreadIds(), !backend.showArchived);
-                                rootPage.exitBulkSelect();
-                            }
-                        }
-                        Button {
-                            layoutProperties: StackLayoutProperties {
-                                spaceQuota: 1
-                            }
-                            text: backend.i18n.markRead
-                            enabled: rootPage.bulkSelectedCount > 0
-                            focusPolicy: FocusPolicy.None
-                            onClicked: {
-                                backend.bulkMarkReadThreads(rootPage.selectedThreadIds());
-                                rootPage.exitBulkSelect();
-                            }
-                        }
+                        preferredHeight: ui.px(1)
+                        background: Color.create(backend.dividerColor)
                     }
                 }
 
@@ -1100,8 +1202,12 @@ NavigationPane {
                         backend.acceptMessageRequest(tid);
                     }
 
-                    function markUnread(tid) {
-                        backend.markThreadUnread(tid);
+                    function toggleReadState(tid, isUnread) {
+                        if (isUnread) {
+                            backend.bulkMarkReadThreads([tid]);
+                        } else {
+                            backend.markThreadUnread(tid);
+                        }
                     }
 
                     function confirmDeleteThread(tid, tname) {
@@ -1115,7 +1221,7 @@ NavigationPane {
                     }
 
                     onSelectionChanged: {
-                        rootPage.bulkSelectedCount = threadList.selectionList().length;
+                        rootPage.syncBulkSelectionState();
                     }
 
                     onTouch: {
@@ -1141,21 +1247,24 @@ NavigationPane {
                                         actions: [
                                             ActionItem {
                                                 title: backend.i18n.selectItems
-                                                imageSource: "asset:///icons/ic_copy.png"
+                                                imageSource: "asset:///icons/ic_select.png"
+                                                enabled: !ListItemData.is_community_folder
                                                 onTriggered: {
                                                     threadRow.ListItem.view.startBulkSelect(threadRow.ListItem.indexPath);
                                                 }
                                             },
                                             ActionItem {
                                                 title: ListItemData.pinned ? backend.i18n.unpin : backend.i18n.pin
-                                                imageSource: "asset:///icons/ic_info.png"
+                                                imageSource: "asset:///icons/ic_pin.png"
+                                                enabled: !ListItemData.is_community_folder
                                                 onTriggered: {
                                                     threadRow.ListItem.view.togglePin(ListItemData.id);
                                                 }
                                             },
                                             ActionItem {
                                                 title: ListItemData.archived ? backend.i18n.unarchive : backend.i18n.archive
-                                                imageSource: "asset:///icons/ic_history.png"
+                                                imageSource: "asset:///icons/ic_archive.png"
+                                                enabled: !ListItemData.is_community_folder
                                                 onTriggered: {
                                                     threadRow.ListItem.view.toggleArchive(ListItemData.id);
                                                 }
@@ -1163,21 +1272,23 @@ NavigationPane {
                                             ActionItem {
                                                 title: backend.i18n.acceptRequest
                                                 imageSource: "asset:///icons/ic_send.png"
-                                                enabled: !!ListItemData.is_request
+                                                enabled: !!ListItemData.is_request && !ListItemData.is_community_folder
                                                 onTriggered: {
                                                     threadRow.ListItem.view.acceptRequest(ListItemData.id);
                                                 }
                                             },
                                             ActionItem {
-                                                title: backend.i18n.markUnread
-                                                imageSource: "asset:///icons/ic_info.png"
+                                                title: ListItemData.unread_count > 0 ? backend.i18n.markRead : backend.i18n.markUnread
+                                                imageSource: "asset:///icons/ic_unread.png"
+                                                enabled: !ListItemData.is_community_folder
                                                 onTriggered: {
-                                                    threadRow.ListItem.view.markUnread(ListItemData.id);
+                                                    threadRow.ListItem.view.toggleReadState(ListItemData.id, ListItemData.unread_count > 0);
                                                 }
                                             },
                                             ActionItem {
                                                 title: backend.i18n.deleteChat
                                                 imageSource: "asset:///icons/ic_unsend.png"
+                                                enabled: !ListItemData.is_community_folder
                                                 onTriggered: {
                                                     threadRow.ListItem.view.confirmDeleteThread(ListItemData.id, ListItemData.name || "");
                                                 }
@@ -1193,34 +1304,6 @@ NavigationPane {
                                     rightPadding: backend.compactMode ? ui.du(1.4) : ui.du(2.0)
                                     layout: StackLayout {
                                         orientation: LayoutOrientation.LeftToRight
-                                    }
-
-                                    Container {
-                                        visible: threadRow.ListItem.view && threadRow.ListItem.view.bulkSelectMode
-                                        preferredWidth: ui.du(4.6)
-                                        preferredHeight: ui.du(4.6)
-                                        rightMargin: ui.du(1.2)
-                                        verticalAlignment: VerticalAlignment.Center
-                                        layout: DockLayout {
-                                        }
-                                        ImageView {
-                                            imageSource: "asset:///icons/circle.png"
-                                            filterColor: threadRow.ListItem.selected ? Color.create("#0084FF") : Color.create(backend.dividerColor)
-                                            loadEffect: ImageViewLoadEffect.None
-                                            horizontalAlignment: HorizontalAlignment.Fill
-                                            verticalAlignment: VerticalAlignment.Fill
-                                        }
-                                        Label {
-                                            visible: threadRow.ListItem.selected
-                                            text: "\u2713"
-                                            horizontalAlignment: HorizontalAlignment.Center
-                                            verticalAlignment: VerticalAlignment.Center
-                                            textStyle {
-                                                fontSize: FontSize.Small
-                                                fontWeight: FontWeight.Bold
-                                                color: Color.White
-                                            }
-                                        }
                                     }
 
                                     Container {
@@ -1337,6 +1420,27 @@ NavigationPane {
                                             }
 
                                             Container {
+                                                visible: !!ListItemData.is_community
+                                                rightMargin: ui.du(0.6)
+                                                leftPadding: ui.du(0.6)
+                                                rightPadding: ui.du(0.6)
+                                                topPadding: ui.du(0.15)
+                                                bottomPadding: ui.du(0.15)
+                                                verticalAlignment: VerticalAlignment.Center
+                                                background: Color.create(backend.lightMode ? "#DBEAFE" : "#1E3A8A")
+                                                Label {
+                                                    text: ListItemData.is_community_folder ? (backend.i18n.communityBadge + " \u00B7 " + ListItemData.sub_count) : backend.i18n.communityBadge
+                                                    topMargin: 0
+                                                    bottomMargin: 0
+                                                    textStyle {
+                                                        fontSize: FontSize.XXSmall
+                                                        fontWeight: FontWeight.Bold
+                                                        color: Color.create(backend.lightMode ? "#1D4ED8" : "#93C5FD")
+                                                    }
+                                                }
+                                            }
+
+                                            Container {
                                                 visible: ListItemData.encrypted
                                                 rightMargin: ui.du(0.6)
                                                 verticalAlignment: VerticalAlignment.Center
@@ -1382,8 +1486,8 @@ NavigationPane {
                                                 textStyle {
                                                     base: threadRow.ListItem.view.emojiStyle
                                                     fontSize: backend.compactMode ? FontSize.XSmall : FontSize.Small
-                                                    fontWeight: ListItemData.unread_count > 0 ? FontWeight.Bold : FontWeight.Normal
-                                                    color: ListItemData.unread_count > 0 ? Color.create(backend.primaryText) : Color.create(backend.secondaryText)
+                                                    fontWeight: (ListItemData.unread_count > 0 || !!ListItemData.has_draft) ? FontWeight.Bold : FontWeight.Normal
+                                                    color: ListItemData.has_draft ? Color.create("#EF4444") : (ListItemData.unread_count > 0 ? Color.create(backend.primaryText) : Color.create(backend.secondaryText))
                                                 }
                                             }
 
@@ -1420,6 +1524,35 @@ NavigationPane {
                                             }
                                         }
                                     }
+
+                                    Container {
+                                        visible: threadRow.ListItem.view && threadRow.ListItem.view.bulkSelectMode && threadRow.ListItem.selected
+                                        preferredWidth: ui.du(4.2)
+                                        preferredHeight: ui.du(4.2)
+                                        leftMargin: ui.du(1.2)
+                                        verticalAlignment: VerticalAlignment.Center
+                                        layout: DockLayout {
+                                        }
+                                        ImageView {
+                                            imageSource: "asset:///icons/circle.png"
+                                            filterColor: Color.create("#0084FF")
+                                            loadEffect: ImageViewLoadEffect.None
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            verticalAlignment: VerticalAlignment.Fill
+                                        }
+                                        Label {
+                                            text: "\u2713"
+                                            horizontalAlignment: HorizontalAlignment.Center
+                                            verticalAlignment: VerticalAlignment.Center
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                fontSize: FontSize.XSmall
+                                                fontWeight: FontWeight.Bold
+                                                color: Color.White
+                                            }
+                                        }
+                                    }
                                 }
 
                                 Container {
@@ -1435,12 +1568,24 @@ NavigationPane {
                     ]
 
                     onTriggered: {
+                        var item = dataModel.data(indexPath);
                         if (rootPage.bulkSelectMode) {
+                            if (item && item.is_community_folder) {
+                                return;
+                            }
                             threadList.toggleSelection(indexPath);
                             return;
                         }
-                        var item = dataModel.data(indexPath);
                         if (item) {
+                            if (item.is_community_folder) {
+                                backend.openCommunity(item.community_id, item.name);
+                                var cpage = communityPageDef.createObject();
+                                cpage.emojiStyle = nav.emojiStyle;
+                                cpage.boundCommunityId = item.community_id;
+                                cpage.openThreadRequested.connect(rootPage.openSubThread);
+                                nav.push(cpage);
+                                return;
+                            }
                             if (item.id == "156025504001094") {
                                 rootPage.openMetaAI();
                                 return;
@@ -1508,7 +1653,7 @@ NavigationPane {
             },
             ActionItem {
                 title: rootPage.bulkSelectMode ? backend.i18n.cancel : backend.i18n.selectItems
-                imageSource: "asset:///icons/ic_copy.png"
+                imageSource: "asset:///icons/ic_select.png"
                 ActionBar.placement: ActionBarPlacement.InOverflow
                 enabled: backend.loggedIn
                 onTriggered: {
@@ -1521,7 +1666,7 @@ NavigationPane {
             },
             ActionItem {
                 title: backend.showArchived ? backend.i18n.chats : backend.i18n.archivedChats
-                imageSource: "asset:///icons/ic_history.png"
+                imageSource: "asset:///icons/ic_archive.png"
                 ActionBar.placement: ActionBarPlacement.InOverflow
                 enabled: backend.loggedIn
                 onTriggered: {
@@ -1530,7 +1675,7 @@ NavigationPane {
             },
             ActionItem {
                 title: backend.showRequests ? backend.i18n.chats : (backend.i18n.messageRequests + (backend.requestsCount > 0 ? " (" + backend.requestsCount + ")" : ""))
-                imageSource: "asset:///icons/ic_info.png"
+                imageSource: "asset:///icons/ic_requests.png"
                 ActionBar.placement: ActionBarPlacement.InOverflow
                 enabled: backend.loggedIn
                 onTriggered: {
@@ -1591,6 +1736,10 @@ NavigationPane {
         ComponentDefinition {
             id: chatPageDef
             source: "ChatPage.qml"
+        },
+        ComponentDefinition {
+            id: communityPageDef
+            source: "CommunityPage.qml"
         },
         ComponentDefinition {
             id: metaAiPageDef

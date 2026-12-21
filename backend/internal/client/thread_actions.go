@@ -14,6 +14,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	waTypes "go.mau.fi/whatsmeow/types"
 )
 
@@ -647,6 +648,408 @@ func (m *Manager) ActiveStatusVisible() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.presenceVisible
+}
+
+type setNicknameTask struct {
+	ThreadKey int64  `json:"thread_key"`
+	ContactID int64  `json:"contact_id"`
+	Nickname  string `json:"nickname"`
+}
+
+func (t *setNicknameTask) GetLabel() string      { return "44" }
+func (t *setNicknameTask) Create() (any, string) { return t, "nickname" }
+
+type setQuickEmojiTask struct {
+	ThreadKey   int64  `json:"thread_key"`
+	CustomEmoji string `json:"custom_emoji"`
+}
+
+func (t *setQuickEmojiTask) GetLabel() string      { return "43" }
+func (t *setQuickEmojiTask) Create() (any, string) { return t, "hot_like" }
+
+type setPinnedMessageTask struct {
+	ThreadKey int64  `json:"thread_key"`
+	MessageID string `json:"message_id"`
+	SetPinned int    `json:"set_pinned"`
+}
+
+func (t *setPinnedMessageTask) GetLabel() string { return "430" }
+func (t *setPinnedMessageTask) Create() (any, string) {
+	return t, fmt.Sprintf("pin_msg_%d", t.ThreadKey)
+}
+
+type setDisappearingTask struct {
+	ThreadKey           int64 `json:"thread_key"`
+	ExpirationInSeconds int64 `json:"expiration_in_seconds"`
+}
+
+func (t *setDisappearingTask) GetLabel() string      { return "199" }
+func (t *setDisappearingTask) Create() (any, string) { return t, "disappearing_mode" }
+
+type markUnreadTask struct {
+	ThreadID            int64 `json:"thread_id"`
+	LastReadWatermarkTs int64 `json:"last_read_watermark_ts"`
+	SyncGroup           int64 `json:"sync_group"`
+}
+
+func (t *markUnreadTask) GetLabel() string      { return "21" }
+func (t *markUnreadTask) Create() (any, string) { return t, strconv.FormatInt(t.ThreadID, 10) }
+
+// SetNickname updates a participant's nickname in threadID locally and syncs to Meta.
+func (m *Manager) SetNickname(ctx context.Context, threadID, contactID int64, nickname string) error {
+	if threadID <= 0 || contactID <= 0 {
+		return fmt.Errorf("%w: thread_id and contact_id are required", ErrBadInput)
+	}
+	clean := strings.TrimSpace(nickname)
+	m.mu.Lock()
+	if !m.loggedIn {
+		m.mu.Unlock()
+		return ErrNotLoggedIn
+	}
+	th, ok := m.threads[threadID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrThreadNotFound
+	}
+	if m.threadNicknames[threadID] == nil {
+		m.threadNicknames[threadID] = make(map[int64]string)
+	}
+	if clean == "" {
+		delete(m.threadNicknames[threadID], contactID)
+	} else {
+		m.threadNicknames[threadID][contactID] = clean
+	}
+	if th != nil {
+		th.PeerNickname = m.resolvePeerNicknameLocked(th)
+		cp := *th
+		m.pushEventLocked(Event{Type: "thread_update", ThreadID: threadID, Thread: &cp})
+	}
+	cli := m.cli
+	connected := m.connected
+	m.mu.Unlock()
+
+	m.schedulePersistCacheSnapshot()
+	if connected && cli != nil {
+		resp, err := cli.ExecuteTasks(ctx, &setNicknameTask{
+			ThreadKey: threadID,
+			ContactID: contactID,
+			Nickname:  clean,
+		})
+		if err != nil {
+			return fmt.Errorf("set nickname: %w", err)
+		}
+		if resp != nil {
+			m.ingestTaskTable(resp)
+		}
+	}
+	return nil
+}
+
+// SetQuickEmoji updates the thread's quick reaction emoji locally and syncs to Meta.
+func (m *Manager) SetQuickEmoji(ctx context.Context, threadID int64, emoji string) error {
+	clean := strings.TrimSpace(emoji)
+	if threadID <= 0 || clean == "" {
+		return fmt.Errorf("%w: thread_id and emoji are required", ErrBadInput)
+	}
+	m.mu.Lock()
+	if !m.loggedIn {
+		m.mu.Unlock()
+		return ErrNotLoggedIn
+	}
+	th, ok := m.threads[threadID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrThreadNotFound
+	}
+	th.CustomEmoji = clean
+	cp := *th
+	m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+	cli := m.cli
+	connected := m.connected
+	m.mu.Unlock()
+
+	m.schedulePersistCacheSnapshot()
+	if connected && cli != nil {
+		resp, err := cli.ExecuteTasks(ctx, &setQuickEmojiTask{
+			ThreadKey:   threadID,
+			CustomEmoji: clean,
+		})
+		if err != nil {
+			return fmt.Errorf("set quick emoji: %w", err)
+		}
+		if resp != nil {
+			m.ingestTaskTable(resp)
+		}
+	}
+	return nil
+}
+
+// SetPinnedMessage pins or unpins a message in threadID locally and syncs to Meta.
+func (m *Manager) SetPinnedMessage(ctx context.Context, threadID int64, messageID string, pinned bool) error {
+	cleanID := strings.TrimSpace(messageID)
+	if threadID <= 0 || (pinned && cleanID == "") {
+		return fmt.Errorf("%w: invalid thread or message id", ErrBadInput)
+	}
+	m.mu.Lock()
+	if !m.loggedIn {
+		m.mu.Unlock()
+		return ErrNotLoggedIn
+	}
+	th, ok := m.threads[threadID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrThreadNotFound
+	}
+	if pinned {
+		th.PinnedMessageID = cleanID
+		th.PinnedMessageText = ""
+		th.PinnedMessageSender = ""
+		for _, msg := range m.messages[threadID] {
+			if msg != nil && msg.ID == cleanID {
+				th.PinnedMessageText = messageSnippet(msg)
+				th.PinnedMessageSender = msg.SenderName
+				break
+			}
+		}
+	} else {
+		if cleanID == "" {
+			cleanID = th.PinnedMessageID
+		}
+		th.PinnedMessageID = ""
+		th.PinnedMessageText = ""
+		th.PinnedMessageSender = ""
+	}
+	cp := *th
+	m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+	cli := m.cli
+	connected := m.connected
+	m.mu.Unlock()
+
+	m.schedulePersistCacheSnapshot()
+	if connected && cli != nil && cleanID != "" {
+		flag := 0
+		if pinned {
+			flag = 1
+		}
+		resp, err := cli.ExecuteTasks(ctx, &setPinnedMessageTask{
+			ThreadKey: threadID,
+			MessageID: cleanID,
+			SetPinned: flag,
+		})
+		if err != nil {
+			return fmt.Errorf("set pinned message: %w", err)
+		}
+		if resp != nil {
+			m.ingestTaskTable(resp)
+		}
+	}
+	return nil
+}
+
+// SetDisappearing sets the disappearing message TTL (in seconds; 0 disables) and syncs to Meta.
+func (m *Manager) SetDisappearing(ctx context.Context, threadID int64, ttlSeconds int64) error {
+	if threadID <= 0 || ttlSeconds < 0 {
+		return fmt.Errorf("%w: invalid thread_id or ttl", ErrBadInput)
+	}
+	m.mu.Lock()
+	if !m.loggedIn {
+		m.mu.Unlock()
+		return ErrNotLoggedIn
+	}
+	th, ok := m.threads[threadID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrThreadNotFound
+	}
+	th.DisappearingTtl = ttlSeconds
+	cp := *th
+	m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+	cli := m.cli
+	connected := m.connected
+	m.mu.Unlock()
+
+	m.schedulePersistCacheSnapshot()
+	if connected && cli != nil {
+		resp, err := cli.ExecuteTasks(ctx, &setDisappearingTask{
+			ThreadKey:           threadID,
+			ExpirationInSeconds: ttlSeconds,
+		})
+		if err != nil {
+			return fmt.Errorf("set disappearing: %w", err)
+		}
+		if resp != nil {
+			m.ingestTaskTable(resp)
+		}
+	}
+	return nil
+}
+
+// MarkUnread marks a conversation as unread locally and syncs watermark to Meta.
+func (m *Manager) MarkUnread(ctx context.Context, threadID int64) error {
+	if threadID <= 0 {
+		return fmt.Errorf("%w: invalid thread id", ErrBadInput)
+	}
+	m.mu.Lock()
+	if !m.loggedIn {
+		m.mu.Unlock()
+		return ErrNotLoggedIn
+	}
+	th, ok := m.threads[threadID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrThreadNotFound
+	}
+	if th.UnreadCount <= 0 {
+		th.UnreadCount = 1
+	}
+	watermark := th.LastActivityMs
+	for _, msg := range m.messages[threadID] {
+		if msg != nil && msg.TimestampMs > watermark {
+			watermark = msg.TimestampMs
+		}
+	}
+	if watermark > 0 {
+		watermark--
+	}
+	cp := *th
+	m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+	cli := m.cli
+	connected := m.connected
+	isEncrypted := th.Encrypted
+	m.mu.Unlock()
+
+	m.schedulePersistCacheSnapshot()
+	if !isEncrypted && connected && cli != nil && watermark >= 0 {
+		if _, err := cli.ExecuteTasks(ctx, &markUnreadTask{
+			ThreadID:            threadID,
+			LastReadWatermarkTs: watermark,
+			SyncGroup:           1,
+		}); err != nil {
+			return fmt.Errorf("mark unread: %w", err)
+		}
+	}
+	return nil
+}
+
+// RestrictThread restricts or unrestricts a conversation (mutes notifications and moves to archived/inbox).
+func (m *Manager) RestrictThread(ctx context.Context, threadID int64, restrict bool) error {
+	if threadID <= 0 {
+		return fmt.Errorf("%w: invalid thread id", ErrBadInput)
+	}
+	m.mu.Lock()
+	if !m.loggedIn {
+		m.mu.Unlock()
+		return ErrNotLoggedIn
+	}
+	th, ok := m.threads[threadID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrThreadNotFound
+	}
+	var muteExpire int64
+	if restrict {
+		muteExpire = -1
+		th.Folder = "archived"
+	} else {
+		muteExpire = 0
+		th.Folder = "inbox"
+	}
+	th.MuteExpireMs = muteExpire
+	cp := *th
+	m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+	cli := m.cli
+	connected := m.connected
+	m.mu.Unlock()
+
+	m.schedulePersistCacheSnapshot()
+	if connected && cli != nil {
+		if _, err := cli.ExecuteTasks(ctx, &socket.MuteThreadTask{
+			ThreadKey:        threadID,
+			MuteExpireTimeMS: muteExpire,
+			SyncGroup:        1,
+		}); err != nil {
+			return fmt.Errorf("restrict thread: %w", err)
+		}
+	}
+	return nil
+}
+
+// SetReadReceipts enables or disables sending remote read receipts in MarkRead.
+func (m *Manager) SetReadReceipts(enabled bool) {
+	m.mu.Lock()
+	m.sendReadReceipts = enabled
+	m.mu.Unlock()
+}
+
+// ReadReceiptsEnabled returns whether remote read receipts are sent on MarkRead.
+func (m *Manager) ReadReceiptsEnabled() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.sendReadReceipts
+}
+
+// RefreshThreadInfo fetches extended thread metadata (invite link, description, members) via Lightspeed.
+func (m *Manager) RefreshThreadInfo(ctx context.Context, threadID int64) (*Thread, error) {
+	if threadID <= 0 {
+		return nil, fmt.Errorf("%w: invalid thread id", ErrBadInput)
+	}
+	m.mu.RLock()
+	if !m.loggedIn {
+		m.mu.RUnlock()
+		return nil, ErrNotLoggedIn
+	}
+	th, ok := m.threads[threadID]
+	if !ok || th == nil {
+		m.mu.RUnlock()
+		return nil, ErrThreadNotFound
+	}
+	isEnc := th.Encrypted
+	tt := th.ThreadType
+	parentKey := th.ParentThreadKey
+	cli := m.cli
+	connected := m.connected
+	cp := *th
+	m.mu.RUnlock()
+
+	if isEnc || !connected || cli == nil {
+		return &cp, nil
+	}
+	resp, err := cli.ExecuteTasks(ctx, &socket.FetchAdditionalThreadData{ThreadKey: threadID})
+	if err != nil {
+		return nil, fmt.Errorf("refresh thread info: %w", err)
+	}
+	if resp != nil {
+		m.mu.Lock()
+		m.ingestTableLocked(resp, false)
+		if updated, ok := m.threads[threadID]; ok && updated != nil {
+			cp = *updated
+		}
+		m.mu.Unlock()
+		m.schedulePersistCacheSnapshot()
+	}
+	isCommunity := (tt >= int64(table.COMMUNITY_FOLDER) && tt <= int64(table.COMMUNITY_SUB_THREAD)) || parentKey > 0
+	if isCommunity {
+		commID := parentKey
+		if commID <= 0 {
+			commID = threadID
+		}
+		if memResp, memErr := cli.ExecuteTasks(ctx, &socket.FetchCommunityMemberList{
+			CommunityID: commID,
+			Roles:       []int{0},
+			Source:      7,
+			ThreadKey:   threadID,
+			ThreadRoles: []int{},
+			RequestID:   time.Now().UnixMilli(),
+		}); memErr == nil && memResp != nil {
+			m.mu.Lock()
+			m.ingestTableLocked(memResp, false)
+			if updated, ok := m.threads[threadID]; ok && updated != nil {
+				cp = *updated
+			}
+			m.mu.Unlock()
+		}
+	}
+	return &cp, nil
 }
 
 // CacheStats returns the total bytes and file count inside the downloaded media cache directory.

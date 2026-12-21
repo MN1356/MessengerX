@@ -47,6 +47,7 @@ class Backend : public QObject
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString userName READ userName NOTIFY stateChanged)
     Q_PROPERTY(QString userId READ userId NOTIFY stateChanged)
+    Q_PROPERTY(QString userUsername READ userUsername NOTIFY stateChanged)
     Q_PROPERTY(QString userEmail READ userEmail NOTIFY stateChanged)
     Q_PROPERTY(QString userAvatarUrl READ userAvatarUrl NOTIFY stateChanged)
     Q_PROPERTY(QString userInitials READ userInitials NOTIFY stateChanged)
@@ -74,6 +75,9 @@ class Backend : public QObject
     Q_PROPERTY(QString activeThreadCustomEmoji READ activeThreadCustomEmoji NOTIFY activeThreadChanged)
     Q_PROPERTY(bool activeThreadHasCustomEmoji READ activeThreadHasCustomEmoji NOTIFY activeThreadChanged)
     Q_PROPERTY(QString activeThreadInviteLink READ activeThreadInviteLink NOTIFY activeThreadChanged)
+    Q_PROPERTY(QString activeThreadDescription READ activeThreadDescription NOTIFY activeThreadChanged)
+    Q_PROPERTY(int activeThreadMemberCount READ activeThreadMemberCount NOTIFY activeThreadChanged)
+    Q_PROPERTY(bool activeThreadIsCommunity READ activeThreadIsCommunity NOTIFY activeThreadChanged)
     Q_PROPERTY(QString activeThreadDisappearingText READ activeThreadDisappearingText NOTIFY activeThreadChanged)
     Q_PROPERTY(QString activeThreadAccentColor READ activeThreadAccentColor NOTIFY activeThreadChanged)
     Q_PROPERTY(QString highlightedMessageId READ highlightedMessageId NOTIFY highlightedMessageChanged)
@@ -97,6 +101,7 @@ class Backend : public QObject
     Q_PROPERTY(bool hasLocalVideo READ hasLocalVideo NOTIFY localVideoChanged)
     Q_PROPERTY(bool lightMode READ lightMode WRITE setLightMode NOTIFY themeChanged)
     Q_PROPERTY(bool compactMode READ compactMode WRITE setCompactMode NOTIFY compactModeChanged)
+    Q_PROPERTY(bool showNicknames READ showNicknames WRITE setShowNicknames NOTIFY showNicknamesChanged)
     Q_PROPERTY(int fontSizeLevel READ fontSizeLevel WRITE setFontSizeLevel NOTIFY fontSizeLevelChanged)
     Q_PROPERTY(double chatFontPt READ chatFontPt NOTIFY fontSizeLevelChanged)
     Q_PROPERTY(bool showArchived READ showArchived WRITE setShowArchived NOTIFY archivedChanged)
@@ -111,8 +116,12 @@ class Backend : public QObject
     Q_PROPERTY(QVariantList gifResults READ gifResults NOTIFY gifResultsChanged)
     Q_PROPERTY(bool gifLoading READ gifLoading NOTIFY gifResultsChanged)
     Q_PROPERTY(QString gifError READ gifError NOTIFY gifResultsChanged)
+    Q_PROPERTY(QVariantList stickerResults READ stickerResults NOTIFY stickerResultsChanged)
+    Q_PROPERTY(bool stickerLoading READ stickerLoading NOTIFY stickerResultsChanged)
+    Q_PROPERTY(QString stickerError READ stickerError NOTIFY stickerResultsChanged)
     Q_PROPERTY(bool compressImages READ compressImages WRITE setCompressImages NOTIFY compressImagesChanged)
     Q_PROPERTY(bool activeStatusVisible READ activeStatusVisible WRITE setActiveStatusVisible NOTIFY activeStatusChanged)
+    Q_PROPERTY(bool sendReadReceipts READ sendReadReceipts WRITE setSendReadReceipts NOTIFY readReceiptsChanged)
     Q_PROPERTY(QString cacheSizeText READ cacheSizeText NOTIFY cacheStatsChanged)
     Q_PROPERTY(int cacheFileCount READ cacheFileCount NOTIFY cacheStatsChanged)
     Q_PROPERTY(bb::cascades::DataModel *contactsModel READ contactsModel CONSTANT)
@@ -138,6 +147,13 @@ class Backend : public QObject
     Q_PROPERTY(QString pendingShareLabel READ pendingShareLabel NOTIFY shareChanged)
     Q_PROPERTY(bool voiceRecording READ voiceRecording NOTIFY voiceChanged)
     Q_PROPERTY(QString voiceDurationText READ voiceDurationText NOTIFY voiceChanged)
+    Q_PROPERTY(bool voicePreviewReady READ voicePreviewReady NOTIFY voiceChanged)
+    Q_PROPERTY(QString voicePreviewPath READ voicePreviewPath NOTIFY voiceChanged)
+    Q_PROPERTY(QString mediaPreviewPath READ mediaPreviewPath NOTIFY mediaPreviewChanged)
+    Q_PROPERTY(QString mediaPreviewUrl READ mediaPreviewUrl NOTIFY mediaPreviewChanged)
+    Q_PROPERTY(bool mediaPreviewBusy READ mediaPreviewBusy NOTIFY mediaPreviewChanged)
+    Q_PROPERTY(bool liveLocationActive READ liveLocationActive NOTIFY liveLocationChanged)
+    Q_PROPERTY(QString liveLocationRemainingText READ liveLocationRemainingText NOTIFY liveLocationChanged)
     Q_PROPERTY(int unreadTotal READ unreadTotal NOTIFY threadsSummaryChanged)
     Q_PROPERTY(QString latestThreadName READ latestThreadName NOTIFY threadsSummaryChanged)
     Q_PROPERTY(QString latestThreadSnippet READ latestThreadSnippet NOTIFY threadsSummaryChanged)
@@ -171,6 +187,9 @@ class Backend : public QObject
     Q_PROPERTY(QString messagePopupBody READ messagePopupBody NOTIFY messagePopupChanged)
     Q_PROPERTY(QString messagePopupThreadId READ messagePopupThreadId NOTIFY messagePopupChanged)
     Q_PROPERTY(bb::cascades::DataModel *threadsModel READ threadsModel CONSTANT)
+    Q_PROPERTY(bb::cascades::DataModel *communityThreadsModel READ communityThreadsModel CONSTANT)
+    Q_PROPERTY(QString activeCommunityId READ activeCommunityId NOTIFY activeCommunityChanged)
+    Q_PROPERTY(QString activeCommunityName READ activeCommunityName NOTIFY activeCommunityChanged)
     Q_PROPERTY(bb::cascades::DataModel *messagesModel READ messagesModel CONSTANT)
 
 public:
@@ -193,6 +212,7 @@ public:
     bool busy() const;
     QString userName() const;
     QString userId() const;
+    QString userUsername() const;
     QString userEmail() const;
     QString userAvatarUrl() const;
     QString userInitials() const;
@@ -232,6 +252,9 @@ public:
     QString activeThreadCustomEmoji() const;
     bool activeThreadHasCustomEmoji() const;
     QString activeThreadInviteLink() const;
+    QString activeThreadDescription() const;
+    int activeThreadMemberCount() const;
+    bool activeThreadIsCommunity() const;
     QString activeThreadDisappearingText() const;
     QString activeThreadAccentColor() const;
     QString highlightedMessageId() const;
@@ -255,6 +278,7 @@ public:
     bool hasLocalVideo() const;
     bool lightMode() const;
     bool compactMode() const;
+    bool showNicknames() const;
     int fontSizeLevel() const;
     double chatFontPt() const;
     bool showArchived() const;
@@ -269,8 +293,12 @@ public:
     QVariantList gifResults() const;
     bool gifLoading() const;
     QString gifError() const;
+    QVariantList stickerResults() const;
+    bool stickerLoading() const;
+    QString stickerError() const;
     bool compressImages() const;
     bool activeStatusVisible() const;
+    bool sendReadReceipts() const;
     QString cacheSizeText() const;
     int cacheFileCount() const;
     bb::cascades::DataModel *contactsModel() const;
@@ -296,6 +324,13 @@ public:
     QString pendingShareLabel() const;
     bool voiceRecording() const;
     QString voiceDurationText() const;
+    bool voicePreviewReady() const;
+    QString voicePreviewPath() const;
+    QString mediaPreviewPath() const;
+    QString mediaPreviewUrl() const;
+    bool mediaPreviewBusy() const;
+    bool liveLocationActive() const;
+    QString liveLocationRemainingText() const;
     int unreadTotal() const;
     QString latestThreadName() const;
     QString latestThreadSnippet() const;
@@ -313,6 +348,9 @@ public:
     QVariantList nativeSelectOptions() const;
     QString threadFilter() const;
     bb::cascades::DataModel *threadsModel() const;
+    bb::cascades::DataModel *communityThreadsModel() const;
+    QString activeCommunityId() const;
+    QString activeCommunityName() const;
     bb::cascades::DataModel *messagesModel() const;
 
     Q_INVOKABLE void login(const QString &xs, const QString &cUser, const QString &datr);
@@ -327,17 +365,25 @@ public:
     Q_INVOKABLE void loadMoreThreads();
     Q_INVOKABLE void setThreadFilter(const QString &filter);
     Q_INVOKABLE void openThread(const QString &threadId, const QString &threadName, bool encrypted);
+    Q_INVOKABLE void openCommunity(const QString &communityId, const QString &communityName);
+    Q_INVOKABLE void closeCommunity();
+    Q_INVOKABLE void setCommunityCustomName(const QString &communityId, const QString &name);
     Q_INVOKABLE void loadOlderMessages();
     Q_INVOKABLE void reconnectE2EE();
     Q_INVOKABLE void restoreHistoryPin(const QString &pin);
     Q_INVOKABLE void fetchLogs();
     Q_INVOKABLE void closeThread();
     Q_INVOKABLE void sendMessage(const QString &text);
+    Q_INVOKABLE void sendMessageWithMentions(const QString &text, const QVariantList &mentions);
     Q_INVOKABLE void sendQuickEmoji(const QString &emoji, int hotSize = 0);
     Q_INVOKABLE QVariantList messageReactionDetails(const QString &messageId) const;
     Q_INVOKABLE QVariantMap nextAudioMessage(const QString &currentPath) const;
+    Q_INVOKABLE QString preparePlayableAudioUri(const QString &filePath);
     Q_INVOKABLE void retryFailedMessage(const QString &localId);
     Q_INVOKABLE void sendMedia(const QString &filePath);
+    Q_INVOKABLE void sendMediaWithCaption(const QString &filePath, const QString &caption);
+    Q_INVOKABLE void openMediaPreview(const QString &filePath);
+    Q_INVOKABLE void rotatePreviewImage();
     Q_INVOKABLE void sendMediaBatch(const QStringList &filePaths);
     Q_INVOKABLE void setReplyTarget(const QString &msgId, const QString &sender, const QString &text);
     Q_INVOKABLE void clearReplyTarget();
@@ -370,6 +416,7 @@ public:
     Q_INVOKABLE QString draftForThread(const QString &threadId) const;
     Q_INVOKABLE void muteActiveThread(int durationMinutes);
     Q_INVOKABLE void fetchActiveThreadParticipants();
+    Q_INVOKABLE void refreshActiveThreadInfo();
     Q_INVOKABLE void renameActiveThread(const QString &name);
     Q_INVOKABLE void setActiveThreadImage(const QString &filePath);
     Q_INVOKABLE void addActiveThreadParticipants(const QStringList &participantIds);
@@ -378,6 +425,12 @@ public:
     Q_INVOKABLE void setActiveThreadAdmin(const QString &contactId, bool isAdmin);
     Q_INVOKABLE void setCompressImages(bool on);
     Q_INVOKABLE void setActiveStatusVisible(bool on);
+    Q_INVOKABLE void setSendReadReceipts(bool on);
+    Q_INVOKABLE void setThreadNickname(const QString &contactId, const QString &nickname);
+    Q_INVOKABLE void setThreadQuickEmoji(const QString &emoji);
+    Q_INVOKABLE void setPinnedMessage(const QString &messageId, bool pin);
+    Q_INVOKABLE void setThreadDisappearing(int ttlSeconds);
+    Q_INVOKABLE void setActiveThreadRestricted(bool restricted);
     Q_INVOKABLE void refreshCacheStats();
     Q_INVOKABLE void clearMediaCache();
     Q_INVOKABLE void setFontSizeLevel(int level);
@@ -393,6 +446,7 @@ public:
     Q_INVOKABLE void removeSavedAccount(const QString &userId);
     Q_INVOKABLE void setGiphyApiKey(const QString &key);
     Q_INVOKABLE void searchGifs(const QString &query = QString());
+    Q_INVOKABLE void searchStickers(const QString &query = QString());
     Q_INVOKABLE void sendGif(const QString &gifUrl);
     Q_INVOKABLE void acceptCall();
     Q_INVOKABLE void hangupCall();
@@ -405,6 +459,7 @@ public:
     Q_INVOKABLE void setLightMode(bool on);
     Q_INVOKABLE void toggleLightMode();
     Q_INVOKABLE void setCompactMode(bool on);
+    Q_INVOKABLE void setShowNicknames(bool on);
     Q_INVOKABLE void toggleCompactMode();
     Q_INVOKABLE void setLanguage(const QString &lang);
     Q_INVOKABLE void openUrl(const QString &url);
@@ -414,10 +469,14 @@ public:
     Q_INVOKABLE void clearPendingShare();
     Q_INVOKABLE void sendPendingShareToActiveThread();
     Q_INVOKABLE void startVoiceRecord();
+    Q_INVOKABLE void stopVoiceForPreview();
+    Q_INVOKABLE void sendRecordedVoice();
     Q_INVOKABLE void stopAndSendVoice();
     Q_INVOKABLE void cancelVoiceRecord();
     Q_INVOKABLE void captureCameraPhoto();
     Q_INVOKABLE void sendCurrentLocation();
+    Q_INVOKABLE void startLiveLocation(int durationMinutes);
+    Q_INVOKABLE void stopLiveLocation();
     Q_INVOKABLE void toggleActiveThreadMuted();
     Q_INVOKABLE void toggleActiveThreadPinned();
     Q_INVOKABLE void toggleActiveThreadArchived();
@@ -442,12 +501,14 @@ Q_SIGNALS:
     void threadsSummaryChanged();
     void busyChanged();
     void activeThreadChanged();
+    void activeCommunityChanged();
     void logsChanged();
     void callChanged();
     void remoteVideoChanged();
     void localVideoChanged();
     void themeChanged();
     void compactModeChanged();
+    void showNicknamesChanged();
     void fontSizeLevelChanged();
     void archivedChanged();
     void requestsChanged();
@@ -457,13 +518,17 @@ Q_SIGNALS:
     void savedAccountsChanged();
     void giphyChanged();
     void gifResultsChanged();
+    void stickerResultsChanged();
     void compressImagesChanged();
     void activeStatusChanged();
+    void readReceiptsChanged();
     void cacheStatsChanged();
     void languageChanged();
     void replyChanged();
     void shareChanged();
     void voiceChanged();
+    void mediaPreviewChanged();
+    void liveLocationChanged();
     void updateChanged();
     void messagePopupChanged();
     void contactSearchingChanged();
@@ -523,8 +588,10 @@ private Q_SLOTS:
     void onInvoked(const bb::system::InvokeRequest &req);
     void onChildCardDone(const bb::system::CardDoneMessage &message);
     void onGeoTimeout();
+    void onLiveLocationTick();
     void onIncomingCallDialogFinished(bb::platform::NotificationResult::Type result);
     void onVoiceTick();
+    void onRotatePhotoFinished();
     void onRemoteVideoFrameReady();
     void onLocalVideoFrameReady();
     void onUpdateCheckFinished();
@@ -536,6 +603,7 @@ private Q_SLOTS:
     void onAccountsFinished();
     void onSwitchAccountFinished();
     void onGifsFinished();
+    void onStickersFinished();
     void onSendGifFinished();
     void deferredStartupInit();
 
@@ -561,11 +629,15 @@ private:
     QVariantMap findThreadById(const QString &threadId) const;
     void applyStatusMap(const QVariantMap &m);
     void clearNativeLoginState();
+    void uploadVoiceFile(const QString &path, int durMs);
     void scheduleThreadsModelRebuild();
     void executeSearchContacts(const QString &query);
+    void startGiphySearch(const QString &endpoint, const QString &query, bool isSticker);
+    void finishGiphySearch(QNetworkReply *reply, bool isSticker);
     void upsertThreadMap(const QVariantMap &rawThread, bool deferRebuild = false);
     void setThreadsList(const QVariantList &rawList);
     void rebuildThreadsModel();
+    void rebuildCommunityThreadsModel();
     bool insertOrUpdateRawMessage(const QVariantMap &rawMsg);
     void rebuildMessagesModel();
     void appendOrPrependMessage(const QVariantMap &rawMsg, bool prependIfNew);
@@ -610,6 +682,7 @@ private:
     bool m_typingActive;
     bool m_lightMode;
     bool m_compactMode;
+    bool m_showNicknames;
     int m_fontSizeLevel;
     bool m_showArchived;
     bool m_showRequests;
@@ -620,6 +693,7 @@ private:
     QVariantList m_savedAccounts;
     bool m_compressImages;
     bool m_activeStatusVisible;
+    bool m_sendReadReceipts;
     QString m_cacheSizeText;
     int m_cacheFileCount;
     QString m_darkPageBg;
@@ -649,6 +723,7 @@ private:
     QString m_baseUrl;
     QString m_userName;
     QString m_userId;
+    QString m_userUsername;
     QString m_userEmail;
     QString m_userAvatarUrl;
     QString m_userInitials;
@@ -661,6 +736,8 @@ private:
     QString m_pinError;
     QString m_activeThreadId;
     QString m_activeThreadName;
+    QString m_activeCommunityId;
+    QString m_activeCommunityName;
     QString m_activeThreadAvatarUrl;
     QString m_activeThreadInitials;
     QString m_activeThreadAvatarBg;
@@ -688,6 +765,9 @@ private:
     qint64 m_activeThreadThemeFbid;
     qint64 m_activeThreadDisappearingTtl;
     QString m_activeThreadInviteLink;
+    QString m_activeThreadDescription;
+    int m_activeThreadMemberCount;
+    bool m_activeThreadIsCommunity;
     QHash<QString, QString> m_threadAccentColors;
     QString m_highlightedMessageId;
     QTimer *m_highlightTimer;
@@ -720,9 +800,18 @@ private:
     int m_voiceSeconds;
     QString m_voiceFilePath;
     QString m_voiceLastSentPath;
+    bool m_voicePreviewReady;
+    int m_voicePreviewDurationMs;
+    QString m_mediaPreviewPath;
+    bool m_mediaPreviewBusy;
     bool m_waitingCameraPhoto;
     BpsGeoLocator *m_geoLocator;
     QTimer *m_geoTimeout;
+    bool m_liveLocationActive;
+    QString m_liveLocationThreadId;
+    qint64 m_liveLocationEndMs;
+    qint64 m_liveLocationLastFixMs;
+    QTimer *m_liveLocationTimer;
     bool m_messagePopupVisible;
     QString m_messagePopupTitle;
     QString m_messagePopupBody;
@@ -733,6 +822,10 @@ private:
     QString m_giphyApiKey;
     QString m_gifError;
     QVariantList m_gifResults;
+    QNetworkReply *m_stickerReply;
+    bool m_stickerLoading;
+    QString m_stickerError;
+    QVariantList m_stickerResults;
 
     QString m_savedXs;
     QString m_savedCUser;
@@ -757,8 +850,10 @@ private:
     QString m_threadFilter;
     QString m_lastGlobalSearchQuery;
     QMap<QString, QString> m_searchHitSnippets;
+    QMap<QString, QString> m_communityNames;
 
     bb::cascades::ArrayDataModel *m_threadsModel;
+    bb::cascades::ArrayDataModel *m_communityThreadsModel;
     bb::cascades::ArrayDataModel *m_messagesModel;
     bb::cascades::ArrayDataModel *m_contactsModel;
     QTimer *m_contactSearchTimer;

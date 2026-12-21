@@ -2,6 +2,7 @@ import bb.cascades 1.4
 import bb.cascades.pickers 1.0
 import bb.multimedia 1.0
 import bb.system 1.2
+import Messenger 1.0
 
 Page {
     id: chatPage
@@ -9,6 +10,7 @@ Page {
     property string boundThreadId: ""
     property string draftText: ""
     property bool hasDraftText: false
+    property real pageWidth: ui.du(90)
     property real pageHeight: 720
     property real lastTouchY: 360
     property real reactPopupTop: 220
@@ -33,6 +35,7 @@ Page {
     property variant bulkForwardIds: []
     property variant emojiStyle
     property bool mentionOpen: false
+    property variant pendingMentions: []
     property string playingAudioPath: ""
     property string playingAudioTitle: ""
     property bool voiceIsPlaying: false
@@ -42,12 +45,25 @@ Page {
     property bool voiceSeeking: false
     property bool showScrollBottomBtn: false
     property string reactionDetailMsgId: ""
+    property string pendingVideoMsgId: ""
 
     signal backRequested()
+
+    function cleanup() {
+        backend.messageSent.disconnect(chatPage.clearComposer);
+        chatPage.backRequested.disconnect(chatPage.stopVoiceInline);
+        backend.messagesModel.itemUpdated.disconnect(chatPage.checkPendingVideo);
+        backend.messagesModel.itemsChanged.disconnect(chatPage.checkPendingVideo);
+        if (typeof emojiPicker !== "undefined" && emojiPicker && emojiPicker.cleanup) {
+            emojiPicker.cleanup();
+        }
+    }
 
     onCreationCompleted: {
         backend.messageSent.connect(chatPage.clearComposer);
         chatPage.backRequested.connect(chatPage.stopVoiceInline);
+        backend.messagesModel.itemUpdated.connect(chatPage.checkPendingVideo);
+        backend.messagesModel.itemsChanged.connect(chatPage.checkPendingVideo);
     }
 
     onBoundThreadIdChanged: {
@@ -64,21 +80,21 @@ Page {
     shortcuts: [
         Shortcut {
             key: "t"
-            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode
+            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen && !mediaPreviewSheet.opened && !locationSheet.opened
             onTriggered: {
                 msgList.scrollToPosition(ScrollPosition.Beginning, ScrollAnimation.Smooth);
             }
         },
         Shortcut {
             key: "b"
-            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode
+            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen && !mediaPreviewSheet.opened && !locationSheet.opened
             onTriggered: {
                 msgList.scrollToPosition(ScrollPosition.End, ScrollAnimation.Smooth);
             }
         },
         Shortcut {
             key: "r"
-            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode
+            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen && !mediaPreviewSheet.opened && !locationSheet.opened
             onTriggered: {
                 composer.requestFocus();
             }
@@ -130,6 +146,7 @@ Page {
         chatPage.draftText = "";
         chatPage.hasDraftText = false;
         chatPage.mentionOpen = false;
+        chatPage.pendingMentions = [];
         mentionModel.clear();
         if (chatPage.boundThreadId.length > 0) {
             backend.saveDraft(chatPage.boundThreadId, "");
@@ -151,6 +168,10 @@ Page {
         var q = m[1].toLowerCase();
         var parts = backend.activeThreadParticipants;
         var added = 0;
+        if (q.length === 0 || "everyone".indexOf(q) >= 0) {
+            mentionModel.append({ "id": 0, "name": "everyone", "mention_type": "t" });
+            added++;
+        }
         for (var i = 0; i < parts.length && added < 8; ++i) {
             var p = parts[i];
             if (!p || p.is_self || !p.name) {
@@ -164,12 +185,26 @@ Page {
         chatPage.mentionOpen = added > 0;
     }
 
-    function applyMention(name) {
-        if (!name || name.length === 0) {
+    function applyMention(item) {
+        var name = item && item.name ? ("" + item.name) : "";
+        if (name.length === 0) {
             return;
         }
         var cur = composer.text || "";
+        var m = /(^|\s)@[^\s@]*$/.exec(cur);
         var updated = cur.replace(/(^|\s)@[^\s@]*$/, "$1@" + name + " ");
+        if (m) {
+            var offset = m.index + m[1].length;
+            var mentionStr = "@" + name;
+            var list = chatPage.pendingMentions ? chatPage.pendingMentions.slice(0) : [];
+            list.push({
+                "id": Number(item.id || 0),
+                "offset": offset,
+                "length": mentionStr.length,
+                "type": item.mention_type ? ("" + item.mention_type) : "p"
+            });
+            chatPage.pendingMentions = list;
+        }
         composer.text = updated;
         chatPage.draftText = updated;
         chatPage.hasDraftText = updated.trim().length > 0;
@@ -199,8 +234,16 @@ Page {
         if (!url || url.length == 0) {
             return;
         }
+        var shared = backend.activeThreadSharedItems("photos");
+        var urls = [];
+        for (var i = 0; i < shared.length; ++i) {
+            var it = shared[i];
+            if (it && !it.is_video && it.image_url && it.image_url.length > 0) {
+                urls.push("" + it.image_url);
+            }
+        }
         var sheet = imageViewerDef.createObject();
-        sheet.setImage(url);
+        sheet.setGallery(url, urls);
         sheet.open();
     }
 
@@ -211,6 +254,32 @@ Page {
         var sheet = videoPlayerDef.createObject();
         sheet.setVideo(path, name || "", mime || "");
         sheet.open();
+    }
+
+    function requestVideoPlay(msgId, filePath, fileMime) {
+        if (filePath && filePath.length > 0) {
+            chatPage.pendingVideoMsgId = "";
+            chatPage.openVideoPlayer(filePath, "", fileMime || "");
+        } else {
+            chatPage.pendingVideoMsgId = msgId ? ("" + msgId) : "";
+        }
+    }
+
+    function checkPendingVideo() {
+        if (chatPage.pendingVideoMsgId.length === 0) {
+            return;
+        }
+        var n = backend.messagesModel.size();
+        for (var i = 0; i < n; ++i) {
+            var it = backend.messagesModel.value(i);
+            if (it && ("" + it.id) === chatPage.pendingVideoMsgId) {
+                if (it.file_path && it.file_path.length > 0) {
+                    chatPage.pendingVideoMsgId = "";
+                    chatPage.openVideoPlayer(it.file_path, "", it.file_mime || "");
+                }
+                return;
+            }
+        }
     }
 
     function openPollVoteSheet(pollId, question, options) {
@@ -406,7 +475,8 @@ Page {
                 chatPage.cancelEdit();
                 chatPage.clearComposer();
             } else {
-                backend.sendMessage(val);
+                backend.sendMessageWithMentions(val, chatPage.pendingMentions);
+                chatPage.pendingMentions = [];
                 composer.requestFocus();
             }
         }
@@ -440,7 +510,10 @@ Page {
         if (raw.length === 0) {
             return;
         }
-        var uri = raw.indexOf("file://") === 0 ? raw : ("file://" + raw);
+        var uri = backend.preparePlayableAudioUri(raw);
+        if (!uri || uri.length === 0) {
+            return;
+        }
         var cleanTitle = (title && ("" + title).trim().length > 0) ? ("" + title).trim() : "";
         var lowerT = cleanTitle.toLowerCase();
         if (cleanTitle.length === 0 || lowerT.indexOf("voice_note") === 0 || lowerT.indexOf("voicenote") === 0 || lowerT === "audio.ogg" || lowerT === "audio.m4a") {
@@ -454,9 +527,6 @@ Page {
         voicePlayer.stop();
         voicePlayer.reset();
         voicePlayer.sourceUrl = uri;
-        if (typeof voicePlayer.setSpeed === "function") {
-            voicePlayer.setSpeed(chatPage.audioSpeed);
-        }
         voicePlayer.play();
     }
 
@@ -497,6 +567,18 @@ Page {
         }
     }
 
+    function toggleVoicePreview() {
+        var p = backend.voicePreviewPath;
+        if (!p || p.length === 0) {
+            return;
+        }
+        if (chatPage.playingAudioPath === p) {
+            chatPage.toggleVoicePlayPause();
+        } else {
+            chatPage.playVoiceInline(p, backend.i18n.previewVoice);
+        }
+    }
+
     function stopVoiceInline() {
         voicePlayer.stop();
         voicePlayer.reset();
@@ -516,6 +598,9 @@ Page {
         attachedObjects: [
             LayoutUpdateHandler {
                 onLayoutFrameChanged: {
+                    if (layoutFrame.width > 0) {
+                        chatPage.pageWidth = layoutFrame.width;
+                    }
                     if (layoutFrame.height > 0) {
                         chatPage.pageHeight = layoutFrame.height;
                     }
@@ -963,6 +1048,66 @@ Page {
                     }
                 }
             }
+            Container {
+                preferredWidth: ui.du(5.0)
+                preferredHeight: ui.du(5.0)
+                verticalAlignment: VerticalAlignment.Center
+                layout: DockLayout {}
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            if (backend.activeThreadPinnedId.length > 0) {
+                                backend.setPinnedMessage(backend.activeThreadPinnedId, false);
+                            }
+                        }
+                    }
+                ]
+                Label {
+                    text: "\u00D7"
+                    horizontalAlignment: HorizontalAlignment.Center
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Medium
+                        fontWeight: FontWeight.Bold
+                        color: Color.create(backend.secondaryText)
+                    }
+                }
+            }
+        }
+
+        Container {
+            visible: backend.liveLocationActive
+            horizontalAlignment: HorizontalAlignment.Fill
+            background: Color.create(backend.surfaceBg)
+            leftPadding: ui.du(1.4)
+            rightPadding: ui.du(1.2)
+            topPadding: ui.du(0.6)
+            bottomPadding: ui.du(0.6)
+            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+            ImageView {
+                imageSource: "asset:///icons/ic_location.png"
+                filterColor: Color.create("#F59E0B")
+                loadEffect: ImageViewLoadEffect.None
+                preferredWidth: ui.du(3.0)
+                preferredHeight: ui.du(3.0)
+                rightMargin: ui.du(0.8)
+                verticalAlignment: VerticalAlignment.Center
+            }
+            Label {
+                text: backend.liveLocationRemainingText
+                verticalAlignment: VerticalAlignment.Center
+                layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                textStyle {
+                    fontSize: FontSize.XSmall
+                    fontWeight: FontWeight.Bold
+                    color: Color.create(backend.primaryText)
+                }
+            }
+            Button {
+                text: backend.i18n.stopLiveLocation
+                focusPolicy: FocusPolicy.None
+                onClicked: { backend.stopLiveLocation(); }
+            }
         }
 
         Container {
@@ -1001,6 +1146,9 @@ Page {
             property real audioProgress: chatPage.voiceProgress
             property string audioLiveTime: chatPage.voiceLiveTime
             property double audioSpeedVal: chatPage.audioSpeed
+            property bool gifPlaybackActive: !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !mediaPreviewSheet.opened && !locationSheet.opened && !chatPage.emojiPickerOpen
+            property string pendingVideoId: chatPage.pendingVideoMsgId
+            property real bubbleMaxW: Math.round(chatPage.pageWidth * 5.0 / 9.0)
             scrollRole: chatPage.emojiPickerOpen ? ScrollRole.None : ScrollRole.Main
             horizontalAlignment: HorizontalAlignment.Fill
             verticalAlignment: VerticalAlignment.Fill
@@ -1124,6 +1272,10 @@ Page {
                 chatPage.openVideoPlayer(path, name, mime);
             }
 
+            function playVideoItem(msgId, filePath, fileMime) {
+                chatPage.requestVideoPlay(msgId, filePath, fileMime);
+            }
+
             function copyText(text) {
                 backend.copyText(text);
             }
@@ -1203,6 +1355,13 @@ Page {
                 chatPage.openForwardSheet(messageId);
             }
 
+            function togglePinMsg(messageId) {
+                if (!messageId || messageId.length === 0) {
+                    return;
+                }
+                backend.setPinnedMessage(messageId, backend.activeThreadPinnedId !== messageId);
+            }
+
             function openDeleteDialog(messageId, isSelf) {
                 if (!messageId || messageId.length === 0) {
                     return;
@@ -1241,10 +1400,10 @@ Page {
             }
 
             function photoDispW(w, h) {
+                var maxW = Math.max(ui.du(20), msgList.bubbleMaxW - ui.du(3));
                 if (!w || !h || w <= 0 || h <= 0) {
-                    return ui.du(34);
+                    return Math.min(ui.du(34), maxW);
                 }
-                var maxW = ui.du(46);
                 var maxH = ui.du(44);
                 var scale = Math.min(maxW / w, maxH / h);
                 if (scale > 1.8) {
@@ -1254,10 +1413,10 @@ Page {
             }
 
             function photoDispH(w, h) {
+                var maxW = Math.max(ui.du(20), msgList.bubbleMaxW - ui.du(3));
                 if (!w || !h || w <= 0 || h <= 0) {
-                    return ui.du(34);
+                    return Math.min(ui.du(34), maxW);
                 }
-                var maxW = ui.du(46);
                 var maxH = ui.du(44);
                 var scale = Math.min(maxW / w, maxH / h);
                 if (scale > 1.8) {
@@ -1389,8 +1548,8 @@ Page {
                         }
 
                         Container {
-                            preferredWidth: ui.du(58)
-                            maxWidth: ui.du(60)
+                            preferredWidth: msgRow.ListItem.view.bubbleMaxW
+                            maxWidth: msgRow.ListItem.view.bubbleMaxW
                             layout: DockLayout {
                             }
 
@@ -1479,7 +1638,7 @@ Page {
                                     bottomMargin: 0
                                     textStyle {
                                         fontSize: FontSize.XXSmall
-                                        color: Color.create(backend.incomingTimeText)
+                                        color: Color.create(backend.secondaryText)
                                         textAlign: TextAlign.Center
                                     }
                                 }
@@ -1551,6 +1710,14 @@ Page {
                                         }
                                     },
                                     ActionItem {
+                                        title: (backend.activeThreadPinnedId === ListItemData.id) ? backend.i18n.unpinMessage : backend.i18n.pinMessage
+                                        imageSource: "asset:///icons/ic_info.png"
+                                        enabled: backend.connected && ListItemData.id && ListItemData.id.length > 0 && ListItemData.kind != "unsent"
+                                        onTriggered: {
+                                            msgRow.ListItem.view.togglePinMsg(ListItemData.id);
+                                        }
+                                    },
+                                    ActionItem {
                                         title: (backend.connected && ListItemData.is_self && ListItemData.kind != "unsent" && ListItemData.kind != "call" && ListItemData.kind != "poll" && ListItemData.text && ListItemData.text.length > 0) ? (backend.i18n.edit + " / " + backend.i18n.selectItems) : backend.i18n.selectItems
                                         imageSource: "asset:///icons/ic_compact.png"
                                         enabled: ListItemData.id && ListItemData.id.length > 0 && ListItemData.kind != "unsent"
@@ -1617,7 +1784,7 @@ Page {
                         Container {
                             id: bubbleWrap
                             property bool hasTail: !ListItemData.grouped_below && !ListItemData.photo_only
-                            maxWidth: ui.du(54)
+                            maxWidth: msgRow.ListItem.view.bubbleMaxW
                             layout: DockLayout {
                             }
                             gestureHandlers: [
@@ -1681,10 +1848,12 @@ Page {
                                 }
 
                                 Container {
-                                    visible: ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0
+                                    visible: (ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0) || (ListItemData.reply_to_id && ListItemData.reply_to_id.length > 0)
                                     horizontalAlignment: HorizontalAlignment.Fill
-                                    bottomPadding: ui.du(0.5)
-                                    layout: DockLayout {
+                                    bottomPadding: ui.du(0.6)
+                                    background: ListItemData.is_self ? Color.create("#26FFFFFF") : Color.create(backend.incomingSubCardBg)
+                                    layout: StackLayout {
+                                        orientation: LayoutOrientation.LeftToRight
                                     }
                                     gestureHandlers: [
                                         TapHandler {
@@ -1695,60 +1864,87 @@ Page {
                                             }
                                         }
                                     ]
-                                    ImageView {
-                                        imageSource: "asset:///icons/msg_box.amd"
-                                        filterColor: ListItemData.is_self ? Color.create("#4E32CC") : Color.create(backend.incomingSubCardBg)
-                                        loadEffect: ImageViewLoadEffect.None
-                                        horizontalAlignment: HorizontalAlignment.Fill
+                                    Container {
+                                        preferredWidth: ui.px(5)
                                         verticalAlignment: VerticalAlignment.Fill
+                                        background: Color.create(ListItemData.is_self ? "#FFFFFF" : "#0084FF")
                                     }
                                     Container {
-                                        leftPadding: ui.du(1.0)
-                                        rightPadding: ui.du(1.0)
+                                        layoutProperties: StackLayoutProperties {
+                                            spaceQuota: 1
+                                        }
+                                        leftPadding: ui.du(0.9)
+                                        rightPadding: ui.du(0.9)
                                         topPadding: ui.du(0.5)
                                         bottomPadding: ui.du(0.5)
                                         layout: StackLayout {
                                             orientation: LayoutOrientation.TopToBottom
                                         }
                                         Label {
-                                            text: backend.i18n.replyingToPrefix + (ListItemData.reply_to_sender && ListItemData.reply_to_sender.length > 0 ? ListItemData.reply_to_sender : backend.i18n.messageWord)
+                                            text: (ListItemData.reply_to_sender && ListItemData.reply_to_sender.length > 0) ? ListItemData.reply_to_sender : backend.i18n.messageWord
+                                            topMargin: 0
+                                            bottomMargin: ui.du(0.15)
                                             textStyle {
                                                 fontSize: FontSize.XXSmall
                                                 fontWeight: FontWeight.Bold
-                                                color: ListItemData.is_self ? Color.create("#D6EAFF") : Color.create(backend.secondaryText)
+                                                color: ListItemData.is_self ? Color.White : Color.create("#0084FF")
                                             }
                                         }
                                         Label {
-                                            text: ListItemData.reply_to_text
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            text: (ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0) ? ListItemData.reply_to_text : backend.i18n.messageWord
                                             textFormat: TextFormat.Plain
+                                            multiline: true
+                                            topMargin: 0
+                                            bottomMargin: 0
                                             textStyle {
                                                 base: msgRow.ListItem.view.emojiStyle
                                                 fontSize: FontSize.XSmall
-                                                color: Color.create(ListItemData.is_self ? "#FFFFFF" : backend.incomingText)
+                                                color: ListItemData.is_self ? Color.create("#E8F3FF") : Color.create(backend.secondaryText)
                                             }
                                         }
                                     }
                                 }
 
                                 Container {
-                                    visible: ListItemData.image_url && ListItemData.image_url.length > 0
+                                    visible: (ListItemData.image_url && ListItemData.image_url.length > 0) || !!ListItemData.is_video
                                     bottomPadding: ListItemData.photo_only ? 0 : ui.du(0.5)
                                     layout: DockLayout {
                                     }
+                                    attachedObjects: [
+                                        GifAnimator {
+                                            id: gifAnim
+                                            source: (ListItemData.is_gif && !ListItemData.is_video && ListItemData.image_url) ? ListItemData.image_url : ""
+                                            active: !!ListItemData.is_gif && !ListItemData.is_video && msgRow.ListItem.view.gifPlaybackActive
+                                        }
+                                    ]
                                     gestureHandlers: [
                                         TapHandler {
                                             onTapped: {
                                                 if (ListItemData.is_video) {
-                                                    if (ListItemData.file_path && ListItemData.file_path.length > 0) {
-                                                        msgRow.ListItem.view.openVideo(ListItemData.file_path, ListItemData.file_name, ListItemData.file_mime);
-                                                    }
+                                                    msgRow.ListItem.view.playVideoItem(ListItemData.id, ListItemData.file_path, ListItemData.file_mime);
                                                 } else {
                                                     msgRow.ListItem.view.openPhoto(ListItemData.image_url);
                                                 }
                                             }
                                         }
                                     ]
+                                    Container {
+                                        visible: !!ListItemData.is_video && (!ListItemData.image_url || ListItemData.image_url.length === 0)
+                                        preferredWidth: Math.min(ui.du(34.0), Math.max(ui.du(20.0), msgRow.ListItem.view.bubbleMaxW - ui.du(3.0)))
+                                        preferredHeight: ui.du(20.0)
+                                        background: Color.create("#1C1E21")
+                                    }
                                     ImageView {
+                                        visible: gifAnim.hasAnimation
+                                        image: gifAnim.frame
+                                        loadEffect: ImageViewLoadEffect.None
+                                        scalingMethod: ScalingMethod.AspectFit
+                                        preferredWidth: msgRow.ListItem.view.photoDispW(ListItemData.image_w, ListItemData.image_h)
+                                        preferredHeight: msgRow.ListItem.view.photoDispH(ListItemData.image_w, ListItemData.image_h)
+                                    }
+                                    ImageView {
+                                        visible: !gifAnim.hasAnimation && ListItemData.image_url && ListItemData.image_url.length > 0
                                         imageSource: ListItemData.image_url
                                         loadEffect: ImageViewLoadEffect.None
                                         scalingMethod: ScalingMethod.AspectFit
@@ -1756,9 +1952,9 @@ Page {
                                         preferredHeight: msgRow.ListItem.view.photoDispH(ListItemData.image_w, ListItemData.image_h)
                                     }
                                     Container {
-                                        visible: !!ListItemData.is_video
-                                        preferredWidth: ui.du(8.2)
-                                        preferredHeight: ui.du(8.2)
+                                        visible: !!ListItemData.is_video && !ListItemData.is_gif
+                                        preferredWidth: ui.du(8.8)
+                                        preferredHeight: ui.du(8.8)
                                         horizontalAlignment: HorizontalAlignment.Center
                                         verticalAlignment: VerticalAlignment.Center
                                         layout: DockLayout {
@@ -1770,12 +1966,42 @@ Page {
                                             horizontalAlignment: HorizontalAlignment.Fill
                                             verticalAlignment: VerticalAlignment.Fill
                                         }
+                                        ActivityIndicator {
+                                            running: !ListItemData.file_path || ListItemData.file_path.length === 0 || (msgRow.ListItem.view.pendingVideoId === ListItemData.id)
+                                            visible: running
+                                            preferredWidth: ui.du(8.0)
+                                            preferredHeight: ui.du(8.0)
+                                            horizontalAlignment: HorizontalAlignment.Center
+                                            verticalAlignment: VerticalAlignment.Center
+                                        }
                                         Label {
-                                            text: (ListItemData.file_path && ListItemData.file_path.length > 0) ? "\u25B6" : "..."
+                                            text: "\u25B6"
                                             horizontalAlignment: HorizontalAlignment.Center
                                             verticalAlignment: VerticalAlignment.Center
                                             textStyle {
-                                                fontSize: FontSize.Large
+                                                fontSize: (!ListItemData.file_path || ListItemData.file_path.length === 0 || (msgRow.ListItem.view.pendingVideoId === ListItemData.id)) ? FontSize.Medium : FontSize.Large
+                                                fontWeight: FontWeight.Bold
+                                                color: Color.White
+                                            }
+                                        }
+                                    }
+                                    Container {
+                                        visible: !!ListItemData.is_gif
+                                        horizontalAlignment: HorizontalAlignment.Left
+                                        verticalAlignment: VerticalAlignment.Bottom
+                                        leftMargin: ui.du(0.8)
+                                        bottomMargin: ui.du(0.8)
+                                        leftPadding: ui.du(0.9)
+                                        rightPadding: ui.du(0.9)
+                                        topPadding: ui.du(0.25)
+                                        bottomPadding: ui.du(0.25)
+                                        background: Color.create("#B8000000")
+                                        Label {
+                                            text: ListItemData.is_video ? "GIF \u25B6" : "GIF"
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                fontSize: FontSize.XXSmall
                                                 fontWeight: FontWeight.Bold
                                                 color: Color.White
                                             }
@@ -1982,7 +2208,7 @@ Page {
                                 }
 
                                 Container {
-                                    visible: !ListItemData.is_audio && (ListItemData.kind == "file" || (ListItemData.file_name && ListItemData.file_name.length > 0) || (ListItemData.file_path && ListItemData.file_path.length > 0)) && !(ListItemData.is_video && ListItemData.image_url && ListItemData.image_url.length > 0 && ListItemData.file_path && ListItemData.file_path.length > 0)
+                                    visible: !ListItemData.is_audio && !ListItemData.is_video && (ListItemData.kind == "file" || (ListItemData.file_name && ListItemData.file_name.length > 0) || (ListItemData.file_path && ListItemData.file_path.length > 0))
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     topMargin: ui.du(0.3)
                                     bottomMargin: ui.du(0.3)
@@ -2107,8 +2333,8 @@ Page {
                                                 loadEffect: ImageViewLoadEffect.None
                                                 scalingMethod: ScalingMethod.AspectFill
                                                 horizontalAlignment: HorizontalAlignment.Fill
-                                                preferredWidth: ui.du(48)
-                                                maxWidth: ui.du(50)
+                                                preferredWidth: Math.max(ui.du(20), msgRow.ListItem.view.bubbleMaxW - ui.du(4))
+                                                maxWidth: Math.max(ui.du(20), msgRow.ListItem.view.bubbleMaxW - ui.du(4))
                                                 preferredHeight: ui.du(20)
                                             }
                                         }
@@ -2561,23 +2787,174 @@ Page {
             Container {
                 rightMargin: ui.du(0.8)
                 verticalAlignment: VerticalAlignment.Center
-                Button {
+                leftPadding: ui.du(1.4)
+                rightPadding: ui.du(1.4)
+                topPadding: ui.du(1.1)
+                bottomPadding: ui.du(1.1)
+                background: Color.create(backend.surfaceBg)
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            backend.cancelVoiceRecord();
+                        }
+                    }
+                ]
+                Label {
                     text: backend.i18n.cancel
-                    focusPolicy: FocusPolicy.None
-                    onClicked: {
-                        backend.cancelVoiceRecord();
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Small
+                        fontWeight: FontWeight.Bold
+                        color: Color.create(backend.secondaryText)
+                    }
+                }
+            }
+
+            Container {
+                rightMargin: ui.du(0.8)
+                verticalAlignment: VerticalAlignment.Center
+                leftPadding: ui.du(1.4)
+                rightPadding: ui.du(1.4)
+                topPadding: ui.du(1.1)
+                bottomPadding: ui.du(1.1)
+                background: Color.create(backend.surfaceBg)
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            backend.stopVoiceForPreview();
+                        }
+                    }
+                ]
+                Label {
+                    text: backend.i18n.previewVoice
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Small
+                        fontWeight: FontWeight.Bold
+                        color: Color.create(backend.primaryText)
                     }
                 }
             }
 
             Container {
                 verticalAlignment: VerticalAlignment.Center
-                Button {
+                leftPadding: ui.du(1.8)
+                rightPadding: ui.du(1.8)
+                topPadding: ui.du(1.1)
+                bottomPadding: ui.du(1.1)
+                background: Color.create("#0084FF")
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            backend.stopAndSendVoice();
+                        }
+                    }
+                ]
+                Label {
                     text: backend.i18n.send
-                    appearance: ControlAppearance.Primary
-                    focusPolicy: FocusPolicy.None
-                    onClicked: {
-                        backend.stopAndSendVoice();
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Small
+                        fontWeight: FontWeight.Bold
+                        color: Color.White
+                    }
+                }
+            }
+        }
+
+        Container {
+            visible: !backend.voiceRecording && backend.voicePreviewReady
+            horizontalAlignment: HorizontalAlignment.Fill
+            background: Color.create(backend.composerBarBg)
+            leftPadding: ui.du(1.4)
+            rightPadding: ui.du(1.4)
+            topPadding: ui.du(0.9)
+            bottomPadding: ui.du(0.9)
+            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+            Container {
+                rightMargin: ui.du(0.8)
+                verticalAlignment: VerticalAlignment.Center
+                leftPadding: ui.du(1.4)
+                rightPadding: ui.du(1.4)
+                topPadding: ui.du(1.1)
+                bottomPadding: ui.du(1.1)
+                background: Color.create(backend.surfaceBg)
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            chatPage.stopVoiceInline();
+                            backend.cancelVoiceRecord();
+                        }
+                    }
+                ]
+                Label {
+                    text: backend.i18n.discard
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Small
+                        fontWeight: FontWeight.Bold
+                        color: Color.create("#EF4444")
+                    }
+                }
+            }
+            Container {
+                rightMargin: ui.du(0.8)
+                verticalAlignment: VerticalAlignment.Center
+                leftPadding: ui.du(1.4)
+                rightPadding: ui.du(1.4)
+                topPadding: ui.du(1.1)
+                bottomPadding: ui.du(1.1)
+                background: Color.create(backend.surfaceBg)
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            chatPage.toggleVoicePreview();
+                        }
+                    }
+                ]
+                Label {
+                    text: (chatPage.playingAudioPath === backend.voicePreviewPath && voicePlayer.mediaState == MediaState.Started) ? "||" : ("\u25B6 " + backend.i18n.previewVoice)
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Small
+                        fontWeight: FontWeight.Bold
+                        color: Color.create(backend.primaryText)
+                    }
+                }
+            }
+            Label {
+                text: backend.voiceDurationText
+                verticalAlignment: VerticalAlignment.Center
+                horizontalAlignment: HorizontalAlignment.Center
+                layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                textStyle {
+                    fontSize: FontSize.Small
+                    fontWeight: FontWeight.Bold
+                    color: Color.create(backend.primaryText)
+                }
+            }
+            Container {
+                verticalAlignment: VerticalAlignment.Center
+                leftPadding: ui.du(1.8)
+                rightPadding: ui.du(1.8)
+                topPadding: ui.du(1.1)
+                bottomPadding: ui.du(1.1)
+                background: Color.create("#0084FF")
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            chatPage.stopVoiceInline();
+                            backend.sendRecordedVoice();
+                        }
+                    }
+                ]
+                Label {
+                    text: backend.i18n.send
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Small
+                        fontWeight: FontWeight.Bold
+                        color: Color.White
                     }
                 }
             }
@@ -2638,7 +3015,7 @@ Page {
                 onTriggered: {
                     var item = mentionModel.data(indexPath);
                     if (item && item.name) {
-                        chatPage.applyMention(item.name);
+                        chatPage.applyMention(item);
                     }
                 }
                 listItemComponents: [
@@ -2765,7 +3142,7 @@ Page {
         }
 
         Container {
-            visible: !backend.voiceRecording && !chatPage.bulkSelectMode
+            visible: !backend.voiceRecording && !backend.voicePreviewReady && !chatPage.bulkSelectMode
             horizontalAlignment: HorizontalAlignment.Fill
             background: Color.create(backend.composerBarBg)
             leftPadding: ui.du(1.1)
@@ -3053,7 +3430,7 @@ Page {
         }
 
         Container {
-            visible: chatPage.attachMenuOpen && !backend.voiceRecording
+            visible: chatPage.attachMenuOpen && !backend.voiceRecording && !backend.voicePreviewReady
             horizontalAlignment: HorizontalAlignment.Fill
             preferredHeight: backend.lightMode ? ui.px(2) : ui.px(1)
             background: Color.create(backend.dividerColor)
@@ -3061,7 +3438,7 @@ Page {
 
         // Messenger-style bottom attachment tray (+ menu)
         Container {
-            visible: chatPage.attachMenuOpen && !backend.voiceRecording
+            visible: chatPage.attachMenuOpen && !backend.voiceRecording && !backend.voicePreviewReady
             horizontalAlignment: HorizontalAlignment.Fill
             background: Color.create(backend.composerBarBg)
             leftPadding: ui.du(1.0)
@@ -3260,7 +3637,7 @@ Page {
                     TapHandler {
                         onTapped: {
                             chatPage.attachMenuOpen = false;
-                            backend.sendCurrentLocation();
+                            locationSheet.open();
                         }
                     }
                 ]
@@ -3349,14 +3726,15 @@ Page {
         }
 
         Container {
-            visible: chatPage.emojiPickerOpen && !backend.voiceRecording
+            visible: chatPage.emojiPickerOpen && !backend.voiceRecording && !backend.voicePreviewReady
             horizontalAlignment: HorizontalAlignment.Fill
             preferredHeight: backend.lightMode ? ui.px(2) : ui.px(1)
             background: Color.create(backend.dividerColor)
         }
 
         EmojiPicker {
-            visible: chatPage.emojiPickerOpen && !backend.voiceRecording
+            id: emojiPicker
+            visible: chatPage.emojiPickerOpen && !backend.voiceRecording && !backend.voicePreviewReady
             onPicked: {
                 composer.text = composer.text + emoji;
                 chatPage.draftText = composer.text;
@@ -3614,6 +3992,13 @@ Page {
             id: voicePlayer
             onMediaStateChanged: {
                 chatPage.voiceIsPlaying = (mediaState == MediaState.Started);
+                if (mediaState == MediaState.Started && chatPage.audioSpeed !== 1.0 && typeof voicePlayer.setSpeed === "function") {
+                    voicePlayer.setSpeed(chatPage.audioSpeed);
+                }
+            }
+            onError: {
+                console.log("voicePlayer error: " + mediaError + " pos=" + position);
+                chatPage.stopVoiceInline();
             }
             onPositionChanged: {
                 chatPage.voiceLiveTime = chatPage.formatVoiceMs(position);
@@ -3639,10 +4024,17 @@ Page {
             title: backend.i18n.pickMediaTitle
             onFileSelected: {
                 var cap = (chatPage.draftText.length > 0 ? chatPage.draftText : composer.text).trim();
-                if (selectedFiles.length > 1) {
-                    backend.sendMediaBatch(selectedFiles);
-                } else if (selectedFiles.length === 1) {
+                if (selectedFiles.length === 1) {
+                    var lp = ("" + selectedFiles[0]).toLowerCase();
+                    if (lp.indexOf(".jpg") > 0 || lp.indexOf(".jpeg") > 0 || lp.indexOf(".png") > 0 || lp.indexOf(".webp") > 0 || lp.indexOf(".bmp") > 0) {
+                        backend.openMediaPreview(selectedFiles[0]);
+                        mediaPreviewCaption.text = cap;
+                        mediaPreviewSheet.open();
+                        return;
+                    }
                     backend.sendMedia(selectedFiles[0]);
+                } else if (selectedFiles.length > 1) {
+                    backend.sendMediaBatch(selectedFiles);
                 }
                 if (selectedFiles.length > 0 && cap.length > 0) {
                     backend.sendMessage(cap);
@@ -4070,6 +4462,100 @@ Page {
                                 }
                             }
                         ]
+                    }
+                }
+            }
+        },
+        Sheet {
+            id: mediaPreviewSheet
+            Page {
+                titleBar: TitleBar {
+                    title: backend.i18n.photoPreviewTitle
+                    dismissAction: ActionItem {
+                        title: backend.i18n.cancel
+                        onTriggered: { mediaPreviewSheet.close(); }
+                    }
+                    acceptAction: ActionItem {
+                        title: backend.i18n.send
+                        enabled: !backend.mediaPreviewBusy && backend.mediaPreviewPath.length > 0
+                        onTriggered: {
+                            var cap = mediaPreviewCaption.text.trim();
+                            backend.sendMediaWithCaption(backend.mediaPreviewPath, cap);
+                            if (cap.length > 0 && composer.text.trim() === cap) {
+                                chatPage.clearComposer();
+                            }
+                            mediaPreviewSheet.close();
+                        }
+                    }
+                }
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    verticalAlignment: VerticalAlignment.Fill
+                    background: Color.create(backend.pageBg)
+                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                        background: Color.Black
+                        layout: DockLayout {}
+                        ImageView {
+                            imageSource: backend.mediaPreviewUrl
+                            loadEffect: ImageViewLoadEffect.None
+                            scalingMethod: ScalingMethod.AspectFit
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            verticalAlignment: VerticalAlignment.Fill
+                        }
+                    }
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        background: Color.create(backend.composerBarBg)
+                        leftPadding: ui.du(1.4)
+                        rightPadding: ui.du(1.4)
+                        topPadding: ui.du(1.0)
+                        bottomPadding: ui.du(1.2)
+                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                        Button {
+                            rightMargin: ui.du(0.8)
+                            text: backend.i18n.rotatePhoto
+                            enabled: !backend.mediaPreviewBusy
+                            focusPolicy: FocusPolicy.None
+                            onClicked: { backend.rotatePreviewImage(); }
+                        }
+                        TextField {
+                            id: mediaPreviewCaption
+                            hintText: backend.i18n.captionHint
+                            textStyle.base: chatPage.emojiStyle
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                        }
+                    }
+                }
+            }
+        },
+        Sheet {
+            id: locationSheet
+            Page {
+                titleBar: TitleBar {
+                    title: backend.i18n.attachLocation
+                    dismissAction: ActionItem {
+                        title: backend.i18n.cancel
+                        onTriggered: { locationSheet.close(); }
+                    }
+                }
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    verticalAlignment: VerticalAlignment.Fill
+                    background: Color.create(backend.pageBg)
+                    StandardListItem {
+                        title: backend.i18n.attachLocation
+                        gestureHandlers: [ TapHandler { onTapped: { backend.sendCurrentLocation(); locationSheet.close(); } } ]
+                    }
+                    StandardListItem {
+                        title: backend.i18n.liveLocation15m
+                        gestureHandlers: [ TapHandler { onTapped: { backend.startLiveLocation(15); locationSheet.close(); } } ]
+                    }
+                    StandardListItem {
+                        title: backend.i18n.liveLocation30m
+                        gestureHandlers: [ TapHandler { onTapped: { backend.startLiveLocation(30); locationSheet.close(); } } ]
                     }
                 }
             }

@@ -18,3 +18,16 @@ type LSUpsertFolderSeenTimestamp struct {
 
 	Unrecognized map[int]any `json:",omitempty"`
 }
+
+type LSPopulateCommunityFolderData struct {
+	CommunityID             int64  `index:"0" json:",omitempty"`
+	FolderThreadKey         int64  `index:"1" json:",omitempty"`
+	Name                    string `index:"2" json:",omitempty"`
+	Description             string `index:"3" json:",omitempty"`
+	MemberCount             int64  `index:"4" json:",omitempty"`
+	PictureURL              string `index:"5" json:",omitempty"`
+	PictureURLFallback      string `index:"6" json:",omitempty"`
+	LastActivityTimestampMs int64  `index:"8" json:",omitempty"`
+
+	Unrecognized map[int]any `json:",omitempty"`
+}

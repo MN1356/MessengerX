@@ -88,6 +88,7 @@ type Status struct {
 	HistoryStatus   string `json:"history_status,omitempty"`
 	UserID          string `json:"user_id"`
 	Name            string `json:"name"`
+	Username        string `json:"username,omitempty"`
 	Email           string `json:"email,omitempty"`
 	AvatarPath      string `json:"avatar_path,omitempty"`
 	LastError       string     `json:"last_error,omitempty"`
@@ -119,6 +120,7 @@ type MessageSearchResult struct {
 type Thread struct {
 	ID                   int64  `json:"id"`
 	Name                 string `json:"name"`
+	PeerNickname         string `json:"peer_nickname,omitempty"`
 	Snippet              string `json:"snippet"`
 	LastActivityMs       int64  `json:"last_activity_ms"`
 	UnreadCount          int64  `json:"unread_count"`
@@ -137,8 +139,11 @@ type Thread struct {
 	DeliveredWatermarkMs int64  `json:"delivered_watermark_ms,omitempty"`
 	CustomEmoji          string `json:"custom_emoji,omitempty"`
 	ThemeFbid            int64  `json:"theme_fbid,omitempty"`
-	DisappearingTtl      int64  `json:"disappearing_ttl,omitempty"`
-	InviteLink           string `json:"invite_link,omitempty"`
+	DisappearingTtl          int64  `json:"disappearing_ttl,omitempty"`
+	InviteLink               string `json:"invite_link,omitempty"`
+	Description              string `json:"description,omitempty"`
+	MemberCount              int64  `json:"member_count,omitempty"`
+	PendingJoinRequestsCount int64  `json:"pending_join_requests_count,omitempty"`
 }
 
 // ParticipantView represents a group or chat participant.
@@ -163,9 +168,10 @@ type PollOptionView struct {
 type Message struct {
 	ID            string            `json:"id"`
 	ThreadID      int64             `json:"thread_id"`
-	SenderID      int64             `json:"sender_id"`
-	SenderName    string            `json:"sender_name"`
-	Text          string            `json:"text"`
+	SenderID       int64             `json:"sender_id"`
+	SenderName     string            `json:"sender_name"`
+	SenderNickname string            `json:"sender_nickname,omitempty"`
+	Text           string            `json:"text"`
 	Kind          string            `json:"kind,omitempty"`
 	CallType      string            `json:"call_type,omitempty"`
 	CallMissed    bool              `json:"call_missed,omitempty"`
@@ -227,9 +233,10 @@ type msgRange struct {
 }
 
 type persistedCache struct {
-	Contacts map[int64]string     `json:"contacts,omitempty"`
-	Threads  map[int64]*Thread    `json:"threads,omitempty"`
-	Messages map[int64][]*Message `json:"messages,omitempty"`
+	Contacts        map[int64]string           `json:"contacts,omitempty"`
+	Threads         map[int64]*Thread          `json:"threads,omitempty"`
+	Messages        map[int64][]*Message       `json:"messages,omitempty"`
+	ThreadNicknames map[int64]map[int64]string `json:"thread_nicknames,omitempty"`
 }
 
 // Manager owns the messagix client, whatsmeow E2EE client, local cache, and event stream.
@@ -276,6 +283,7 @@ type Manager struct {
 	pinRestoreInFlight bool
 	userID             int64
 	userName           string
+	userUsername       string
 	userEmail          string
 	userAvatarPath     string
 	userAvatarURL      string
@@ -286,6 +294,7 @@ type Manager struct {
 	contactsSynced        bool
 	contactFetchTried     map[int64]bool
 	communityMembersTried map[int64]bool
+	communityFoldersTried map[int64]bool
 	contactOnline         map[int64]bool
 	contactLastActive  map[int64]int64
 	presenceSubscribed map[int64]bool
@@ -299,7 +308,8 @@ type Manager struct {
 	threadDeliveredMs  map[int64]map[int64]int64
 	threadCustomPic    map[int64]bool
 	presenceVisible    bool
-	avatarLookupsTried   map[int64]bool
+	sendReadReceipts   bool
+	avatarLookupsTried map[int64]bool
 	avatarInFlight       map[string]bool
 	avatarSem            chan struct{}
 	avatarBackfillMu     sync.Mutex
@@ -311,7 +321,9 @@ type Manager struct {
 	snippetBackfillMu    sync.Mutex
 	snippetBackfillTried map[int64]bool
 	persistMu            sync.Mutex
-	persistStateMu     sync.Mutex
+	persistStateMu       sync.Mutex
+	persistTimerMu       sync.Mutex
+	persistTimer         *time.Timer
 	lastSavedCookies   map[string]string
 	messages           map[int64][]*Message
 	msgSeen        map[int64]map[string]struct{}
@@ -347,6 +359,7 @@ func NewManager(st *store.Store, logger zerolog.Logger, logs *logbuf.RingWriter)
 		contacts:              make(map[int64]string),
 		contactFetchTried:     make(map[int64]bool),
 		communityMembersTried: make(map[int64]bool),
+		communityFoldersTried: make(map[int64]bool),
 		contactOnline:         make(map[int64]bool),
 		contactLastActive:  make(map[int64]int64),
 		presenceSubscribed: make(map[int64]bool),
@@ -360,9 +373,10 @@ func NewManager(st *store.Store, logger zerolog.Logger, logs *logbuf.RingWriter)
 		threadDeliveredMs:  make(map[int64]map[int64]int64),
 		threadCustomPic:    make(map[int64]bool),
 		presenceVisible:    true,
-		avatarLookupsTried:   make(map[int64]bool),
+		sendReadReceipts:   true,
+		avatarLookupsTried: make(map[int64]bool),
 		avatarInFlight:       make(map[string]bool),
-		avatarSem:            make(chan struct{}, 4),
+		avatarSem:            make(chan struct{}, 8),
 		linkPreviewCache:     make(map[string]*linkPreviewData),
 		linkPreviewInFlight:  make(map[string]bool),
 		linkPreviewWaiters:   make(map[string][]linkPreviewTarget),
@@ -426,6 +440,7 @@ func (m *Manager) LoadSavedSync() (*store.State, error) {
 	m.loginDevice = ld
 	m.userID = st.UserID
 	m.userName = st.UserName
+	m.userUsername = st.UserUsername
 	m.userEmail = st.UserEmail
 	m.historyDevice = hd
 	m.lastSavedCookies = maps.Clone(st.Cookies)
@@ -525,6 +540,19 @@ func (m *Manager) loadCacheIntoMemory() {
 			m.threads[k] = th
 		}
 	}
+	for tid, nicks := range pc.ThreadNicknames {
+		if len(nicks) == 0 {
+			continue
+		}
+		if m.threadNicknames[tid] == nil {
+			m.threadNicknames[tid] = make(map[int64]string, len(nicks))
+		}
+		for cid, nick := range nicks {
+			if nick != "" {
+				m.threadNicknames[tid][cid] = nick
+			}
+		}
+	}
 	for tid, list := range pc.Messages {
 		seen := make(map[string]struct{}, len(list))
 		clean := make([]*Message, 0, len(list))
@@ -546,6 +574,15 @@ func (m *Manager) loadCacheIntoMemory() {
 	}
 }
 
+func (m *Manager) schedulePersistCacheSnapshot() {
+	m.persistTimerMu.Lock()
+	defer m.persistTimerMu.Unlock()
+	if m.persistTimer != nil {
+		m.persistTimer.Stop()
+	}
+	m.persistTimer = time.AfterFunc(2*time.Second, m.persistCacheSnapshot)
+}
+
 func (m *Manager) persistCacheSnapshot() {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
@@ -556,9 +593,24 @@ func (m *Manager) persistCacheSnapshot() {
 		return
 	}
 	pc := persistedCache{
-		Contacts: make(map[int64]string, len(m.contacts)),
-		Threads:  make(map[int64]*Thread, len(m.threads)),
-		Messages: make(map[int64][]*Message, len(m.messages)),
+		Contacts:        make(map[int64]string, len(m.contacts)),
+		Threads:         make(map[int64]*Thread, len(m.threads)),
+		Messages:        make(map[int64][]*Message, len(m.messages)),
+		ThreadNicknames: make(map[int64]map[int64]string),
+	}
+	for tid, nicks := range m.threadNicknames {
+		if len(nicks) == 0 {
+			continue
+		}
+		cp := make(map[int64]string, len(nicks))
+		for cid, nick := range nicks {
+			if nick != "" {
+				cp[cid] = nick
+			}
+		}
+		if len(cp) > 0 {
+			pc.ThreadNicknames[tid] = cp
+		}
 	}
 	for k, v := range m.contacts {
 		pc.Contacts[k] = v
@@ -799,6 +851,7 @@ func (m *Manager) loginWithSession(
 		m.historyStatus = ""
 		m.userAvatarPath = ""
 		m.userAvatarURL = ""
+		m.userUsername = ""
 		m.userEmail = ""
 	}
 	if m.pendingLoginEmail != "" {
@@ -845,6 +898,7 @@ func (m *Manager) loginWithSession(
 		m.threadDeliveredMs = make(map[int64]map[int64]int64)
 		m.threadCustomPic = make(map[int64]bool)
 		m.avatarLookupsTried = make(map[int64]bool)
+		m.communityFoldersTried = make(map[int64]bool)
 		m.avatarInFlight = make(map[string]bool)
 		m.messages = make(map[int64][]*Message)
 		m.msgSeen = make(map[int64]map[string]struct{})
@@ -876,6 +930,109 @@ func (m *Manager) loginWithSession(
 	return nil
 }
 
+func isDefaultFacebookAvatarURL(u string) bool {
+	return strings.Contains(u, "/t1.30497-1/")
+}
+
+func normalizeCommunityFolderKey(k int64) int64 {
+	if k < 0 {
+		k = -k
+	}
+	if k < 1000 {
+		return 0
+	}
+	return k
+}
+
+func (m *Manager) resolveCommunityFolders() {
+	m.mu.Lock()
+	cli := m.cli
+	if cli == nil || !m.loggedIn || !m.connected {
+		m.mu.Unlock()
+		return
+	}
+	seen := make(map[int64]bool)
+	var pending []int64
+	for _, th := range m.threads {
+		if th == nil || th.ParentThreadKey <= 0 {
+			continue
+		}
+		pk := th.ParentThreadKey
+		if seen[pk] || m.communityFoldersTried[pk] {
+			continue
+		}
+		parent := m.threads[pk]
+		hasName := parent != nil && strings.TrimSpace(parent.Name) != "" && !strings.HasPrefix(parent.Name, "Thread ")
+		hasAv := parent != nil && (parent.AvatarPath != "" || m.threadAvatarURL[pk] != "")
+		if hasName && hasAv {
+			continue
+		}
+		seen[pk] = true
+		m.communityFoldersTried[pk] = true
+		pending = append(pending, pk)
+	}
+	m.mu.Unlock()
+
+	if len(pending) == 0 {
+		return
+	}
+
+	updatedAny := false
+	for _, pk := range pending {
+		taskSucceeded := false
+		for _, tryKey := range []int64{-pk, pk} {
+			m.mu.RLock()
+			parent := m.threads[pk]
+			hasName := parent != nil && strings.TrimSpace(parent.Name) != "" && !strings.HasPrefix(parent.Name, "Thread ")
+			m.mu.RUnlock()
+			if hasName {
+				break
+			}
+			reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			resp, err := cli.ExecuteTasks(reqCtx, &socket.FetchAdditionalThreadData{ThreadKey: tryKey})
+			cancel()
+			if err == nil {
+				taskSucceeded = true
+				if resp != nil {
+					m.mu.Lock()
+					m.ingestTableLocked(resp, false)
+					m.mu.Unlock()
+				}
+			}
+		}
+
+		var name string
+		var hasAvatar bool
+		found := false
+		m.mu.Lock()
+		if !taskSucceeded {
+			delete(m.communityFoldersTried, pk)
+		}
+		if p := m.threads[pk]; p != nil {
+			hasName := strings.TrimSpace(p.Name) != "" && !strings.HasPrefix(p.Name, "Thread ")
+			hasAvatar = p.AvatarPath != "" || m.threadAvatarURL[pk] != ""
+			if hasName || hasAvatar {
+				found = true
+				if hasName {
+					name = p.Name
+				}
+				if p.ThreadType == 0 {
+					p.ThreadType = int64(table.COMMUNITY_FOLDER)
+				}
+				cp := *p
+				m.pushEventLocked(Event{Type: "thread_update", ThreadID: p.ID, Thread: &cp})
+				updatedAny = true
+			}
+		}
+		m.mu.Unlock()
+
+		m.logger.Info().Int64("community_id", pk).Bool("found", found).Bool("has_avatar", hasAvatar).Str("name", name).Msg("Resolved community folder")
+	}
+	if updatedAny {
+		m.schedulePersistCacheSnapshot()
+	}
+}
+
 // Logout disconnects both clients and clears saved credentials, E2EE device, and cache.
 func (m *Manager) Logout() error {
 	m.disconnectCurrent()
@@ -890,6 +1047,7 @@ func (m *Manager) Logout() error {
 	m.historyStatus = ""
 	m.userID = 0
 	m.userName = ""
+	m.userUsername = ""
 	m.userEmail = ""
 	m.userAvatarPath = ""
 	m.userAvatarURL = ""
@@ -899,6 +1057,7 @@ func (m *Manager) Logout() error {
 	m.contactsSynced = false
 	m.contactFetchTried = make(map[int64]bool)
 	m.communityMembersTried = make(map[int64]bool)
+	m.communityFoldersTried = make(map[int64]bool)
 	m.contactOnline = make(map[int64]bool)
 	m.contactLastActive = make(map[int64]int64)
 	m.presenceSubscribed = make(map[int64]bool)
@@ -988,6 +1147,7 @@ func (m *Manager) SwitchAccount(ctx context.Context, userID int64) (*Status, err
 	m.mu.Lock()
 	m.authBlocked = false
 	m.historyDevice = histDev
+	m.userUsername = saved.UserUsername
 	m.userEmail = saved.UserEmail
 	m.mu.Unlock()
 
@@ -1078,6 +1238,7 @@ func (m *Manager) Status() Status {
 		HistoryStatus:   m.historyStatus,
 		UserID:          uid,
 		Name:            m.userName,
+		Username:        m.userUsername,
 		Email:           m.userEmail,
 		AvatarPath:      m.userAvatarPath,
 		LastError:       m.lastError,
@@ -1192,10 +1353,36 @@ func (m *Manager) Threads() ([]Thread, error) {
 	return m.sortedThreadsLocked(), nil
 }
 
+func (m *Manager) resolvePeerNicknameLocked(th *Thread) string {
+	if th == nil {
+		return ""
+	}
+	tt := th.ThreadType
+	if tt != 0 && tt != 1 && tt != 7 && tt != 10 && tt != 13 && tt != 15 {
+		return ""
+	}
+	nicks := m.threadNicknames[th.ID]
+	if len(nicks) == 0 {
+		return ""
+	}
+	if n := strings.TrimSpace(nicks[th.ID]); n != "" {
+		return n
+	}
+	for cid, n := range nicks {
+		if cid != m.userID {
+			if clean := strings.TrimSpace(n); clean != "" {
+				return clean
+			}
+		}
+	}
+	return ""
+}
+
 func (m *Manager) sortedThreadsLocked() []Thread {
 	out := make([]Thread, 0, len(m.threads))
 	for _, th := range m.threads {
 		cp := *th
+		cp.PeerNickname = m.resolvePeerNicknameLocked(th)
 		if strings.TrimSpace(cp.Snippet) == "" {
 			cp.Snippet = m.latestMessageSnippetLocked(th.ID)
 		}
@@ -1437,6 +1624,7 @@ func (m *Manager) persistStateFull(
 		platStr = plat.String()
 	}
 	m.mu.RLock()
+	userUsername := m.userUsername
 	userEmail := m.userEmail
 	m.mu.RUnlock()
 	if err := m.store.Save(&store.State{
@@ -1446,6 +1634,7 @@ func (m *Manager) persistStateFull(
 		LoginDevice:   rawLD,
 		UserID:        userID,
 		UserName:      userName,
+		UserUsername:  userUsername,
 		UserEmail:     userEmail,
 		HistoryDevice: rawDev,
 	}); err != nil {
@@ -1459,6 +1648,7 @@ func (m *Manager) persistStateFull(
 			LoginDevice:   rawLD,
 			UserID:        userID,
 			UserName:      userName,
+			UserUsername:  userUsername,
 			UserEmail:     userEmail,
 			HistoryDevice: rawDev,
 		})
@@ -1814,6 +2004,9 @@ func (m *Manager) decodeArchiveItem(
 	if err != nil {
 		return nil
 	}
+	if decoded.FBApplication == nil {
+		decoded.FBApplication = &app
+	}
 	if ca := decoded.GetConsumerApplication().GetPayload().GetContent(); ca != nil && (ca.GetReactionMessage() != nil || ca.GetEditMessage() != nil) {
 		return nil
 	}
@@ -1861,6 +2054,12 @@ func (m *Manager) decodeArchiveItem(
 		}
 		text = editedText
 	}
+	var replyToID, replyToSender, replyToText string
+	if wa.replyToID != "" {
+		m.mu.RLock()
+		replyToID, replyToSender, replyToText = m.resolveReplyFieldsLocked(threadID, wa.replyToID, wa.replyToSenderID, "", 0, "")
+		m.mu.RUnlock()
+	}
 	return &Message{
 		ID:              msgID,
 		ThreadID:        threadID,
@@ -1875,13 +2074,16 @@ func (m *Manager) decodeArchiveItem(
 		FilePath:        wa.filePath,
 		AudioDurationMs: wa.audioDurationMs,
 		ImagePath:       wa.imagePath,
-		LinkURL:       wa.linkURL,
-		LinkTitle:     wa.linkTitle,
-		LinkDesc:      wa.linkDesc,
-		LinkImagePath: wa.linkImgPath,
-		Reactions:     reactions,
-		TimestampMs:   ts,
-		IsSelf:        senderID != 0 && senderID == userID,
+		LinkURL:         wa.linkURL,
+		LinkTitle:       wa.linkTitle,
+		LinkDesc:        wa.linkDesc,
+		LinkImagePath:   wa.linkImgPath,
+		ReplyToID:       replyToID,
+		ReplyToSender:   replyToSender,
+		ReplyToText:     replyToText,
+		Reactions:       reactions,
+		TimestampMs:     ts,
+		IsSelf:          senderID != 0 && senderID == userID,
 	}
 }
 
@@ -1991,11 +2193,23 @@ func (m *Manager) copyMessages(threadID int64) []Message {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	msgs := m.messages[threadID]
+	nicks := m.threadNicknames[threadID]
 	out := make([]Message, len(msgs))
 	for i, msg := range msgs {
 		out[i] = cloneMessage(msg)
+		if len(nicks) > 0 && out[i].SenderID != 0 {
+			out[i].SenderNickname = nicks[out[i].SenderID]
+		}
 	}
 	return out
+}
+
+// MentionInput describes a @mention span inside an outgoing text message.
+type MentionInput struct {
+	ID     int64  `json:"id"`
+	Offset int    `json:"offset"`
+	Length int    `json:"length"`
+	Type   string `json:"type,omitempty"`
 }
 
 // Send sends a plain text message to either a standard or E2EE thread, with optional reply_to_id.
@@ -2005,6 +2219,11 @@ func (m *Manager) Send(ctx context.Context, threadID int64, text, replyToID stri
 
 // SendWithOptions sends a text message with optional reply_to_id and hot_emoji_size (1..3).
 func (m *Manager) SendWithOptions(ctx context.Context, threadID int64, text, replyToID string, hotEmojiSize int32) (*Message, error) {
+	return m.SendWithMentions(ctx, threadID, text, replyToID, hotEmojiSize, nil)
+}
+
+// SendWithMentions sends a text message with optional reply_to_id, hot_emoji_size, and @mentions.
+func (m *Manager) SendWithMentions(ctx context.Context, threadID int64, text, replyToID string, hotEmojiSize int32, mentions []MentionInput) (*Message, error) {
 	text = strings.TrimSpace(text)
 	replyToID = strings.TrimSpace(replyToID)
 	if text == "" {
@@ -2022,9 +2241,11 @@ func (m *Manager) SendWithOptions(ctx context.Context, threadID int64, text, rep
 	userID := m.userID
 	userName := m.userName
 	var replySender, replyText string
+	var replySenderID int64
 	if replyToID != "" {
 		for _, prev := range m.messages[threadID] {
 			if prev != nil && prev.ID == replyToID {
+				replySenderID = prev.SenderID
 				replySender = prev.SenderName
 				replyText = messageSnippet(prev)
 				break
@@ -2037,7 +2258,7 @@ func (m *Manager) SendWithOptions(ctx context.Context, threadID int64, text, rep
 	m.mu.RUnlock()
 
 	if isEncrypted {
-		return m.sendE2EE(ctx, th, userID, userName, text, replyToID, replySender, replyText)
+		return m.sendE2EE(ctx, th, userID, userName, text, replyToID, replySenderID, replySender, replyText)
 	}
 
 	if err := cli.WaitUntilCanSendMessages(ctx, connectWaitTimeout); err != nil {
@@ -2065,6 +2286,28 @@ func (m *Manager) SendWithOptions(ctx context.Context, threadID int64, text, rep
 			hotEmojiSize = 3
 		}
 		task.HotEmojiSize = hotEmojiSize
+	}
+	if len(mentions) > 0 {
+		sm := make(socket.Mentions, 0, len(mentions))
+		for _, mn := range mentions {
+			if mn.Length <= 0 || mn.Offset < 0 {
+				continue
+			}
+			mt := socket.MentionTypePerson
+			if strings.EqualFold(strings.TrimSpace(mn.Type), "t") {
+				mt = socket.MentionTypeThread
+			}
+			sm = append(sm, socket.Mention{
+				ID:     mn.ID,
+				Offset: mn.Offset,
+				Length: mn.Length,
+				Type:   mt,
+			})
+		}
+		if len(sm) > 0 {
+			sort.Sort(sm)
+			task.MentionData = sm.ToData()
+		}
 	}
 	resp, err := cli.ExecuteTasks(ctx, task)
 	if err != nil {
@@ -2109,7 +2352,7 @@ func (m *Manager) SendWithOptions(ctx context.Context, threadID int64, text, rep
 			isEncrypted = th != nil && th.Encrypted
 			m.mu.Unlock()
 			if isEncrypted {
-				return m.sendE2EE(ctx, th, userID, userName, text, replyToID, replySender, replyText)
+				return m.sendE2EE(ctx, th, userID, userName, text, replyToID, replySenderID, replySender, replyText)
 			}
 		}
 
@@ -2142,7 +2385,7 @@ func (m *Manager) SendWithOptions(ctx context.Context, threadID int64, text, rep
 				curTh.Encrypted = true
 			}
 			m.mu.Unlock()
-			return m.sendE2EE(ctx, curTh, userID, userName, text, replyToID, replySender, replyText)
+			return m.sendE2EE(ctx, curTh, userID, userName, text, replyToID, replySenderID, replySender, replyText)
 		}
 	}
 
@@ -2215,15 +2458,20 @@ func (m *Manager) SendMedia(ctx context.Context, threadID int64, filePath string
 
 // SendMediaWithOptions uploads a local photo, file, or voice note to a standard or E2EE thread.
 func (m *Manager) SendMediaWithOptions(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int) (*Message, error) {
-	return m.sendMediaInternal(ctx, threadID, filePath, isVoice, durationMS, false, false)
+	return m.sendMediaInternal(ctx, threadID, filePath, isVoice, durationMS, false, false, "")
 }
 
 // SendMediaCompressed uploads media and optionally resizes/re-encodes images before sending.
 func (m *Manager) SendMediaCompressed(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, compress bool) (*Message, error) {
-	return m.sendMediaInternal(ctx, threadID, filePath, isVoice, durationMS, false, compress)
+	return m.sendMediaInternal(ctx, threadID, filePath, isVoice, durationMS, false, compress, "")
 }
 
-func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, allowInternal bool, compress bool) (*Message, error) {
+// SendMediaFull uploads media with optional compression and text caption.
+func (m *Manager) SendMediaFull(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, compress bool, caption string) (*Message, error) {
+	return m.sendMediaInternal(ctx, threadID, filePath, isVoice, durationMS, false, compress, caption)
+}
+
+func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePath string, isVoice bool, durationMS int, allowInternal bool, compress bool, caption string) (*Message, error) {
 	if threadID <= 0 {
 		return nil, fmt.Errorf("%w: invalid thread id", ErrBadInput)
 	}
@@ -2292,7 +2540,7 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 		if upErr != nil {
 			return nil, fmt.Errorf("upload E2EE media: %w", upErr)
 		}
-		content, wrapErr := wrapOutgoingE2EEMedia(media, up)
+		content, wrapErr := wrapOutgoingE2EEMediaWithCaption(media, up, strings.TrimSpace(caption))
 		if wrapErr != nil {
 			return nil, fmt.Errorf("wrap E2EE media: %w", wrapErr)
 		}
@@ -2353,7 +2601,7 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 			return nil, fmt.Errorf("upload succeeded without attachment fbid")
 		}
 		otid := methods.GenerateEpochID()
-		resp, sendErr := cli.ExecuteTasks(ctx, &socket.SendMessageTask{
+		task := &socket.SendMessageTask{
 			ThreadId:         threadID,
 			Otid:             otid,
 			Source:           table.MESSENGER_INBOX_IN_THREAD,
@@ -2361,7 +2609,11 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 			SendType:         table.MEDIA,
 			AttachmentFBIds:  []int64{fbid},
 			SyncGroup:        1,
-		})
+		}
+		if cleanCap := strings.TrimSpace(caption); cleanCap != "" {
+			task.Text = cleanCap
+		}
+		resp, sendErr := cli.ExecuteTasks(ctx, task)
 		if sendErr != nil {
 			return nil, fmt.Errorf("send media: %w", sendErr)
 		}
@@ -2385,6 +2637,7 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 		ThreadID:    threadID,
 		SenderID:    userID,
 		SenderName:  userName,
+		Text:        strings.TrimSpace(caption),
 		TimestampMs: ts,
 		IsSelf:      true,
 	}
@@ -2476,6 +2729,7 @@ func (m *Manager) MarkRead(ctx context.Context, threadID int64) error {
 	e2ee := m.e2eeCli
 	cli := m.cli
 	connected := m.connected
+	sendReceipts := m.sendReadReceipts
 	m.mu.Unlock()
 
 	if !hasActivity {
@@ -2483,6 +2737,13 @@ func (m *Manager) MarkRead(ctx context.Context, threadID int64) error {
 	}
 
 	go m.persistCacheSnapshot()
+
+	if !sendReceipts {
+		return nil
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
 
 	if isEncrypted {
 		if e2ee != nil && e2ee.IsConnected() && len(e2eeBySender) > 0 {
@@ -2503,7 +2764,7 @@ func (m *Manager) MarkRead(ctx context.Context, threadID int64) error {
 						Server: waTypes.MessengerServer,
 					}
 				}
-				if err := e2ee.MarkRead(ctx, ids, readAt, chatJID, senderJID); err != nil {
+				if err := e2ee.MarkRead(readCtx, ids, readAt, chatJID, senderJID); err != nil {
 					m.logger.Warn().Err(err).Int64("thread_id", threadID).Msg("E2EE MarkRead failed")
 				}
 			}
@@ -2512,7 +2773,7 @@ func (m *Manager) MarkRead(ctx context.Context, threadID int64) error {
 	}
 
 	if connected && cli != nil {
-		if _, err := cli.ExecuteTasks(ctx, &socket.ThreadMarkReadTask{
+		if _, err := cli.ExecuteTasks(readCtx, &socket.ThreadMarkReadTask{
 			ThreadId:            threadID,
 			LastReadWatermarkTs: watermark,
 			SyncGroup:           1,
@@ -2607,6 +2868,7 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 		go m.backfillMissingAvatars(true)
 		go m.backfillMissingSnippets()
 		go m.fetchPendingPolls()
+		go m.resolveCommunityFolders()
 		go m.syncCookiesIfChanged()
 	case *messagix.ReconnectedEvent:
 		m.mu.Lock()
@@ -2623,6 +2885,7 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 			go m.connectRPSignaling()
 		}
 		go m.fetchPendingPolls()
+		go m.resolveCommunityFolders()
 		go m.syncCookiesIfChanged()
 	case *messagix.TransientDisconnectEvent:
 		errStr := ""
@@ -2665,6 +2928,18 @@ func (m *Manager) publishStatusLockedOut() {
 }
 
 func (m *Manager) pushEventLocked(ev Event) {
+	if ev.Thread != nil {
+		cp := *ev.Thread
+		cp.PeerNickname = m.resolvePeerNicknameLocked(ev.Thread)
+		ev.Thread = &cp
+	}
+	if ev.Message != nil && ev.Message.SenderID != 0 {
+		if nicks := m.threadNicknames[ev.Message.ThreadID]; len(nicks) > 0 {
+			cp := cloneMessage(ev.Message)
+			cp.SenderNickname = nicks[cp.SenderID]
+			ev.Message = &cp
+		}
+	}
 	m.seq++
 	ev.Seq = m.seq
 	m.events = append(m.events, ev)
@@ -3218,6 +3493,19 @@ func (m *Manager) queueThreadAvatarLocked(th *Thread, urls []string) {
 		return
 	}
 	m.threadAvatarURL[th.ID] = primary
+	dir := m.mediaDir()
+	for _, rawURL := range urls {
+		if cached := findCachedMedia(dir, "avatar-circ-"+rawURL); cached != "" {
+			if th.AvatarPath != cached {
+				th.AvatarPath = cached
+				if m.loggedIn {
+					cp := *th
+					m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+				}
+			}
+			return
+		}
+	}
 	flightKey := fmt.Sprintf("%d:%s", th.ID, primary)
 	if m.avatarInFlight[flightKey] {
 		return
@@ -3275,7 +3563,7 @@ func (m *Manager) asyncDownloadThreadAvatar(threadID int64, urls []string, fligh
 	m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
 	m.mu.Unlock()
 
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 }
 
 func (m *Manager) queueSelfAvatarLocked(urls []string) {
@@ -3287,6 +3575,13 @@ func (m *Manager) queueSelfAvatarLocked(urls []string) {
 		return
 	}
 	m.userAvatarURL = primary
+	dir := m.mediaDir()
+	for _, rawURL := range urls {
+		if cached := findCachedMedia(dir, "avatar-circ-"+rawURL); cached != "" {
+			m.userAvatarPath = cached
+			return
+		}
+	}
 	flightKey := fmt.Sprintf("self:%d:%s", m.userID, primary)
 	if m.avatarInFlight[flightKey] {
 		return
@@ -3491,10 +3786,16 @@ func (m *Manager) resolveUnknownSenders(threadID int64) {
 
 func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 	for _, c := range tbl.LSDeleteThenInsertContact {
+		if c.Id == m.userID && strings.TrimSpace(c.Username) != "" {
+			m.userUsername = strings.TrimSpace(c.Username)
+		}
 		m.setContactNameLocked(c.Id, c.Name, !isInitial)
 		m.applyContactAvatarLocked(c.Id, uniqueNonEmpty(c.ProfilePictureUrl, c.ProfilePictureFallbackUrl, c.ProfilePictureLargeUrl, c.ProfilePictureLargeFallbackUrl))
 	}
 	for _, c := range tbl.LSVerifyContactRowExists {
+		if c.ContactId == m.userID && strings.TrimSpace(c.GetUsername()) != "" {
+			m.userUsername = strings.TrimSpace(c.GetUsername())
+		}
 		m.setContactNameLocked(c.ContactId, c.Name, !isInitial)
 		m.applyContactAvatarLocked(c.ContactId, uniqueNonEmpty(c.ProfilePictureUrl, c.ProfilePictureFallbackUrl))
 	}
@@ -3527,8 +3828,96 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 		}
 	}
 
+	for _, f := range tbl.LSUpsertFolder {
+		rawKey := normalizeCommunityFolderKey(f.ThreadKey)
+		if rawKey == 0 || strings.TrimSpace(f.ThreadName) == "" {
+			continue
+		}
+		key := m.mapThreadKeyLocked(rawKey)
+		if existing := m.threads[key]; existing != nil && existing.ThreadType != 0 && existing.ThreadType != int64(table.COMMUNITY_FOLDER) {
+			continue
+		}
+		var customURLs []string
+		for _, u := range uniqueNonEmpty(f.ThreadPictureURL) {
+			if !isDefaultFacebookAvatarURL(u) {
+				customURLs = append(customURLs, u)
+			}
+		}
+		if len(customURLs) > 0 {
+			m.threadCustomPic[key] = true
+		}
+		m.logger.Info().
+			Int64("community_id", key).
+			Int64("raw_key", f.ThreadKey).
+			Str("name", f.ThreadName).
+			Bool("has_pic", len(customURLs) > 0).
+			Msg("Ingested LSUpsertFolder")
+		m.upsertThreadLocked(key, f.ThreadName, "", f.LastActivityTimestampMS, 0, false, table.COMMUNITY_FOLDER, customURLs, isInitial)
+	}
+
+	for _, cf := range tbl.LSPopulateCommunityFolderData {
+		rawKey := normalizeCommunityFolderKey(cf.CommunityID)
+		if rawKey == 0 {
+			rawKey = normalizeCommunityFolderKey(cf.FolderThreadKey)
+		}
+		if rawKey == 0 {
+			continue
+		}
+		key := m.mapThreadKeyLocked(rawKey)
+		if existing := m.threads[key]; existing != nil && existing.ThreadType != 0 && existing.ThreadType != int64(table.COMMUNITY_FOLDER) && existing.ThreadType != int64(table.FOLDER) {
+			continue
+		}
+		urls := uniqueNonEmpty(cf.PictureURL, cf.PictureURLFallback)
+		if len(urls) > 0 {
+			m.threadCustomPic[key] = true
+		}
+		m.upsertThreadLocked(key, cf.Name, "", cf.LastActivityTimestampMs, 0, false, table.COMMUNITY_FOLDER, urls, isInitial)
+		if th := m.threads[key]; th != nil {
+			if desc := strings.TrimSpace(cf.Description); desc != "" {
+				th.Description = desc
+			}
+			if cf.MemberCount > 0 {
+				th.MemberCount = cf.MemberCount
+			}
+		}
+		m.logger.Info().
+			Int64("community_id", key).
+			Str("name", cf.Name).
+			Bool("has_pic", len(urls) > 0).
+			Msg("Ingested LSPopulateCommunityFolderData")
+	}
+
+	for _, ns := range tbl.LSUpdateThreadNullState {
+		if ns.ThreadKey <= 0 {
+			continue
+		}
+		key := m.mapThreadKeyLocked(ns.ThreadKey)
+		if m.threadAvatarURL[key] != "" {
+			continue
+		}
+		var urls []string
+		for _, u := range uniqueNonEmpty(ns.ThreadPictureUrl, ns.ThreadPictureUrlFallback) {
+			if !isDefaultFacebookAvatarURL(u) {
+				urls = append(urls, u)
+			}
+		}
+		if len(urls) == 0 {
+			continue
+		}
+		m.threadCustomPic[key] = true
+		if th := m.threads[key]; th != nil {
+			m.queueThreadAvatarLocked(th, urls)
+		} else {
+			m.upsertThreadLocked(key, "", "", 0, 0, false, table.COMMUNITY_FOLDER, urls, isInitial)
+		}
+	}
+
 	for _, t := range tbl.LSDeleteThenInsertThread {
-		key := m.mapThreadKeyLocked(t.ThreadKey)
+		rawKey := t.ThreadKey
+		if (t.ThreadType == table.COMMUNITY_FOLDER || t.ThreadType == table.FOLDER) && rawKey < -1000 {
+			rawKey = -rawKey
+		}
+		key := m.mapThreadKeyLocked(rawKey)
 		m.addThreadParticipantLocked(key, t.SnippetSenderContactId)
 		customURLs := uniqueNonEmpty(t.ThreadPictureUrl, t.ThreadPictureUrlFallback)
 		if t.ThreadType != 0 && !t.ThreadType.IsOneToOne() {
@@ -3538,7 +3927,9 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 			} else {
 				m.threadCustomPic[key] = false
 				m.upsertThreadLocked(key, t.ThreadName, t.Snippet, t.LastActivityTimestampMs, t.UnreadMessageCount, true, t.ThreadType, nil, isInitial)
-				m.ensureGroupPlaceholderLocked(key, isInitial)
+				if t.ThreadType != table.FOLDER && t.ThreadType != table.COMMUNITY_FOLDER {
+					m.ensureGroupPlaceholderLocked(key, isInitial)
+				}
 			}
 		} else {
 			avURLs := customURLs
@@ -3554,9 +3945,17 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 			if th := m.threads[key]; th != nil {
 				th.ParentThreadKey = t.ParentThreadKey
 			}
+		} else if t.ParentThreadKey < -1000 {
+			if th := m.threads[key]; th != nil {
+				th.ParentThreadKey = -t.ParentThreadKey
+			}
 		}
 		m.applyThreadMetaLocked(key, t.FolderName, t.MuteExpireTimeMs)
-		if m.applyThreadExtrasLocked(key, t.CustomEmoji, t.ThemeFbid, t.DisappearingSettingTtl, t.ThreadInviteLink, true) && !isInitial {
+		extraChanged := m.applyThreadExtrasLocked(key, t.CustomEmoji, t.ThemeFbid, t.DisappearingSettingTtl, t.ThreadInviteLink, true)
+		if m.applyThreadDetailsLocked(key, t.ThreadDescription, t.MemberCount, t.PendingJoinRequestsCount) {
+			extraChanged = true
+		}
+		if extraChanged && !isInitial {
 			if th := m.threads[key]; th != nil {
 				cp := *th
 				m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
@@ -3564,7 +3963,11 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 		}
 	}
 	for _, t := range tbl.LSUpdateOrInsertThread {
-		key := m.mapThreadKeyLocked(t.ThreadKey)
+		rawKey := t.ThreadKey
+		if (t.ThreadType == table.COMMUNITY_FOLDER || t.ThreadType == table.FOLDER) && rawKey < -1000 {
+			rawKey = -rawKey
+		}
+		key := m.mapThreadKeyLocked(rawKey)
 		m.addThreadParticipantLocked(key, t.SnippetSenderContactId)
 		customURLs := uniqueNonEmpty(t.ThreadPictureUrl, t.ThreadPictureUrlFallback)
 		if t.ThreadType != 0 && !t.ThreadType.IsOneToOne() {
@@ -3574,7 +3977,9 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 			} else {
 				m.threadCustomPic[key] = false
 				m.upsertThreadLocked(key, t.ThreadName, t.Snippet, t.LastActivityTimestampMs, 0, false, t.ThreadType, nil, isInitial)
-				m.ensureGroupPlaceholderLocked(key, isInitial)
+				if t.ThreadType != table.FOLDER && t.ThreadType != table.COMMUNITY_FOLDER {
+					m.ensureGroupPlaceholderLocked(key, isInitial)
+				}
 			}
 		} else {
 			avURLs := customURLs
@@ -3590,9 +3995,17 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 			if th := m.threads[key]; th != nil {
 				th.ParentThreadKey = t.ParentThreadKey
 			}
+		} else if t.ParentThreadKey < -1000 {
+			if th := m.threads[key]; th != nil {
+				th.ParentThreadKey = -t.ParentThreadKey
+			}
 		}
 		m.applyThreadMetaLocked(key, t.FolderName, t.MuteExpireTimeMs)
-		if m.applyThreadExtrasLocked(key, t.CustomEmoji, t.ThemeFbid, t.DisappearingSettingTtl, t.ThreadInviteLink, false) && !isInitial {
+		extraChanged := m.applyThreadExtrasLocked(key, t.CustomEmoji, t.ThemeFbid, t.DisappearingSettingTtl, t.ThreadInviteLink, false)
+		if m.applyThreadDetailsLocked(key, t.ThreadDescription, 0, -1) {
+			extraChanged = true
+		}
+		if extraChanged && !isInitial {
 			if th := m.threads[key]; th != nil {
 				cp := *th
 				m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
@@ -3649,6 +4062,16 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 			m.threadNicknames[key][p.ContactId] = p.Nickname
 			if m.contacts[p.ContactId] == "" {
 				m.setContactNameLocked(p.ContactId, p.Nickname, !isInitial)
+			}
+			if th := m.threads[key]; th != nil {
+				newNick := m.resolvePeerNicknameLocked(th)
+				if newNick != th.PeerNickname {
+					th.PeerNickname = newNick
+					if !isInitial {
+						cp := *th
+						m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
+					}
+				}
 			}
 		}
 		if m.threadAdmins[key] == nil {
@@ -3941,6 +4364,27 @@ func (m *Manager) applyThreadExtrasLocked(
 	return changed
 }
 
+func (m *Manager) applyThreadDetailsLocked(key int64, description string, memberCount, pendingJoinCount int64) bool {
+	th, ok := m.threads[key]
+	if !ok || th == nil {
+		return false
+	}
+	changed := false
+	if d := strings.TrimSpace(description); d != "" && th.Description != d {
+		th.Description = d
+		changed = true
+	}
+	if memberCount > 0 && th.MemberCount != memberCount {
+		th.MemberCount = memberCount
+		changed = true
+	}
+	if pendingJoinCount >= 0 && th.PendingJoinRequestsCount != pendingJoinCount {
+		th.PendingJoinRequestsCount = pendingJoinCount
+		changed = true
+	}
+	return changed
+}
+
 func (m *Manager) applyContactPresenceLocked(contactID int64, online bool, lastActiveMs int64, publish bool) {
 	if contactID <= 0 || contactID == m.userID {
 		return
@@ -4045,7 +4489,7 @@ func (m *Manager) upsertThreadLocked(
 	avatarURLs []string,
 	isInitial bool,
 ) {
-	if key <= 0 || tt == table.FOLDER {
+	if key <= 0 {
 		return
 	}
 	th, exists := m.threads[key]
@@ -4244,6 +4688,21 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 
 	var audioDurMs int64
 	for _, blob := range wm.BlobAttachments {
+		isAnim := isAnimatedBlob(blob.AttachmentType, blob.PlayableUrlMimeType, blob.AttachmentMimeType, blob.PreviewUrlMimeType)
+		if isAnim && kind == "" {
+			kind = "gif"
+		}
+		if isAnim && blob.PlayableUrl != "" && strings.HasPrefix(strings.ToLower(blob.PlayableUrlMimeType), "video/") {
+			fileURL = blob.PlayableUrl
+			fileMime = blob.PlayableUrlMimeType
+			fileSize = blob.Filesize
+			fileName = "gif" + extForFile(blob.Filename, fileMime, nil)
+			if blob.PreviewUrl != "" {
+				imgURL = blob.PreviewUrl
+				imgMime = blob.PreviewUrlMimeType
+			}
+			break
+		}
 		if strings.HasPrefix(blob.PlayableUrlMimeType, "image/") && blob.PlayableUrl != "" {
 			imgURL = blob.PlayableUrl
 			imgMime = blob.PlayableUrlMimeType
@@ -4281,6 +4740,24 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 	}
 	if imgURL == "" && fileURL == "" {
 		for _, att := range wm.Attachments {
+			isAnim := isAnimatedBlob(att.AttachmentType, att.PlayableUrlMimeType, att.AttachmentMimeType, att.ImageUrlMimeType, att.PreviewUrlMimeType)
+			if isAnim && kind == "" {
+				kind = "gif"
+			}
+			if isAnim && att.PlayableUrl != "" {
+				if strings.HasPrefix(strings.ToLower(att.PlayableUrlMimeType), "video/") {
+					fileURL = att.PlayableUrl
+					fileMime = att.PlayableUrlMimeType
+					fileSize = att.Filesize
+					fileName = "gif" + extForFile(att.Filename, fileMime, nil)
+					imgURL = firstNonEmpty(att.PreviewUrl, att.ImageUrl)
+					imgMime = firstNonEmpty(att.PreviewUrlMimeType, att.ImageUrlMimeType)
+				} else {
+					imgURL = att.PlayableUrl
+					imgMime = firstNonEmpty(att.PlayableUrlMimeType, "image/gif")
+				}
+				break
+			}
 			if att.PlayableUrl != "" && strings.HasPrefix(att.PlayableUrlMimeType, "image/") {
 				imgURL = att.PlayableUrl
 				imgMime = att.PlayableUrlMimeType
@@ -4326,21 +4803,25 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 			}
 		}
 	}
+	isSticker := false
 	if imgURL == "" && fileURL == "" {
 		for _, st := range wm.Stickers {
 			if st.PlayableUrl != "" {
 				imgURL = st.PlayableUrl
 				imgMime = st.PlayableUrlMimeType
+				isSticker = true
 				break
 			}
 			if st.PreviewUrl != "" {
 				imgURL = st.PreviewUrl
 				imgMime = st.PreviewUrlMimeType
+				isSticker = true
 				break
 			}
 			if st.ImageUrl != "" {
 				imgURL = st.ImageUrl
 				imgMime = st.ImageUrlMimeType
+				isSticker = true
 				break
 			}
 		}
@@ -4413,6 +4894,9 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 
 	mediaDir := m.mediaDir()
 	imgKey := "fb-img-" + wm.MessageId
+	if isSticker {
+		imgKey = "fb-stk2-" + wm.MessageId
+	}
 	xmaKey := "fb-xma-" + wm.MessageId
 	fileKey := "fb-file-" + wm.MessageId
 	cachedImg := ""
@@ -4473,33 +4957,47 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 		kind = "system"
 	}
 
+	var replyToID, replyToSender, replyToText string
+	if wm.ReplySourceId != "" {
+		replyToID, replyToSender, replyToText = m.resolveReplyFieldsLocked(
+			threadID,
+			wm.ReplySourceId,
+			wm.ReplyToUserId,
+			firstNonEmpty(wm.ReplyMessageText, wm.ReplySnippet),
+			wm.ReplyAttachmentType,
+			wm.ReplyMediaUrl,
+		)
+	}
 	senderName := m.resolveSenderNameLocked(wm.SenderId, wm.SenderId == m.userID, "")
 	msg := &Message{
-		ID:            wm.MessageId,
-		ThreadID:      threadID,
-		SenderID:      wm.SenderId,
-		SenderName:    senderName,
-		Text:          text,
-		Kind:          kind,
-		CallType:      callType,
-		CallMissed:    callMissed,
-		PollID:        pollID,
-		PollQuestion:  pollQuestion,
-		PollOptions:   pollOptions,
-		FileName:      fileName,
-		FileSize:      fileSize,
-		FileMime:      fileMime,
-		FilePath:      cachedFile,
-		ImagePath:     cachedImg,
-		LinkURL:       xmaURL,
-		LinkTitle:     xmaTitle,
+		ID:              wm.MessageId,
+		ThreadID:        threadID,
+		SenderID:        wm.SenderId,
+		SenderName:      senderName,
+		Text:            text,
+		Kind:            kind,
+		CallType:        callType,
+		CallMissed:      callMissed,
+		PollID:          pollID,
+		PollQuestion:    pollQuestion,
+		PollOptions:     pollOptions,
+		FileName:        fileName,
+		FileSize:        fileSize,
+		FileMime:        fileMime,
+		FilePath:        cachedFile,
+		ImagePath:       cachedImg,
+		LinkURL:         xmaURL,
+		LinkTitle:       xmaTitle,
 		LinkDesc:        xmaDesc,
 		LinkImagePath:   cachedXMA,
 		AudioDurationMs: audioDurMs,
+		ReplyToID:       replyToID,
+		ReplyToSender:   replyToSender,
+		ReplyToText:     replyToText,
 		Suggestions:     suggestions,
-		Reactions:     reactions,
-		TimestampMs:   wm.TimestampMs,
-		IsSelf:        wm.SenderId == m.userID,
+		Reactions:       reactions,
+		TimestampMs:     wm.TimestampMs,
+		IsSelf:          wm.SenderId == m.userID,
 	}
 	m.upsertMessageLocked(msg, !isInitial)
 	m.signalHistoryWaitersLocked(threadID)
@@ -4519,6 +5017,18 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 	if fileURL != "" && cachedFile == "" {
 		go m.asyncDownloadMessageAttachment(threadID, wm.MessageId, fileURL, fileName, fileMime, fileKey, "file")
 	}
+}
+
+func isAnimatedBlob(attType table.AttachmentType, mimes ...string) bool {
+	if attType == table.AttachmentTypeAnimatedImage {
+		return true
+	}
+	for _, m := range mimes {
+		if strings.Contains(strings.ToLower(m), "image/gif") {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultAttachmentName(mimeType string, attType table.AttachmentType) string {
@@ -4782,6 +5292,34 @@ func (m *Manager) applyMessageEditLocked(threadID int64, messageID, newText stri
 	return false
 }
 
+func (m *Manager) backfillRepliesToMsgLocked(target *Message, publish bool) {
+	if target == nil || target.ID == "" {
+		return
+	}
+	snippet := messageSnippet(target)
+	if snippet == "" {
+		return
+	}
+	for _, other := range m.messages[target.ThreadID] {
+		if other == nil || other.ReplyToID != target.ID {
+			continue
+		}
+		updated := false
+		if other.ReplyToSender == "" && target.SenderName != "" {
+			other.ReplyToSender = target.SenderName
+			updated = true
+		}
+		if other.ReplyToText == "" || other.ReplyToText == "[Message]" || other.ReplyToText == "[message]" {
+			other.ReplyToText = snippet
+			updated = true
+		}
+		if updated && publish {
+			cp := cloneMessage(other)
+			m.pushEventLocked(Event{Type: "message", ThreadID: other.ThreadID, Message: &cp})
+		}
+	}
+}
+
 func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 	m.enrichCallMessageDurationLocked(msg)
 	if m.messages == nil {
@@ -4905,7 +5443,22 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 					}
 				}
 			}
+			if existing.ReplyToID == "" && msg.ReplyToID != "" {
+				existing.ReplyToID = msg.ReplyToID
+				changed = true
+			}
+			if existing.ReplyToSender == "" && msg.ReplyToSender != "" {
+				existing.ReplyToSender = msg.ReplyToSender
+				changed = true
+			}
+			isGenericReply := existing.ReplyToText == "" || existing.ReplyToText == "[Message]" || existing.ReplyToText == "[message]"
+			msgHasRealReply := msg.ReplyToText != "" && msg.ReplyToText != "[Message]" && msg.ReplyToText != "[message]"
+			if isGenericReply && msgHasRealReply {
+				existing.ReplyToText = msg.ReplyToText
+				changed = true
+			}
 			if changed {
+				m.backfillRepliesToMsgLocked(existing, publish)
 				m.refreshThreadSnippetFromMsgLocked(existing, publish)
 				if publish {
 					cp := cloneMessage(existing)
@@ -4935,6 +5488,7 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 	m.messages[msg.ThreadID] = list
 
 	m.refreshThreadSnippetFromMsgLocked(msg, publish)
+	m.backfillRepliesToMsgLocked(msg, publish)
 	if th := m.threads[msg.ThreadID]; th != nil && th.PinnedMessageID == msg.ID && th.PinnedMessageText == "" {
 		th.PinnedMessageText = messageSnippet(msg)
 		th.PinnedMessageSender = msg.SenderName

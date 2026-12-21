@@ -40,7 +40,7 @@ const int kCaptureNativeRate = 48000;
 const int kFrameSamples = 320; // 20 ms at 16 kHz
 const int kFrameBytes = kFrameSamples * static_cast<int>(sizeof(opus_int16)); // 640 bytes
 const int kDecimTaps = 31;
-const int kTickMs = 15;
+const int kTickMs = 10;
 
 // 31-tap Blackman windowed-sinc FIR low-pass (fc = 7200 Hz @ 48 kHz; -78..-110 dB >= 12 kHz, from zola10)
 const float kDecimFir31[kDecimTaps] = {
@@ -224,8 +224,13 @@ bool openPcmDevice(
         if (!capture) {
             int rrc = audio_manager_set_handle_type(am, actualType, prefOut, prefIn);
             audio_manager_set_handle_routing_conditions(am, SETTINGS_RESET_ON_PREFERRED_DEVICE_DISCONNECTION);
+            double outLvl = -1.0;
+            bool outMuted = false;
+            audio_manager_get_output_level(prefOut, &outLvl);
+            audio_manager_get_output_mute(prefOut, &outMuted);
             qDebug() << "[CallAudio] playback route type=" << static_cast<int>(actualType)
-                     << "dev=" << audio_manager_get_device_name(prefOut) << "rc=" << rrc;
+                     << "dev=" << audio_manager_get_device_name(prefOut) << "rc=" << rrc
+                     << "outLvl=" << outLvl << "muted=" << outMuted;
         } else if (prefIn != AUDIO_DEVICE_UNCHANGED) {
             int rrc = audio_manager_set_handle_type(am, actualType, AUDIO_DEVICE_UNCHANGED, prefIn);
             audio_manager_set_handle_routing_conditions(am, SETTINGS_RESET_ON_PREFERRED_DEVICE_DISCONNECTION);
@@ -234,12 +239,10 @@ bool openPcmDevice(
         }
     }
 
-    if (capture) {
-        // Bypass QNX mmap DMA ring cache staleness that replays 32-byte blocks / zero slots.
-        snd_pcm_plugin_set_disable(pcm, PLUGIN_MMAP | PLUGIN_BUFFER_PARTIAL_BLOCKS);
-        if (desiredRate != kCaptureNativeRate) {
-            snd_pcm_plugin_set_src_method(pcm, 1);
-        }
+    // Bypass QNX mmap DMA ring cache staleness on both capture and playback.
+    snd_pcm_plugin_set_disable(pcm, PLUGIN_MMAP | PLUGIN_BUFFER_PARTIAL_BLOCKS);
+    if (capture && desiredRate != kCaptureNativeRate) {
+        snd_pcm_plugin_set_src_method(pcm, 1);
     }
 
     snd_pcm_channel_params_t pp;
@@ -251,7 +254,7 @@ bool openPcmDevice(
     pp.format.voices = 1;
     pp.format.format = SND_PCM_SFMT_S16_LE;
     pp.start_mode = SND_PCM_START_DATA;
-    pp.stop_mode = capture ? SND_PCM_STOP_STOP : SND_PCM_STOP_ROLLOVER;
+    pp.stop_mode = SND_PCM_STOP_STOP;
     pp.buf.block.frag_size = qMax(64, (desiredRate / 50) * static_cast<int>(sizeof(opus_int16)));
     pp.buf.block.frags_min = 1;
     pp.buf.block.frags_max = fragsMax;
@@ -726,7 +729,7 @@ void CallAudioPlayer::toneLoop()
     int rate = kOpusRate;
     int voices = 1;
     int fragBytes = kFrameBytes;
-    if (!openPcmDevice(false, useSpeaker, kOpusRate, 4, &pcm, &am, &rate, &voices, &fragBytes)) {
+    if (!openPcmDevice(false, useSpeaker, kCaptureNativeRate, 4, &pcm, &am, &rate, &voices, &fragBytes)) {
         qWarning() << "[CallAudio] toneLoop openPcmDevice failed";
         return;
     }
@@ -746,6 +749,7 @@ void CallAudioPlayer::toneLoop()
     qint64 sampleIdx = 0;
     QByteArray buf((fragBytes / sampleBytes) * sampleBytes, 0);
     int writeErrs = 0;
+    qint64 totalWritten = 0;
     bool fatal = false;
 
     while (!m_stop && !fatal) {
@@ -753,7 +757,7 @@ void CallAudioPlayer::toneLoop()
             m_reopenRequested = false;
             useSpeaker = m_speaker;
             closePcm(&pcm, &am, false);
-            if (!openPcmDevice(false, useSpeaker, kOpusRate, 4, &pcm, &am, &rate, &voices, &fragBytes)) {
+            if (!openPcmDevice(false, useSpeaker, kCaptureNativeRate, 4, &pcm, &am, &rate, &voices, &fragBytes)) {
                 break;
             }
             if (rate <= 0) {
@@ -804,7 +808,7 @@ void CallAudioPlayer::toneLoop()
                 } else if (t > 1.00 - fadeSec) {
                     env = (1.00 - t) / fadeSec;
                 }
-                s = env * 2200.0 * 0.5 * (std::sin(twoPi * 440.0 * t) + std::sin(twoPi * 480.0 * t));
+                s = env * 9000.0 * 0.5 * (std::sin(twoPi * 440.0 * t) + std::sin(twoPi * 480.0 * t));
             }
             const opus_int16 v = static_cast<opus_int16>(s);
             for (int ch = 0; ch < curVoices; ++ch) {
@@ -820,6 +824,7 @@ void CallAudioPlayer::toneLoop()
             int werr = errno;
             if (w > 0) {
                 off += static_cast<int>(w);
+                totalWritten += w;
                 writeErrs = 0;
                 continue;
             }
@@ -840,6 +845,7 @@ void CallAudioPlayer::toneLoop()
         }
     }
 
+    qDebug() << "[CallAudio] toneLoop ended written=" << totalWritten << "errs=" << writeErrs << "fatal=" << fatal;
     closePcm(&pcm, &am, false);
 }
 
@@ -961,13 +967,14 @@ void CallAudioPlayer::run()
         }
 
         bool useSpeaker = m_speaker;
-        opus_decoder_ctl(dec, OPUS_SET_GAIN(useSpeaker ? -768 : -1536));
-        opus_encoder_ctl(enc, OPUS_SET_BITRATE(20000));
+        opus_decoder_ctl(dec, OPUS_SET_GAIN(0));
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(28000));
         opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
         opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
         opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
         opus_encoder_ctl(enc, OPUS_SET_VBR(1));
-        opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(0));
+        opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
+        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
         opus_encoder_ctl(enc, OPUS_SET_DTX(0));
 
         SpeexDsp dsp;
@@ -999,6 +1006,7 @@ void CallAudioPlayer::run()
         std::memset(&initPlaySt, 0, sizeof(initPlaySt));
         initPlaySt.channel = SND_PCM_CHANNEL_PLAYBACK;
         snd_pcm_plugin_status(playPcm, &initPlaySt);
+        int playRingBytes = (initPlaySt.free > 0) ? static_cast<int>(initPlaySt.free) : (playFrag * 12);
         qint64 playQueuedUntilUs = monotonicUs();
         bool playNeedsPriming = true;
         int playEagainStreak = 0;
@@ -1077,7 +1085,7 @@ void CallAudioPlayer::run()
                 floorPadRun = 0;
                 lastDecodedSample = 0;
                 dsp.reset(useSpeaker);
-                opus_decoder_ctl(dec, OPUS_SET_GAIN(useSpeaker ? -768 : -1536));
+                opus_decoder_ctl(dec, OPUS_SET_GAIN(0));
                 if (!openCaptureAndPlayback(
                         useSpeaker, &capPcm, &capAm, &capRate, &capVoices, &capFrag,
                         &playPcm, &playAm, &playRate, &playVoices, &playFrag)) {
@@ -1089,13 +1097,17 @@ void CallAudioPlayer::run()
                 std::memset(&initPlaySt, 0, sizeof(initPlaySt));
                 initPlaySt.channel = SND_PCM_CHANNEL_PLAYBACK;
                 snd_pcm_plugin_status(playPcm, &initPlaySt);
+                playRingBytes = (initPlaySt.free > 0) ? static_cast<int>(initPlaySt.free) : (playFrag * 12);
                 playQueuedUntilUs = monotonicUs();
                 playNeedsPriming = true;
                 playEagainStreak = 0;
             }
 
             const int playScaleNum = qMax(1, playRate * playVoices);
-            const int frag16k = qMax(64, static_cast<int>((static_cast<qint64>(playFrag) * kOpusRate) / playScaleNum));
+            const int frag16kSamples = qMax(32, static_cast<int>(
+                (static_cast<qint64>(playFrag) * kOpusRate + static_cast<qint64>(playScaleNum) * 2 - 1) /
+                (static_cast<qint64>(playScaleNum) * 2)));
+            const int frag16k = frag16kSamples * static_cast<int>(sizeof(opus_int16));
             const int primeHw = qMax(qMax(kFrameBytes * 2, frag16k * 2), rxFrameBytes * 2);
             const int targetHw = qMax(qMax(kFrameBytes * 3, frag16k * 3), rxFrameBytes * 3);
             const int maxHwQueued16k = qMax(qMax(kFrameBytes * 4, frag16k * 4), rxFrameBytes * 4);
@@ -1110,7 +1122,8 @@ void CallAudioPlayer::run()
             if (playStOk) {
                 if (playSt.status == SND_PCM_STATUS_UNDERRUN ||
                     playSt.status == SND_PCM_STATUS_OVERRUN ||
-                    playSt.status >= SND_PCM_STATUS_ERROR) {
+                    playSt.status >= SND_PCM_STATUS_ERROR ||
+                    playSt.count < 0) {
                     needPlayRecover = true;
                 }
             }
@@ -1139,10 +1152,22 @@ void CallAudioPlayer::run()
 
             qint64 nowPlayUs = monotonicUs();
             bool playRunning = (!playNeedsPriming && playStOk && playSt.status == SND_PCM_STATUS_RUNNING);
-            qint64 hwLeadUs = (playRunning && playQueuedUntilUs > nowPlayUs) ? (playQueuedUntilUs - nowPlayUs) : 0;
-            qint64 hwLeadMs = hwLeadUs / 1000LL;
-            qint64 hwQueued16k = (hwLeadUs * (kOpusRate * 2)) / 1000000LL +
-                                 ((static_cast<qint64>(hwPlayPending.size()) * kOpusRate) / playScaleNum);
+            qint64 hwLeadMs = 0;
+            qint64 hwQueued16k = 0;
+            if (playRunning) {
+                if (playStOk && playRingBytes > 0 && playSt.free >= 0) {
+                    qint64 ringUsed = qMax(static_cast<qint64>(0),
+                        static_cast<qint64>(playRingBytes) - static_cast<qint64>(playSt.free));
+                    hwLeadMs = (ringUsed * 1000LL) /
+                               (static_cast<qint64>(playScaleNum) * static_cast<qint64>(sizeof(opus_int16)));
+                    hwQueued16k = ((ringUsed + static_cast<qint64>(hwPlayPending.size())) * kOpusRate) / playScaleNum;
+                } else {
+                    qint64 hwLeadUs = (playQueuedUntilUs > nowPlayUs) ? (playQueuedUntilUs - nowPlayUs) : 0;
+                    hwLeadMs = hwLeadUs / 1000LL;
+                    hwQueued16k = (hwLeadUs * (kOpusRate * 2)) / 1000000LL +
+                                  ((static_cast<qint64>(hwPlayPending.size()) * kOpusRate) / playScaleNum);
+                }
+            }
 
             // 2. Non-blocking capture read (up to 8 fragments/tick) -> FIR decimation -> SpeexDSP AEC -> Opus TX
             for (int r = 0; r < 8 && !m_stop; ++r) {
@@ -1168,7 +1193,7 @@ void CallAudioPlayer::run()
                     rawCapBytes.clear();
                     capAcc.clear();
                     decimInBuf = QVector<opus_int16>(kDecimTaps - 1, 0);
-                    capWarmupFrames = 8;
+                    capWarmupFrames = 2;
                     dsp.reset(useSpeaker);
                     break;
                 }
@@ -1331,7 +1356,9 @@ void CallAudioPlayer::run()
                 pcmAcc.append(reinterpret_cast<const char *>(decPcmBuf), samples * static_cast<int>(sizeof(opus_int16)));
                 framesPlayed++;
                 if (framesPlayed == 1 || (framesPlayed % 100) == 0) {
+                    unsigned int tocByte = pkt.isEmpty() ? 0u : static_cast<unsigned int>(static_cast<unsigned char>(pkt.at(0)));
                     qDebug() << "[CallAudio] rx frame=" << framesPlayed << "samples=" << samples
+                             << "pktLen=" << pkt.size() << "toc=" << tocByte
                              << "peak=" << peakAbs << "hwQ=" << hwQueued16k
                              << "cnt=" << (playStOk ? playSt.count : -1)
                              << "free=" << (playStOk ? playSt.free : -1)
@@ -1346,10 +1373,11 @@ void CallAudioPlayer::run()
             }
 
             // 4. Anti-underrun safety floor: prevent SND_PCM_STOP_ROLLOVER DMA ring from looping stale audio
-            if (playRunning && hwLeadMs < 25 && pcmAcc.size() < frag16k) {
-                QByteArray padBytes(frag16k, 0);
+            if (playRunning && hwLeadMs < 85 && pcmAcc.size() < frag16k) {
+                const int padLen = (hwLeadMs < 45) ? (frag16k * 2) : frag16k;
+                QByteArray padBytes(padLen, 0);
                 opus_int16 *padPtr = reinterpret_cast<opus_int16 *>(padBytes.data());
-                int padSamples = frag16k / static_cast<int>(sizeof(opus_int16));
+                int padSamples = padLen / static_cast<int>(sizeof(opus_int16));
                 floorPadRun++;
                 floorPadFrames++;
                 if (floorPadRun == 1 && lastDecodedSample != 0) {
@@ -1382,6 +1410,7 @@ void CallAudioPlayer::run()
                     dsp.feedPlayback(pcmAcc.constData(), toTake);
                     hwPlayPending.append(convertMono16kPcm(pcmAcc.constData(), toTake, playRate, playVoices));
                     pcmAcc.remove(0, toTake);
+                    hwQueued16k += toTake;
                 }
                 if (hwPlayPending.size() < playFrag) {
                     break;
@@ -1399,9 +1428,6 @@ void CallAudioPlayer::run()
                     }
                     playQueuedUntilUs += wUs;
                     hwPlayPending.remove(0, static_cast<int>(w));
-                    qint64 newLeadUs = (playQueuedUntilUs > curUs) ? (playQueuedUntilUs - curUs) : 0;
-                    hwQueued16k = (newLeadUs * (kOpusRate * 2)) / 1000000LL +
-                                  ((static_cast<qint64>(hwPlayPending.size()) * kOpusRate) / playScaleNum);
                     if (playNeedsPriming && hwPlayPending.size() < playFrag) {
                         std::memset(&playSt, 0, sizeof(playSt));
                         playSt.channel = SND_PCM_CHANNEL_PLAYBACK;

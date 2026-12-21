@@ -22,6 +22,8 @@ type LSTable struct {
 	LSUpdateThreadsRangesV2                          []*LSUpdateThreadsRangesV2                          `json:",omitempty"`
 	LSUpsertFolder                                   []*LSUpsertFolder                                   `json:",omitempty"`
 	LSUpsertFolderSeenTimestamp                      []*LSUpsertFolderSeenTimestamp                      `json:",omitempty"`
+	LSPopulateCommunityFolderData                    []*LSPopulateCommunityFolderData                    `json:",omitempty"`
+	LSUpdateThreadNullState                          []*LSUpdateThreadNullState                          `json:",omitempty"`
 	LSSetHMPSStatus                                  []*LSSetHMPSStatus                                  `json:",omitempty"`
 	LSTruncateTablesForSyncGroup                     []*LSTruncateTablesForSyncGroup                     `json:",omitempty"`
 	LSDeleteThenInsertThread                         []*LSDeleteThenInsertThread                         `json:",omitempty"`
@@ -267,6 +269,8 @@ var SPTable = map[string]string{
 	"upsertSyncGroupThreadsRange":                    "LSUpsertSyncGroupThreadsRange",
 	"upsertFolder":                                   "LSUpsertFolder",
 	"upsertFolderSeenTimestamp":                      "LSUpsertFolderSeenTimestamp",
+	"populateCommunityFolderData":                    "LSPopulateCommunityFolderData",
+	"updateThreadNullState":                          "LSUpdateThreadNullState",
 	"setHMPSStatus":                                  "LSSetHMPSStatus",
 	"handleRepliesOnUnsend":                          "LSHandleRepliesOnUnsend",
 	"deleteExistingMessageRanges":                    "LSDeleteExistingMessageRanges",

@@ -106,6 +106,8 @@ Sheet {
     }
 
     onClosed: {
+        backend.loginSucceeded.disconnect(loginSheet.onLoginDone);
+        backend.nativeLoginChanged.disconnect(loginSheet.syncNativeFields);
         backend.resetNativeLogin();
         loginSheet.destroy();
     }

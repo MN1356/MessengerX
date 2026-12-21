@@ -368,7 +368,7 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromThreadID int64, messag
 		mediaPath = src.FilePath
 	}
 	if mediaPath != "" {
-		if _, err := m.sendMediaInternal(ctx, toThreadID, mediaPath, false, 0, true, false); err != nil {
+		if _, err := m.sendMediaInternal(ctx, toThreadID, mediaPath, false, 0, true, false, ""); err != nil {
 			return err
 		}
 	}
@@ -532,6 +532,7 @@ func (m *Manager) SearchContacts(ctx context.Context, query string) ([]ContactVi
 			Section:    sec,
 		}
 	}
+	mediaDir := m.mediaDir()
 	for id, name := range m.contacts {
 		av := ""
 		online := m.contactOnline[id]
@@ -542,6 +543,14 @@ func (m *Manager) SearchContacts(ctx context.Context, query string) ([]ContactVi
 				online = true
 			}
 			actMs = th.LastActivityMs
+		}
+		if av == "" {
+			for _, u := range m.contactAvatars[id] {
+				if cached := findCachedMedia(mediaDir, "avatar-circ-"+u); cached != "" {
+					av = cached
+					break
+				}
+			}
 		}
 		addContact(id, name, av, "", online, actMs)
 	}

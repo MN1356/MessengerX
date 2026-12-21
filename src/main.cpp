@@ -14,6 +14,7 @@
 #include <cstdio>
 
 #include "backend.h"
+#include "gif_animator.h"
 #include "memory_patch.h"
 
 using namespace bb::cascades;
@@ -105,6 +106,7 @@ Q_DECL_EXPORT int main(int argc, char **argv)
 
     QmlDocument::defaultDeclarativeEngine()->rootContext()->setContextProperty("backend", &backend);
     QmlDocument::defaultDeclarativeEngine()->rootContext()->setContextProperty("memoryPatch", &memoryPatch);
+    qmlRegisterType<GifAnimator>("Messenger", 1, 0, "GifAnimator");
 
     QmlDocument *document = QmlDocument::create("asset:///main.qml").parent(&app);
     if (!loaded(document, "main.qml")) {

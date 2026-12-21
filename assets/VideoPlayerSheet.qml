@@ -8,6 +8,21 @@ Sheet {
     property string videoMime: ""
     property string errorText: ""
     property bool userSeeking: false
+    property real videoRatio: 9.0 / 16.0
+    property int scaleMode: 0
+    property double playbackSpeed: 1.0
+    property bool quickSettingsOpen: false
+
+    function applySpeed(rate) {
+        videoPlayerSheet.playbackSpeed = rate;
+        if (typeof player.setSpeed === "function") {
+            player.setSpeed(rate);
+        }
+    }
+
+    function applyScaleMode(mode) {
+        videoPlayerSheet.scaleMode = mode;
+    }
 
     function setVideo(path, name, mime) {
         var raw = path ? ("" + path).trim() : "";
@@ -17,11 +32,17 @@ Sheet {
         videoPlayerSheet.videoMime = mime ? ("" + mime) : "";
         videoPlayerSheet.errorText = "";
         videoPlayerSheet.userSeeking = false;
+        videoPlayerSheet.videoRatio = 9.0 / 16.0;
+        videoPlayerSheet.scaleMode = 0;
+        videoPlayerSheet.playbackSpeed = 1.0;
+        videoPlayerSheet.quickSettingsOpen = false;
         player.stop();
         player.reset();
         player.sourceUrl = uri;
         if (player.play() != MediaError.None) {
             videoPlayerSheet.errorText = "Playback error (" + player.mediaError + ")";
+        } else if (typeof player.setSpeed === "function") {
+            player.setSpeed(videoPlayerSheet.playbackSpeed);
         }
     }
 
@@ -43,7 +64,7 @@ Sheet {
 
     Page {
         titleBar: TitleBar {
-            title: videoPlayerSheet.videoName.length > 0 ? videoPlayerSheet.videoName : "Video"
+            title: "Video"
             dismissAction: ActionItem {
                 title: backend.i18n.close
                 onTriggered: {
@@ -77,20 +98,33 @@ Sheet {
                 }
                 horizontalAlignment: HorizontalAlignment.Fill
                 background: Color.Black
+                clipContentToBounds: true
                 layout: DockLayout {
                 }
+                attachedObjects: [
+                    LayoutUpdateHandler {
+                        id: videoArea
+                    }
+                ]
 
                 ForeignWindowControl {
                     id: fwcVideoSurface
+                    property real areaW: videoArea.layoutFrame.width > 0 ? videoArea.layoutFrame.width : 720
+                    property real areaH: videoArea.layoutFrame.height > 0 ? videoArea.layoutFrame.height : 500
+                    property real fitW: Math.min(areaW, areaH / videoPlayerSheet.videoRatio)
+                    property real fillW: Math.max(areaW, areaH / videoPlayerSheet.videoRatio)
                     windowId: "messengerxVideoSurface"
                     visible: boundToWindow
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    verticalAlignment: VerticalAlignment.Fill
+                    horizontalAlignment: HorizontalAlignment.Center
+                    verticalAlignment: VerticalAlignment.Center
+                    preferredWidth: videoPlayerSheet.scaleMode === 2 ? areaW : (videoPlayerSheet.scaleMode === 1 ? fillW : fitW)
+                    preferredHeight: videoPlayerSheet.scaleMode === 2 ? areaH : (videoPlayerSheet.scaleMode === 1 ? fillW * videoPlayerSheet.videoRatio : fitW * videoPlayerSheet.videoRatio)
                     updatedProperties: WindowProperty.Size | WindowProperty.Position | WindowProperty.Visible
                 }
 
                 ActivityIndicator {
-                    running: videoPlayerSheet.errorText.length == 0 && ((player.mediaState == MediaState.Prepared && !fwcVideoSurface.boundToWindow) || player.bufferStatus == BufferStatus.Buffering)
+                    running: videoPlayerSheet.errorText.length == 0 && (player.mediaState == MediaState.Prepared || player.bufferStatus == BufferStatus.Buffering || (player.mediaState == MediaState.Started && !fwcVideoSurface.boundToWindow))
+                    visible: running
                     preferredWidth: ui.du(7.0)
                     preferredHeight: ui.du(7.0)
                     horizontalAlignment: HorizontalAlignment.Center
@@ -113,6 +147,200 @@ Sheet {
                             fontSize: FontSize.Small
                             color: Color.White
                             textAlign: TextAlign.Center
+                        }
+                    }
+                }
+
+                Container {
+                    visible: videoPlayerSheet.quickSettingsOpen
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    verticalAlignment: VerticalAlignment.Fill
+                    gestureHandlers: [
+                        TapHandler {
+                            onTapped: {
+                                videoPlayerSheet.quickSettingsOpen = false;
+                            }
+                        }
+                    ]
+                }
+
+                Container {
+                    visible: videoPlayerSheet.quickSettingsOpen
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    verticalAlignment: VerticalAlignment.Bottom
+                    background: Color.create("#E6161618")
+                    leftPadding: ui.du(1.6)
+                    rightPadding: ui.du(1.6)
+                    topPadding: ui.du(1.4)
+                    bottomPadding: ui.du(1.4)
+                    layout: StackLayout {
+                        orientation: LayoutOrientation.TopToBottom
+                    }
+
+                    Label {
+                        text: "Speed"
+                        bottomMargin: ui.du(0.6)
+                        textStyle {
+                            fontSize: FontSize.XSmall
+                            color: Color.create("#B0B3B8")
+                        }
+                    }
+
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        bottomMargin: ui.du(1.2)
+                        layout: StackLayout {
+                            orientation: LayoutOrientation.LeftToRight
+                        }
+
+                        Container {
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            preferredHeight: ui.du(4.6)
+                            rightMargin: ui.du(0.6)
+                            background: Color.create(videoPlayerSheet.playbackSpeed === 0.5 ? "#0084FF" : "#2A2A2E")
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler { onTapped: { videoPlayerSheet.applySpeed(0.5); } }
+                            ]
+                            Label {
+                                text: "0.5x"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                textStyle { fontSize: FontSize.XSmall; color: Color.White }
+                            }
+                        }
+
+                        Container {
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            preferredHeight: ui.du(4.6)
+                            rightMargin: ui.du(0.6)
+                            background: Color.create(videoPlayerSheet.playbackSpeed === 1.0 ? "#0084FF" : "#2A2A2E")
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler { onTapped: { videoPlayerSheet.applySpeed(1.0); } }
+                            ]
+                            Label {
+                                text: "1x"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                textStyle { fontSize: FontSize.XSmall; color: Color.White }
+                            }
+                        }
+
+                        Container {
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            preferredHeight: ui.du(4.6)
+                            rightMargin: ui.du(0.6)
+                            background: Color.create(videoPlayerSheet.playbackSpeed === 1.25 ? "#0084FF" : "#2A2A2E")
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler { onTapped: { videoPlayerSheet.applySpeed(1.25); } }
+                            ]
+                            Label {
+                                text: "1.25x"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                textStyle { fontSize: FontSize.XSmall; color: Color.White }
+                            }
+                        }
+
+                        Container {
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            preferredHeight: ui.du(4.6)
+                            rightMargin: ui.du(0.6)
+                            background: Color.create(videoPlayerSheet.playbackSpeed === 1.5 ? "#0084FF" : "#2A2A2E")
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler { onTapped: { videoPlayerSheet.applySpeed(1.5); } }
+                            ]
+                            Label {
+                                text: "1.5x"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                textStyle { fontSize: FontSize.XSmall; color: Color.White }
+                            }
+                        }
+
+                        Container {
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            preferredHeight: ui.du(4.6)
+                            background: Color.create(videoPlayerSheet.playbackSpeed === 2.0 ? "#0084FF" : "#2A2A2E")
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler { onTapped: { videoPlayerSheet.applySpeed(2.0); } }
+                            ]
+                            Label {
+                                text: "2x"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                textStyle { fontSize: FontSize.XSmall; color: Color.White }
+                            }
+                        }
+                    }
+
+                    Label {
+                        text: "Aspect Ratio"
+                        bottomMargin: ui.du(0.6)
+                        textStyle {
+                            fontSize: FontSize.XSmall
+                            color: Color.create("#B0B3B8")
+                        }
+                    }
+
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        layout: StackLayout {
+                            orientation: LayoutOrientation.LeftToRight
+                        }
+
+                        Container {
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            preferredHeight: ui.du(4.6)
+                            rightMargin: ui.du(0.6)
+                            background: Color.create(videoPlayerSheet.scaleMode === 0 ? "#0084FF" : "#2A2A2E")
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler { onTapped: { videoPlayerSheet.applyScaleMode(0); } }
+                            ]
+                            Label {
+                                text: "Fit"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                textStyle { fontSize: FontSize.XSmall; color: Color.White }
+                            }
+                        }
+
+                        Container {
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            preferredHeight: ui.du(4.6)
+                            rightMargin: ui.du(0.6)
+                            background: Color.create(videoPlayerSheet.scaleMode === 1 ? "#0084FF" : "#2A2A2E")
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler { onTapped: { videoPlayerSheet.applyScaleMode(1); } }
+                            ]
+                            Label {
+                                text: "Fill"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                textStyle { fontSize: FontSize.XSmall; color: Color.White }
+                            }
+                        }
+
+                        Container {
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            preferredHeight: ui.du(4.6)
+                            background: Color.create(videoPlayerSheet.scaleMode === 2 ? "#0084FF" : "#2A2A2E")
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler { onTapped: { videoPlayerSheet.applyScaleMode(2); } }
+                            ]
+                            Label {
+                                text: "Stretch"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                textStyle { fontSize: FontSize.XSmall; color: Color.White }
+                            }
                         }
                     }
                 }
@@ -143,6 +371,32 @@ Sheet {
                                 videoPlayerSheet.errorText = "Playback error (" + player.mediaError + ")";
                             }
                         }
+                    }
+                }
+
+                Container {
+                    preferredWidth: ui.du(6.4)
+                    preferredHeight: ui.du(6.4)
+                    leftMargin: ui.du(0.6)
+                    rightMargin: ui.du(0.4)
+                    verticalAlignment: VerticalAlignment.Center
+                    layout: DockLayout {
+                    }
+                    gestureHandlers: [
+                        TapHandler {
+                            onTapped: {
+                                videoPlayerSheet.quickSettingsOpen = !videoPlayerSheet.quickSettingsOpen;
+                            }
+                        }
+                    ]
+                    ImageView {
+                        imageSource: "asset:///icons/ic_settings.png"
+                        filterColor: Color.create(videoPlayerSheet.quickSettingsOpen ? "#0084FF" : "#FFFFFF")
+                        loadEffect: ImageViewLoadEffect.None
+                        preferredWidth: ui.du(3.8)
+                        preferredHeight: ui.du(3.8)
+                        horizontalAlignment: HorizontalAlignment.Center
+                        verticalAlignment: VerticalAlignment.Center
                     }
                 }
 
@@ -184,6 +438,17 @@ Sheet {
             id: player
             videoOutput: VideoOutput.PrimaryDisplay
             windowId: fwcVideoSurface.windowId
+            windowGroupId: fwcVideoSurface.windowGroup
+            onVideoDimensionsChanged: {
+                if (videoDimensions.width > 0 && videoDimensions.height > 0) {
+                    videoPlayerSheet.videoRatio = videoDimensions.height / videoDimensions.width;
+                }
+            }
+            onMediaStateChanged: {
+                if (mediaState == MediaState.Started && videoPlayerSheet.playbackSpeed != 1.0 && typeof player.setSpeed === "function") {
+                    player.setSpeed(videoPlayerSheet.playbackSpeed);
+                }
+            }
             onPositionChanged: {
                 if (!videoPlayerSheet.userSeeking) {
                     seekSlider.value = position;

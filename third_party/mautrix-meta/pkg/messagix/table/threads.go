@@ -360,6 +360,14 @@ type LSApplyNewGroupThread struct {
 	Unrecognized map[int]any `json:",omitempty"`
 }
 
+type LSUpdateThreadNullState struct {
+	ThreadKey                int64  `index:"0" json:",omitempty"`
+	ThreadPictureUrl         string `index:"1" json:",omitempty"`
+	ThreadPictureUrlFallback string `index:"2" json:",omitempty"`
+
+	Unrecognized map[int]any `json:",omitempty"`
+}
+
 type LSRemoveAllParticipantsForThread struct {
 	ThreadKey int64 `index:"0" json:",omitempty"`
 

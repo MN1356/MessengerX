@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waArmadilloXMA"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
+	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	"go.mau.fi/whatsmeow"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -953,6 +955,117 @@ func TestCommunityMemberNameBackfill(t *testing.T) {
 	mgr.mu.Unlock()
 	if gotName != "Nguyen Van A" {
 		t.Fatalf("expected backfilled community sender name, got %q", gotName)
+	}
+}
+
+func TestIngestCommunityFolderAndSubThreads(t *testing.T) {
+	st := store.New(t.TempDir())
+	mgr := NewManager(st, zerolog.Nop(), nil)
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	mgr.loggedIn = true
+	mgr.ingestTableLocked(&table.LSTable{
+		LSUpsertFolder: []*table.LSUpsertFolder{{
+			ThreadKey:               8800,
+			ThreadName:              "TE Esports",
+			LastActivityTimestampMS: 1700000100000,
+		}},
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+			{
+				ThreadKey:               8801,
+				ThreadName:              "hang Ho Lao",
+				ThreadType:              table.COMMUNITY_GROUP,
+				ParentThreadKey:         8800,
+				LastActivityTimestampMs: 1700000200000,
+			},
+			{
+				ThreadKey:               8802,
+				ThreadName:              "chui-nhau",
+				ThreadType:              table.COMMUNITY_GROUP,
+				ParentThreadKey:         8800,
+				LastActivityTimestampMs: 1700000300000,
+			},
+		},
+	}, false)
+	parent := mgr.threads[8800]
+	if parent == nil || parent.Name != "TE Esports" || parent.ThreadType != int64(table.COMMUNITY_FOLDER) {
+		t.Fatalf("expected COMMUNITY_FOLDER thread TE Esports, got %+v", parent)
+	}
+	for _, id := range []int64{8801, 8802} {
+		sub := mgr.threads[id]
+		if sub == nil || sub.ParentThreadKey != 8800 {
+			t.Fatalf("expected sub-thread %d ParentThreadKey=8800, got %+v", id, sub)
+		}
+	}
+
+	mgr.ingestTableLocked(&table.LSTable{
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{{
+			ThreadKey:               8900,
+			ThreadName:              "Folder Community",
+			ThreadType:              table.FOLDER,
+			LastActivityTimestampMs: 1700000400000,
+		}},
+	}, false)
+	folderThread := mgr.threads[8900]
+	if folderThread == nil || folderThread.Name != "Folder Community" || folderThread.ThreadType != int64(table.FOLDER) {
+		t.Fatalf("expected table.FOLDER thread to be preserved, got %+v", folderThread)
+	}
+
+	mgr.ingestTableLocked(&table.LSTable{
+		LSUpdateThreadNullState: []*table.LSUpdateThreadNullState{{
+			ThreadKey:                1270509408171622,
+			ThreadPictureUrl:         "https://example.com/community-avatar.jpg",
+			ThreadPictureUrlFallback: "/messaging/lightspeed/media_fallback/?entity_id=1270509408171622",
+		}},
+	}, false)
+	nsThread := mgr.threads[1270509408171622]
+	if nsThread == nil || nsThread.ThreadType != int64(table.COMMUNITY_FOLDER) {
+		t.Fatalf("expected COMMUNITY_FOLDER thread from LSUpdateThreadNullState, got %+v", nsThread)
+	}
+	if got := mgr.threadAvatarURL[1270509408171622]; got != "https://example.com/community-avatar.jpg" {
+		t.Fatalf("expected threadAvatarURL recorded, got %q", got)
+	}
+
+	mgr.ingestTableLocked(&table.LSTable{
+		LSUpsertFolder: []*table.LSUpsertFolder{{
+			ThreadKey:               -2019546202122951,
+			ThreadName:              "TE Esports",
+			ThreadPictureURL:        "https://example.com/te-esports.jpg",
+			LastActivityTimestampMS: 1700000500000,
+		}},
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{{
+			ThreadKey:               -1270509408171622,
+			ThreadName:              "Negative Folder Thread",
+			ThreadType:              table.COMMUNITY_FOLDER,
+			LastActivityTimestampMs: 1700000600000,
+		}},
+	}, false)
+	negFolder := mgr.threads[2019546202122951]
+	if negFolder == nil || negFolder.Name != "TE Esports" || negFolder.ThreadType != int64(table.COMMUNITY_FOLDER) {
+		t.Fatalf("expected negative LSUpsertFolder to normalize to 2019546202122951, got %+v", negFolder)
+	}
+	negThread := mgr.threads[1270509408171622]
+	if negThread == nil || negThread.Name != "Negative Folder Thread" || negThread.ThreadType != int64(table.COMMUNITY_FOLDER) {
+		t.Fatalf("expected negative COMMUNITY_FOLDER thread to normalize to 1270509408171622, got %+v", negThread)
+	}
+
+	mgr.ingestTableLocked(&table.LSTable{
+		LSPopulateCommunityFolderData: []*table.LSPopulateCommunityFolderData{{
+			CommunityID:             2019546202122951,
+			FolderThreadKey:         -2019546202122951,
+			Name:                    "TE Esports Populated",
+			Description:             "Community desc",
+			MemberCount:             174,
+			PictureURL:              "https://example.com/te-real.jpg",
+			LastActivityTimestampMs: 1700000700000,
+		}},
+	}, false)
+	pop := mgr.threads[2019546202122951]
+	if pop == nil || pop.Name != "TE Esports Populated" || pop.Description != "Community desc" || pop.MemberCount != 174 || pop.ThreadType != int64(table.COMMUNITY_FOLDER) {
+		t.Fatalf("expected LSPopulateCommunityFolderData fields applied, got %+v", pop)
+	}
+	if got := mgr.threadAvatarURL[2019546202122951]; got != "https://example.com/te-real.jpg" {
+		t.Fatalf("expected threadAvatarURL updated from LSPopulateCommunityFolderData, got %q", got)
 	}
 }
 
@@ -1917,5 +2030,379 @@ func TestMarkReadEncryptedThreadClearsUnreadWithoutLightspeed(t *testing.T) {
 	mgr.mu.RUnlock()
 	if unread != 0 {
 		t.Fatalf("expected unread count to be cleared to 0, got %d", unread)
+	}
+}
+
+func TestGifDetectionAndSniffing(t *testing.T) {
+	dir := t.TempDir()
+	gifBytes := []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
+	saved, err := saveMediaBytes(dir, "wrong-mime-gif", "image/jpeg", gifBytes)
+	if err != nil {
+		t.Fatalf("saveMediaBytes failed: %v", err)
+	}
+	if !strings.HasSuffix(saved, ".gif") {
+		t.Fatalf("expected GIF89a payload with image/jpeg mime to save as .gif, got %s", saved)
+	}
+
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.userID = 1
+	mgr.threads[100] = &Thread{ID: 100, Name: "Peer", ThreadType: int64(table.ONE_TO_ONE)}
+	mgr.ingestWrappedMessageLocked(&table.WrappedMessage{
+		LSInsertMessage: &table.LSInsertMessage{
+			MessageId:   "mid.$gif-1",
+			ThreadKey:   100,
+			SenderId:    2,
+			TimestampMs: 1700000030000,
+		},
+		Attachments: []*table.LSInsertAttachment{{
+			AttachmentType:      table.AttachmentTypeAnimatedImage,
+			ImageUrl:            "https://example.com/static.jpg",
+			ImageUrlMimeType:    "image/jpeg",
+			PlayableUrl:         "https://example.com/anim.mp4",
+			PlayableUrlMimeType: "video/mp4",
+			PreviewUrl:          "https://example.com/preview.jpg",
+			PreviewUrlMimeType:  "image/jpeg",
+		}},
+	}, true)
+	msgs := mgr.messages[100]
+	mgr.mu.Unlock()
+
+	if len(msgs) != 1 || msgs[0].Kind != "gif" {
+		t.Fatalf("expected Kind=gif, got %+v", msgs)
+	}
+	if msgs[0].FileMime != "video/mp4" || !strings.HasPrefix(msgs[0].FileName, "gif") {
+		t.Fatalf("expected animated PlayableUrl video/mp4 preferred over static ImageUrl, got %+v", msgs[0])
+	}
+}
+
+func TestQueueThreadAvatarInstantDiskCacheHit(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	urlStr := "https://scontent.xx.fbcdn.net/v/cached-avatar.jpg"
+	cachedPath, err := writeMediaAtomic(mgr.mediaDir(), mediaFileBase("avatar-circ-"+urlStr)+".png", []byte("fake-png"))
+	if err != nil {
+		t.Fatalf("writeMediaAtomic failed: %v", err)
+	}
+
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	th := &Thread{ID: 777, Name: "Cached Peer", ThreadType: int64(table.ONE_TO_ONE)}
+	mgr.threads[777] = th
+	mgr.queueThreadAvatarLocked(th, []string{urlStr})
+	gotPath := th.AvatarPath
+	inFlight := len(mgr.avatarInFlight)
+	mgr.mu.Unlock()
+
+	if gotPath != cachedPath {
+		t.Fatalf("expected synchronous cached avatar path %q, got %q", cachedPath, gotPath)
+	}
+	if inFlight != 0 {
+		t.Fatalf("expected 0 in-flight downloads for disk cache hit, got %d", inFlight)
+	}
+}
+
+func TestExtractGifFramesAndRotateImage90(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	tmp := t.TempDir()
+
+	// Build a 2-frame animated GIF on disk.
+	pal := color.Palette{color.Black, color.White}
+	f0 := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
+	f1 := image.NewPaletted(image.Rect(0, 0, 4, 4), pal)
+	f1.SetColorIndex(1, 1, 1)
+	gifPath := filepath.Join(tmp, "anim.gif")
+	gf, err := os.Create(gifPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gif.EncodeAll(gf, &gif.GIF{
+		Image:    []*image.Paletted{f0, f1},
+		Delay:    []int{8, 8},
+		Disposal: []byte{gif.DisposalNone, gif.DisposalBackground},
+		Config:   image.Config{Width: 4, Height: 4, ColorModel: pal},
+	}); err != nil {
+		gf.Close()
+		t.Fatal(err)
+	}
+	gf.Close()
+
+	res, err := mgr.ExtractGifFrames(gifPath)
+	if err != nil {
+		t.Fatalf("ExtractGifFrames failed: %v", err)
+	}
+	if !res.Animated || len(res.Frames) != 2 || res.DelayMs != 80 {
+		t.Fatalf("unexpected gif frames result: %+v", res)
+	}
+	for _, fp := range res.Frames {
+		if _, stErr := os.Stat(fp); stErr != nil {
+			t.Fatalf("missing extracted frame %s: %v", fp, stErr)
+		}
+	}
+
+	// Verify 2nd call hits disk manifest cache cleanly.
+	cached, err := mgr.ExtractGifFrames("file://" + gifPath)
+	if err != nil || !cached.Animated || len(cached.Frames) != 2 {
+		t.Fatalf("expected cache hit on ExtractGifFrames, got %+v err=%v", cached, err)
+	}
+
+	// Build a 2x3 PNG and rotate 90 degrees clockwise -> 3x2.
+	img := image.NewRGBA(image.Rect(0, 0, 2, 3))
+	pngPath := filepath.Join(tmp, "rect.png")
+	pf, err := os.Create(pngPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(pf, img); err != nil {
+		pf.Close()
+		t.Fatal(err)
+	}
+	pf.Close()
+
+	rotPath, err := mgr.RotateImage90(pngPath)
+	if err != nil {
+		t.Fatalf("RotateImage90 failed: %v", err)
+	}
+	rf, err := os.Open(rotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rf.Close()
+	cfg, _, err := image.DecodeConfig(rf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Width != 3 || cfg.Height != 2 {
+		t.Fatalf("expected rotated dimensions 3x2, got %dx%d", cfg.Width, cfg.Height)
+	}
+	if ext := extForFile("", "", []byte("OggS\x00\x02")); ext != ".ogg" {
+		t.Fatalf("expected OggS magic sniff .ogg, got %q", ext)
+	}
+	if ext := extForFile("", "", []byte("RIFF\x00\x00\x00\x00WAVEfmt ")); ext != ".wav" {
+		t.Fatalf("expected RIFF WAVE magic sniff .wav, got %q", ext)
+	}
+	if ext := extForFile("", "", []byte("\x00\x00\x00\x18ftypM4A ")); ext != ".m4a" {
+		t.Fatalf("expected ftyp magic sniff .m4a, got %q", ext)
+	}
+	if ext := extForFile("", "", []byte("ID3\x03\x00")); ext != ".mp3" {
+		t.Fatalf("expected ID3 magic sniff .mp3, got %q", ext)
+	}
+
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+	rawPNG := pngBuf.Bytes()
+	dirtyPNG := append(append([]byte{}, rawPNG...), []byte("TRAILING_JUNK")...)
+	if cleaned := trimPNGTrailing(dirtyPNG); string(cleaned) != string(rawPNG) {
+		t.Fatalf("trimPNGTrailing failed: got %d bytes, want %d", len(cleaned), len(rawPNG))
+	}
+}
+
+func TestSaveMediaBytesWebPAlphaAndMediaAllowlist(t *testing.T) {
+	dir := t.TempDir()
+
+	alphaWebP := []byte("RIFF\x1a\x00\x00\x00WEBPVP8L\r\x00\x00\x00/\x01@\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00")
+	opaqueWebP := []byte("RIFF\x1c\x00\x00\x00WEBPVP8L\x10\x00\x00\x00/\x01@\x00\x00\x07P\xc2\xe8\x7f\xff\x03\x11\xd1\xff\x00")
+
+	pAlpha, err := saveMediaBytes(dir, "stk-alpha", "image/webp", alphaWebP)
+	if err != nil {
+		t.Fatalf("saveMediaBytes alpha webp failed: %v", err)
+	}
+	if !strings.HasSuffix(pAlpha, ".png") {
+		t.Fatalf("expected alpha webp to save as .png, got %s", pAlpha)
+	}
+	f, err := os.Open(pAlpha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := png.Decode(f)
+	f.Close()
+	if err != nil {
+		t.Fatalf("decode saved alpha png failed: %v", err)
+	}
+	if _, _, _, a := decoded.At(0, 0).RGBA(); a != 0 {
+		t.Fatalf("expected alpha=0 preserved, got %d", a)
+	}
+
+	pAlphaGifHint, err := saveMediaBytes(dir, "stk-alpha-gifhint", "image/gif", alphaWebP)
+	if err != nil {
+		t.Fatalf("saveMediaBytes alpha webp with image/gif hint failed: %v", err)
+	}
+	if !strings.HasSuffix(pAlphaGifHint, ".png") {
+		t.Fatalf("expected sniffed webp with image/gif hint to save as .png, got %s", pAlphaGifHint)
+	}
+
+	pOpaque, err := saveMediaBytes(dir, "photo-opaque", "image/webp", opaqueWebP)
+	if err != nil {
+		t.Fatalf("saveMediaBytes opaque webp failed: %v", err)
+	}
+	if !strings.HasSuffix(pOpaque, ".jpg") {
+		t.Fatalf("expected opaque webp to save as .jpg, got %s", pOpaque)
+	}
+
+	storeDir := t.TempDir()
+	mediaFile := filepath.Join(storeDir, "media", "foo.gif")
+	secretFile := filepath.Join(storeDir, "accounts.json")
+	if isBlockedOutgoingPath(mediaFile, storeDir) {
+		t.Fatalf("expected %s to be allowed", mediaFile)
+	}
+	if !isBlockedOutgoingPath(secretFile, storeDir) {
+		t.Fatalf("expected %s to be blocked", secretFile)
+	}
+}
+
+func TestIncomingReplyLightspeedAndE2EE(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.userID = 1
+	mgr.contacts[2] = "Alice"
+	mgr.threads[100] = &Thread{ID: 100, Name: "Alice", ThreadType: int64(table.ONE_TO_ONE)}
+
+	// 1. Lightspeed text reply
+	mgr.ingestWrappedMessageLocked(&table.WrappedMessage{
+		LSInsertMessage: &table.LSInsertMessage{
+			MessageId:        "mid.rep1",
+			ThreadKey:        100,
+			SenderId:         2,
+			Text:             "Sounds good!",
+			ReplySourceId:    "mid.orig1",
+			ReplyMessageText: "Meet at 5?",
+			ReplyToUserId:    1,
+			TimestampMs:      1700000100000,
+		},
+	}, true)
+	// 2. Lightspeed media-only reply fallback
+	mgr.ingestWrappedMessageLocked(&table.WrappedMessage{
+		LSInsertMessage: &table.LSInsertMessage{
+			MessageId:           "mid.rep2",
+			ThreadKey:           100,
+			SenderId:            2,
+			Text:                "Nice shot",
+			ReplySourceId:       "mid.img1",
+			ReplyToUserId:       1,
+			ReplyAttachmentType: table.AttachmentTypeImage,
+			TimestampMs:         1700000101000,
+		},
+	}, true)
+
+	// Seed original E2EE message and test incoming quoted reply resolution.
+	mgr.threads[200] = &Thread{ID: 200, Name: "Alice", ThreadType: int64(table.ENCRYPTED_OVER_WA_ONE_TO_ONE), Encrypted: true}
+	mgr.upsertMessageLocked(&Message{
+		ID:          "wa.orig1",
+		ThreadID:    200,
+		SenderID:    2,
+		SenderName:  "Alice",
+		Text:        "Secret question",
+		TimestampMs: 1700000102000,
+	}, false)
+	evt := &events.FBMessage{
+		Info: waTypes.MessageInfo{
+			ID: "wa.rep1",
+			MessageSource: waTypes.MessageSource{
+				Chat:   waTypes.JID{User: "200", Server: waTypes.MessengerServer},
+				Sender: waTypes.JID{User: "2", Server: waTypes.MessengerServer},
+			},
+			Timestamp: time.UnixMilli(1700000103000),
+		},
+		FBApplication: &waMsgApplication.MessageApplication{
+			Metadata: &waMsgApplication.MessageApplication_Metadata{
+				QuotedMessage: &waMsgApplication.MessageApplication_Metadata_QuotedMessage{
+					StanzaID:    proto.String("wa.orig1"),
+					Participant: proto.String("2@msgr"),
+				},
+			},
+		},
+		Message: &waConsumerApplication.ConsumerApplication{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content{
+						Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
+							MessageText: &waCommon.MessageText{Text: proto.String("Yes!")},
+						},
+					},
+				},
+			},
+		},
+	}
+	wa := mgr.extractWAContent(t.Context(), nil, nil, evt, nil, "wa.rep1")
+	repID, repSender, repText := mgr.resolveReplyFieldsLocked(200, wa.replyToID, wa.replyToSenderID, "", 0, "")
+	lsMsgs := mgr.messages[100]
+	mgr.mu.Unlock()
+
+	if len(lsMsgs) != 2 {
+		t.Fatalf("expected 2 lightspeed messages, got %d", len(lsMsgs))
+	}
+	if lsMsgs[0].ReplyToID != "mid.orig1" || lsMsgs[0].ReplyToText != "Meet at 5?" {
+		t.Fatalf("unexpected lightspeed text reply: %+v", lsMsgs[0])
+	}
+	if lsMsgs[1].ReplyToID != "mid.img1" || lsMsgs[1].ReplyToText != "[Photo]" {
+		t.Fatalf("unexpected lightspeed photo reply fallback: %+v", lsMsgs[1])
+	}
+	if repID != "wa.orig1" || repSender != "Alice" || repText != "Secret question" {
+		t.Fatalf("unexpected e2ee reply resolution: id=%q sender=%q text=%q", repID, repSender, repText)
+	}
+
+	// 3. Duplicate upsert upgrades an existing cached message with reply metadata.
+	mgr.mu.Lock()
+	mgr.upsertMessageLocked(&Message{
+		ID:          "mid.upgrade",
+		ThreadID:    100,
+		SenderID:    2,
+		SenderName:  "Alice",
+		Text:        "Yes!",
+		TimestampMs: 1700000105000,
+	}, false)
+	mgr.ingestWrappedMessageLocked(&table.WrappedMessage{
+		LSInsertMessage: &table.LSInsertMessage{
+			MessageId:        "mid.upgrade",
+			ThreadKey:        100,
+			SenderId:         2,
+			Text:             "Yes!",
+			ReplySourceId:    "mid.orig2",
+			ReplyMessageText: "Are you coming?",
+			ReplyToUserId:    1,
+			TimestampMs:      1700000105000,
+		},
+	}, false)
+	var upgraded *Message
+	for _, m := range mgr.messages[100] {
+		if m.ID == "mid.upgrade" {
+			upgraded = m
+			break
+		}
+	}
+	// 4. Backfilling an older original message resolves a prior "[Message]" reply.
+	mgr.upsertMessageLocked(&Message{
+		ID:          "mid.late_reply",
+		ThreadID:    100,
+		SenderID:    2,
+		SenderName:  "Alice",
+		Text:        "Totally!",
+		ReplyToID:   "mid.late_orig",
+		ReplyToText: "[Message]",
+		TimestampMs: 1700000110000,
+	}, false)
+	mgr.upsertMessageLocked(&Message{
+		ID:          "mid.late_orig",
+		ThreadID:    100,
+		SenderID:    1,
+		SenderName:  "Bob",
+		Text:        "Best dinner ever",
+		TimestampMs: 1700000109000,
+	}, false)
+	var lateReply *Message
+	for _, m := range mgr.messages[100] {
+		if m.ID == "mid.late_reply" {
+			lateReply = m
+			break
+		}
+	}
+	mgr.mu.Unlock()
+
+	if upgraded == nil || upgraded.ReplyToID != "mid.orig2" || upgraded.ReplyToText != "Are you coming?" {
+		t.Fatalf("expected cached message upgraded with reply fields, got %+v", upgraded)
+	}
+	if lateReply == nil || lateReply.ReplyToSender != "Bob" || lateReply.ReplyToText != "Best dinner ever" {
+		t.Fatalf("expected backfilled original message to resolve reply, got %+v", lateReply)
 	}
 }

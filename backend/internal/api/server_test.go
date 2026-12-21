@@ -27,6 +27,8 @@ type fakeService struct {
 	presenceVisible bool
 	cacheBytes      int64
 	cacheFiles      int
+	lastPinned      bool
+	lastRestricted  bool
 }
 
 func newFakeService() *fakeService {
@@ -174,10 +176,14 @@ func (f *fakeService) SendWithOptions(_ context.Context, threadID int64, text, r
 }
 
 func (f *fakeService) SendMediaWithOptions(_ context.Context, threadID int64, filePath string, isVoice bool, _ int) (*client.Message, error) {
-	return f.SendMediaCompressed(context.Background(), threadID, filePath, isVoice, 0, false)
+	return f.SendMediaFull(context.Background(), threadID, filePath, isVoice, 0, false, "")
 }
 
 func (f *fakeService) SendMediaCompressed(_ context.Context, threadID int64, filePath string, isVoice bool, _ int, _ bool) (*client.Message, error) {
+	return f.SendMediaFull(context.Background(), threadID, filePath, isVoice, 0, false, "")
+}
+
+func (f *fakeService) SendMediaFull(_ context.Context, threadID int64, filePath string, isVoice bool, _ int, _ bool, caption string) (*client.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.status.LoggedIn {
@@ -186,7 +192,7 @@ func (f *fakeService) SendMediaCompressed(_ context.Context, threadID int64, fil
 	if filePath == "" {
 		return nil, client.ErrBadInput
 	}
-	msg := client.Message{ID: "m-media", ThreadID: threadID, SenderID: 1, SenderName: "Alice", TimestampMs: 2500, IsSelf: true}
+	msg := client.Message{ID: "m-media", ThreadID: threadID, SenderID: 1, SenderName: "Alice", Text: strings.TrimSpace(caption), TimestampMs: 2500, IsSelf: true}
 	if isVoice {
 		msg.Kind = "file"
 		msg.FileName = "voice_note.ogg"
@@ -528,6 +534,30 @@ func (f *fakeService) RecentCalls(limit int) []client.CallHistoryEntry {
 func (f *fakeService) SearchGifs(_ context.Context, _, _ string, _ int) ([]client.GifItem, error) {
 	return []client.GifItem{}, nil
 }
+func (f *fakeService) SearchStickers(_ context.Context, _, _ string, _ int) ([]client.GifItem, error) {
+	return []client.GifItem{}, nil
+}
+func (f *fakeService) SendWithMentions(ctx context.Context, threadID int64, text, replyToID string, _ int32, _ []client.MentionInput) (*client.Message, error) {
+	return f.Send(ctx, threadID, text, replyToID)
+}
+func (f *fakeService) SetNickname(_ context.Context, _, _ int64, _ string) error { return nil }
+func (f *fakeService) SetQuickEmoji(_ context.Context, _ int64, _ string) error  { return nil }
+func (f *fakeService) SetPinnedMessage(_ context.Context, _ int64, _ string, pinned bool) error {
+	f.mu.Lock()
+	f.lastPinned = pinned
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeService) SetDisappearing(_ context.Context, _ int64, _ int64) error { return nil }
+func (f *fakeService) MarkUnread(_ context.Context, _ int64) error               { return nil }
+func (f *fakeService) RestrictThread(_ context.Context, _ int64, restricted bool) error {
+	f.mu.Lock()
+	f.lastRestricted = restricted
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeService) SetReadReceipts(_ bool)                                    {}
+func (f *fakeService) ReadReceiptsEnabled() bool                                 { return true }
 func (f *fakeService) SendGifURL(_ context.Context, threadID int64, gifURL string) (*client.Message, error) {
 	return &client.Message{ID: "gif1", ThreadID: threadID, Text: gifURL}, nil
 }
@@ -1018,5 +1048,116 @@ func TestCreatePollAndCreateGroupEndpoints(t *testing.T) {
 	}
 	if th.ID != 777 || th.Name != "Team" {
 		t.Fatalf("unexpected group thread: %+v", th)
+	}
+}
+
+func (f *fakeService) ExtractGifFrames(rawPath string) (*client.GifFramesResult, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return nil, client.ErrBadInput
+	}
+	return &client.GifFramesResult{Animated: true, DelayMs: 80, Frames: []string{"/tmp/f00.png", "/tmp/f01.png"}}, nil
+}
+
+func (f *fakeService) RotateImage90(rawPath string) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return "", client.ErrBadInput
+	}
+	return rawPath + ".rot.jpg", nil
+}
+
+func TestPhase2GifFramesRotateAndMediaCaptionEndpoints(t *testing.T) {
+	svc := newFakeService()
+	_, _ = svc.Login(context.Background(), "xs", "1", "datr")
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Get(srv.URL + "/gif-frames?path=/tmp/test.gif")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gifRes client.GifFramesResult
+	_ = json.NewDecoder(res.Body).Decode(&gifRes)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || !gifRes.Animated || len(gifRes.Frames) != 2 {
+		t.Fatalf("unexpected gif-frames response: status=%d body=%+v", res.StatusCode, gifRes)
+	}
+
+	res, err = http.Post(srv.URL+"/media/rotate", "application/json", bytes.NewBufferString(`{"path":"/tmp/pic.jpg"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rotRes map[string]string
+	_ = json.NewDecoder(res.Body).Decode(&rotRes)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || rotRes["path"] != "/tmp/pic.jpg.rot.jpg" {
+		t.Fatalf("unexpected rotate response: status=%d body=%v", res.StatusCode, rotRes)
+	}
+
+	res, err = http.Post(srv.URL+"/threads/42/send-media", "application/json", bytes.NewBufferString(`{"path":"/tmp/pic.jpg","caption":"hello world"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msgRes client.Message
+	_ = json.NewDecoder(res.Body).Decode(&msgRes)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || msgRes.Text != "hello world" {
+		t.Fatalf("unexpected send-media caption response: status=%d body=%+v", res.StatusCode, msgRes)
+	}
+}
+
+func (f *fakeService) RefreshThreadInfo(_ context.Context, threadID int64) (*client.Thread, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.threads {
+		if f.threads[i].ID == threadID {
+			f.threads[i].Description = "Group rules"
+			f.threads[i].InviteLink = "https://m.me/j/refreshed"
+			cp := f.threads[i]
+			return &cp, nil
+		}
+	}
+	return nil, client.ErrThreadNotFound
+}
+
+func TestPhase3RefreshThreadInfoEndpoint(t *testing.T) {
+	svc := newFakeService()
+	_, _ = svc.Login(context.Background(), "xs", "1", "datr")
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Post(srv.URL+"/threads/42/refresh-info", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var th client.Thread
+	_ = json.NewDecoder(res.Body).Decode(&th)
+	if res.StatusCode != http.StatusOK || th.Description != "Group rules" || th.InviteLink != "https://m.me/j/refreshed" {
+		t.Fatalf("unexpected refresh-info response: status=%d body=%+v", res.StatusCode, th)
+	}
+}
+
+func TestPinAndRestrictFieldAliases(t *testing.T) {
+	svc := newFakeService()
+	_, _ = svc.Login(context.Background(), "xs", "1", "datr")
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Post(srv.URL+"/threads/42/pin", "application/json", bytes.NewBufferString(`{"message_id":"m1","pin":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || !svc.lastPinned {
+		t.Fatalf("POST /pin with pin=true failed: code=%d pinned=%v", res.StatusCode, svc.lastPinned)
+	}
+
+	res, err = http.Post(srv.URL+"/threads/42/restrict", "application/json", bytes.NewBufferString(`{"restricted":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || !svc.lastRestricted {
+		t.Fatalf("POST /restrict with restricted=true failed: code=%d restricted=%v", res.StatusCode, svc.lastRestricted)
 	}
 }

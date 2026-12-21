@@ -333,7 +333,14 @@ static int submitAccountData(void *udsHandle, long long accountId, const char *i
 
 void HubIntegration::setAccountUnread(bool unread)
 {
-    if (!m_ready || m_accountUnread == unread) {
+    if (!m_ready) {
+        return;
+    }
+    QSettings s("Nhatu3rn", "Messenger10");
+    s.sync();
+    const bool hasPersisted = s.contains("hubAccountUnread");
+    const bool persistedUnread = s.value("hubAccountUnread", false).toBool();
+    if (hasPersisted && persistedUnread == unread && m_accountUnread == unread) {
         return;
     }
     int rc = submitAccountData(m_udsHandle, ACCOUNT_ID, HUB_INVOKE_TARGET, unread);
@@ -347,17 +354,15 @@ void HubIntegration::setAccountUnread(bool unread)
     }
     if (rc == UDS_SUCCESS) {
         m_accountUnread = unread;
+        s.setValue("hubAccountUnread", unread);
+        s.sync();
     }
 }
 
 bool HubIntegration::anyUnread() const
 {
-    for (QMap<QString, ThreadItemState>::const_iterator it = m_items.constBegin(); it != m_items.constEnd(); ++it) {
-        if (it.value().unread > 0) {
-            return true;
-        }
-    }
     QSettings s("Nhatu3rn", "Messenger10");
+    s.sync();
     s.beginGroup("hubItems");
     const QStringList ids = s.childGroups();
     for (int i = 0; i < ids.size(); ++i) {
@@ -370,13 +375,12 @@ bool HubIntegration::anyUnread() const
 
 bool HubIntegration::ensureState(const QString &threadId)
 {
-    if (m_items.contains(threadId)) {
-        return true;
-    }
     QSettings s("Nhatu3rn", "Messenger10");
+    s.sync();
     s.beginGroup("hubItems");
     s.beginGroup(threadId);
     if (!s.contains("title")) {
+        m_items.remove(threadId);
         return false;
     }
     ThreadItemState st;
@@ -551,13 +555,32 @@ void HubIntegration::updateThreadTitle(const QString &threadId, const QString &t
 
 void HubIntegration::markThreadRead(const QString &threadId)
 {
+    if (threadId.isEmpty() || !init()) {
+        return;
+    }
+    if (ensureState(threadId) && m_items[threadId].unread > 0) {
+        m_items[threadId].unread = 0;
+        saveState(threadId);
+        publishState(threadId, false, false);
+    }
+    if (!anyUnread()) {
+        setAccountUnread(false);
+    }
+}
+
+void HubIntegration::syncThreadRead(const QString &threadId, qint64 upToTimestampMs)
+{
     if (threadId.isEmpty() || !init() || !ensureState(threadId)) {
         return;
     }
-    if (m_items[threadId].unread == 0) {
+    ThreadItemState &st = m_items[threadId];
+    if (st.unread <= 0) {
         return;
     }
-    m_items[threadId].unread = 0;
+    if (upToTimestampMs > 0 && st.timestampMs > upToTimestampMs) {
+        return;
+    }
+    st.unread = 0;
     saveState(threadId);
     publishState(threadId, false, false);
     if (!anyUnread()) {
@@ -638,5 +661,6 @@ void HubIntegration::clearAllItems()
     m_items.clear();
     QSettings s("Nhatu3rn", "Messenger10");
     s.remove("hubItems");
+    s.setValue("hubAccountUnread", false);
     s.sync();
 }

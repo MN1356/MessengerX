@@ -12,6 +12,8 @@
 #include <QFileInfo>
 #include <QNetworkReply>
 #include <QTimer>
+#include <QUrl>
+#include <opus/opus.h>
 
 void Backend::startVoiceRecord()
 {
@@ -22,6 +24,12 @@ void Backend::startVoiceRecord()
         emit toast(trKey("toastFinishCallFirst"));
         return;
     }
+    if (m_voicePreviewReady && !m_voiceFilePath.isEmpty()) {
+        QFile::remove(m_voiceFilePath);
+        m_voiceFilePath.clear();
+        m_voicePreviewReady = false;
+        m_voicePreviewDurationMs = 0;
+    }
     m_voiceFilePath = QDir::tempPath() + "/m10_voice_" + QString::number(QDateTime::currentMSecsSinceEpoch()) + ".ogg";
     m_voiceSeconds = 0;
     m_voiceRecording = true;
@@ -30,28 +38,8 @@ void Backend::startVoiceRecord()
     emit voiceChanged();
 }
 
-void Backend::stopAndSendVoice()
+void Backend::uploadVoiceFile(const QString &path, int durMs)
 {
-    if (!m_voiceRecording) {
-        return;
-    }
-    m_voiceRecording = false;
-    m_voiceTimer->stop();
-    m_voiceRecorder->stopRecording();
-    emit voiceChanged();
-
-    const QString recErr = m_voiceRecorder->lastError();
-    const int durMs = m_voiceRecorder->durationMs();
-    const QString path = m_voiceFilePath;
-    m_voiceFilePath.clear();
-
-    if (!recErr.isEmpty()) {
-        if (!path.isEmpty()) {
-            QFile::remove(path);
-        }
-        emit toast(recErr);
-        return;
-    }
     QFileInfo fi(path);
     if (durMs < 300 || !fi.exists() || fi.size() <= 0) {
         if (!path.isEmpty()) {
@@ -77,17 +65,90 @@ void Backend::stopAndSendVoice()
     connect(reply, SIGNAL(finished()), this, SLOT(onSendMediaFinished()));
 }
 
-void Backend::cancelVoiceRecord()
+void Backend::stopVoiceForPreview()
 {
-    if (!m_voiceRecording && m_voiceFilePath.isEmpty()) {
+    if (!m_voiceRecording) {
         return;
     }
     m_voiceRecording = false;
+    m_voiceTimer->stop();
+    m_voiceRecorder->stopRecording();
+
+    const QString recErr = m_voiceRecorder->lastError();
+    const int durMs = m_voiceRecorder->durationMs();
+    QFileInfo fi(m_voiceFilePath);
+    if (!recErr.isEmpty() || durMs < 300 || !fi.exists() || fi.size() <= 0) {
+        if (!m_voiceFilePath.isEmpty()) {
+            QFile::remove(m_voiceFilePath);
+            m_voiceFilePath.clear();
+        }
+        m_voicePreviewReady = false;
+        m_voicePreviewDurationMs = 0;
+        emit voiceChanged();
+        emit toast(recErr.isEmpty() ? trKey("toastVoiceTooShort") : recErr);
+        return;
+    }
+    m_voicePreviewReady = true;
+    m_voicePreviewDurationMs = durMs;
+    emit voiceChanged();
+}
+
+void Backend::sendRecordedVoice()
+{
+    if (!m_voicePreviewReady || m_voiceFilePath.isEmpty()) {
+        return;
+    }
+    const QString path = m_voiceFilePath;
+    const int durMs = m_voicePreviewDurationMs;
+    m_voiceFilePath.clear();
+    m_voicePreviewReady = false;
+    m_voicePreviewDurationMs = 0;
+    m_voiceSeconds = 0;
+    emit voiceChanged();
+    uploadVoiceFile(path, durMs);
+}
+
+void Backend::stopAndSendVoice()
+{
+    if (!m_voiceRecording) {
+        return;
+    }
+    m_voiceRecording = false;
+    m_voicePreviewReady = false;
+    m_voicePreviewDurationMs = 0;
+    m_voiceTimer->stop();
+    m_voiceRecorder->stopRecording();
+    emit voiceChanged();
+
+    const QString recErr = m_voiceRecorder->lastError();
+    const int durMs = m_voiceRecorder->durationMs();
+    const QString path = m_voiceFilePath;
+    m_voiceFilePath.clear();
+
+    if (!recErr.isEmpty()) {
+        if (!path.isEmpty()) {
+            QFile::remove(path);
+        }
+        emit toast(recErr);
+        return;
+    }
+    uploadVoiceFile(path, durMs);
+}
+
+void Backend::cancelVoiceRecord()
+{
+    if (!m_voiceRecording && !m_voicePreviewReady && m_voiceFilePath.isEmpty()) {
+        return;
+    }
+    m_voiceRecording = false;
+    m_voicePreviewReady = false;
+    m_voicePreviewDurationMs = 0;
     m_voiceTimer->stop();
     if (m_voiceRecorder) {
         m_voiceRecorder->stopRecording();
     }
     if (!m_voiceFilePath.isEmpty()) {
+        QFile::remove(m_voiceFilePath + ".pcm.wav");
         QFile::remove(m_voiceFilePath);
         m_voiceFilePath.clear();
     }
@@ -217,6 +278,57 @@ void Backend::sendCurrentLocation()
     m_geoTimeout->start(12000);
 }
 
+void Backend::startLiveLocation(int durationMinutes)
+{
+    if (!m_connected || m_activeThreadId.isEmpty() || durationMinutes <= 0) {
+        return;
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    m_liveLocationActive = true;
+    m_liveLocationThreadId = m_activeThreadId;
+    m_liveLocationEndMs = nowMs + static_cast<qint64>(durationMinutes) * 60000;
+    m_liveLocationLastFixMs = 0;
+    m_liveLocationTimer->start();
+    emit liveLocationChanged();
+    sendCurrentLocation();
+}
+
+void Backend::stopLiveLocation()
+{
+    if (!m_liveLocationActive) {
+        return;
+    }
+    m_liveLocationActive = false;
+    m_liveLocationThreadId.clear();
+    m_liveLocationEndMs = 0;
+    m_liveLocationLastFixMs = 0;
+    m_liveLocationTimer->stop();
+    if (m_geoLocator) {
+        m_geoLocator->stop();
+    }
+    emit liveLocationChanged();
+}
+
+void Backend::onLiveLocationTick()
+{
+    if (!m_liveLocationActive) {
+        m_liveLocationTimer->stop();
+        return;
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (nowMs >= m_liveLocationEndMs || !m_connected || m_liveLocationThreadId.isEmpty()) {
+        stopLiveLocation();
+        return;
+    }
+    emit liveLocationChanged();
+    if (nowMs - m_liveLocationLastFixMs >= 120000) {
+        m_liveLocationLastFixMs = nowMs;
+        if (m_geoLocator && m_geoTimeout && m_geoLocator->start()) {
+            m_geoTimeout->start(12000);
+        }
+    }
+}
+
 void Backend::onGeoFix(double lat, double lon)
 {
     if (m_geoTimeout) {
@@ -225,6 +337,19 @@ void Backend::onGeoFix(double lat, double lon)
     const QString url = QString::fromLatin1("https://maps.google.com/?q=%1,%2")
                             .arg(lat, 0, 'f', 6)
                             .arg(lon, 0, 'f', 6);
+    if (m_liveLocationActive && !m_liveLocationThreadId.isEmpty()) {
+        m_liveLocationLastFixMs = QDateTime::currentMSecsSinceEpoch();
+        const QString msg = liveLocationRemainingText() + QString(" — ") + url;
+        if (m_liveLocationThreadId == m_activeThreadId) {
+            sendMessage(msg);
+        } else {
+            QVariantMap body;
+            body.insert("text", msg);
+            QNetworkReply *reply = postJson("/threads/" + m_liveLocationThreadId + "/send", body);
+            connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+        }
+        return;
+    }
     sendMessage(url);
 }
 
@@ -242,5 +367,202 @@ void Backend::onGeoTimeout()
         m_geoLocator->stop();
     }
     emit toast(trKey("toastGpsTimeout"));
+}
+
+namespace {
+
+inline quint16 readLe16(const unsigned char *p)
+{
+    return static_cast<quint16>(p[0]) | (static_cast<quint16>(p[1]) << 8);
+}
+
+inline void writeLe16(unsigned char *p, quint16 v)
+{
+    p[0] = static_cast<unsigned char>(v & 0xFF);
+    p[1] = static_cast<unsigned char>((v >> 8) & 0xFF);
+}
+
+inline void writeLe32(unsigned char *p, quint32 v)
+{
+    p[0] = static_cast<unsigned char>(v & 0xFF);
+    p[1] = static_cast<unsigned char>((v >> 8) & 0xFF);
+    p[2] = static_cast<unsigned char>((v >> 16) & 0xFF);
+    p[3] = static_cast<unsigned char>((v >> 24) & 0xFF);
+}
+
+bool decodeOggOpusToWav(const QString &srcPath, const QString &wavPath)
+{
+    QFile inFile(srcPath);
+    if (!inFile.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const qint64 fileSize = inFile.size();
+    if (fileSize < 28 || fileSize > (25LL << 20)) {
+        return false;
+    }
+    const QByteArray raw = inFile.readAll();
+    inFile.close();
+    const unsigned char *buf = reinterpret_cast<const unsigned char *>(raw.constData());
+    const int total = raw.size();
+    if (total < 28 || raw.left(4) != "OggS") {
+        return false;
+    }
+
+    int channels = 1;
+    int skipRemaining = 0;
+    bool seenHead = false;
+    bool seenTags = false;
+    OpusDecoder *dec = 0;
+    QByteArray pcmBytes;
+    QByteArray packet;
+
+    int pos = 0;
+    while (pos + 27 <= total) {
+        if (buf[pos] != 'O' || buf[pos + 1] != 'g' || buf[pos + 2] != 'g' || buf[pos + 3] != 'S') {
+            break;
+        }
+        const int numSegs = buf[pos + 26];
+        const int tablePos = pos + 27;
+        const int bodyStart = tablePos + numSegs;
+        if (bodyStart > total) {
+            break;
+        }
+        int dataPos = bodyStart;
+        for (int s = 0; s < numSegs; ++s) {
+            const int segLen = buf[tablePos + s];
+            if (dataPos + segLen > total) {
+                dataPos = total;
+                break;
+            }
+            if (segLen > 0) {
+                packet.append(reinterpret_cast<const char *>(buf + dataPos), segLen);
+            }
+            dataPos += segLen;
+            if (segLen < 255) {
+                if (!seenHead) {
+                    if (packet.size() >= 19 && packet.left(8) == "OpusHead") {
+                        const unsigned char *hp = reinterpret_cast<const unsigned char *>(packet.constData());
+                        channels = (hp[9] == 2) ? 2 : 1;
+                        skipRemaining = static_cast<int>(readLe16(hp + 10));
+                        int err = 0;
+                        dec = opus_decoder_create(48000, channels, &err);
+                        if (err != OPUS_OK || !dec) {
+                            if (dec) {
+                                opus_decoder_destroy(dec);
+                            }
+                            return false;
+                        }
+                        seenHead = true;
+                    } else {
+                        return false;
+                    }
+                } else if (!seenTags && packet.startsWith("OpusTags")) {
+                    seenTags = true;
+                } else if (dec && !packet.isEmpty()) {
+                    seenTags = true;
+                    opus_int16 pcmFrame[5760 * 2];
+                    const int decoded = opus_decode(
+                        dec,
+                        reinterpret_cast<const unsigned char *>(packet.constData()),
+                        packet.size(),
+                        pcmFrame,
+                        5760,
+                        0);
+                    if (decoded > 0) {
+                        int startSample = 0;
+                        if (skipRemaining > 0) {
+                            const int toSkip = qMin(decoded, skipRemaining);
+                            skipRemaining -= toSkip;
+                            startSample = toSkip;
+                        }
+                        if (startSample < decoded) {
+                            const int countSamples = (decoded - startSample) * channels;
+                            pcmBytes.append(
+                                reinterpret_cast<const char *>(pcmFrame + startSample * channels),
+                                countSamples * static_cast<int>(sizeof(opus_int16)));
+                        }
+                    }
+                }
+                packet.clear();
+            }
+        }
+        pos = dataPos;
+    }
+
+    if (dec) {
+        opus_decoder_destroy(dec);
+        dec = 0;
+    }
+    if (!seenHead || pcmBytes.isEmpty()) {
+        return false;
+    }
+
+    unsigned char hdr[44];
+    std::memcpy(hdr + 0, "RIFF", 4);
+    writeLe32(hdr + 4, static_cast<quint32>(36 + pcmBytes.size()));
+    std::memcpy(hdr + 8, "WAVE", 4);
+    std::memcpy(hdr + 12, "fmt ", 4);
+    writeLe32(hdr + 16, 16);
+    writeLe16(hdr + 20, 1);
+    writeLe16(hdr + 22, static_cast<quint16>(channels));
+    writeLe32(hdr + 24, 48000);
+    writeLe32(hdr + 28, static_cast<quint32>(48000 * channels * 2));
+    writeLe16(hdr + 32, static_cast<quint16>(channels * 2));
+    writeLe16(hdr + 34, 16);
+    std::memcpy(hdr + 36, "data", 4);
+    writeLe32(hdr + 40, static_cast<quint32>(pcmBytes.size()));
+
+    const QString tmpPath = wavPath + ".tmp";
+    QFile outFile(tmpPath);
+    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    const qint64 w1 = outFile.write(reinterpret_cast<const char *>(hdr), 44);
+    const qint64 w2 = outFile.write(pcmBytes);
+    outFile.flush();
+    outFile.close();
+    if (w1 != 44 || w2 != pcmBytes.size()) {
+        QFile::remove(tmpPath);
+        return false;
+    }
+    QFile::remove(wavPath);
+    if (!QFile::rename(tmpPath, wavPath)) {
+        QFile::remove(tmpPath);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+QString Backend::preparePlayableAudioUri(const QString &filePath)
+{
+    QString clean = filePath.trimmed();
+    if (clean.startsWith("file://")) {
+        clean = clean.mid(7);
+    }
+    if (clean.isEmpty()) {
+        return QString();
+    }
+    QFileInfo fi(clean);
+    if (!fi.exists() || fi.size() <= 0) {
+        return QString();
+    }
+    QFile f(clean);
+    if (f.open(QIODevice::ReadOnly)) {
+        const QByteArray head = f.read(128);
+        f.close();
+        if (head.startsWith("OggS") && head.contains("OpusHead")) {
+            const QString wavPath = clean + ".pcm.wav";
+            QFileInfo wfi(wavPath);
+            if (wfi.exists() && wfi.size() > 44) {
+                return QUrl::fromLocalFile(wavPath).toString();
+            }
+            if (decodeOggOpusToWav(clean, wavPath)) {
+                return QUrl::fromLocalFile(wavPath).toString();
+            }
+        }
+    }
+    return QUrl::fromLocalFile(clean).toString();
 }
 

@@ -9,6 +9,10 @@ Page {
         title: backend.i18n.secAccountSecurity
     }
 
+    function cleanup() {
+        backend.savedAccountsChanged.disconnect(accountPage.syncAccounts);
+    }
+
     onCreationCompleted: {
         ready = true;
         backend.savedAccountsChanged.connect(accountPage.syncAccounts);
@@ -37,13 +41,14 @@ Page {
 
         Container {
             horizontalAlignment: HorizontalAlignment.Fill
+            background: Color.create(backend.pageBg)
             bottomPadding: ui.du(2.5)
 
-            // Compact Account Summary Header
+            // Account Summary Header
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
                 topPadding: ui.du(1.8)
                 bottomPadding: ui.du(1.6)
                 layout: StackLayout {
@@ -52,9 +57,9 @@ Page {
 
                 Container {
                     verticalAlignment: VerticalAlignment.Center
-                    rightMargin: ui.du(1.5)
-                    preferredWidth: ui.du(7.8)
-                    preferredHeight: ui.du(7.8)
+                    rightMargin: ui.du(1.6)
+                    preferredWidth: ui.du(8.0)
+                    preferredHeight: ui.du(8.0)
                     layout: DockLayout {
                     }
 
@@ -103,75 +108,91 @@ Page {
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.TitleText
+                            fontSize: FontSize.Large
+                            fontWeight: FontWeight.Bold
                             color: Color.create(backend.primaryText)
                         }
                     }
                     Label {
-                        visible: backend.loggedIn && (backend.userEmail.length > 0 || backend.userId.length > 0)
-                        text: backend.userEmail.length > 0 ? backend.userEmail : ("ID: " + backend.userId)
+                        visible: backend.loggedIn && (backend.userUsername.length > 0 || backend.userId.length > 0)
+                        text: backend.userUsername.length > 0 ? ("@" + backend.userUsername) : ("ID: " + backend.userId)
                         textFormat: TextFormat.Plain
-                        topMargin: ui.du(0.2)
+                        topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.SmallText
+                            fontSize: FontSize.XSmall
                             color: Color.create(backend.secondaryText)
                         }
                     }
                     Label {
                         text: backend.loggedIn ? (backend.connected ? (backend.e2eeConnected ? (backend.historyEnrolled ? (backend.i18n.e2eeConnected + " \u00B7 " + backend.i18n.e2eeUnlocked) : backend.i18n.e2eeConnected) : backend.statusText) : backend.statusText) : backend.i18n.signInOrCookies
                         multiline: true
-                        topMargin: ui.du(0.25)
+                        topMargin: ui.du(0.2)
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.SmallText
-                            color: Color.create(backend.loggedIn && backend.connected ? "#22C55E" : backend.secondaryText)
+                            fontSize: FontSize.XSmall
+                            color: Color.create(backend.secondaryText)
                         }
                     }
                 }
             }
 
-            StandardListItem {
-                imageSource: "asset:///icons/ic_lock.png"
-                title: backend.i18n.unlockE2ee
-                description: backend.historyEnrolled ? backend.i18n.e2eeUnlocked : backend.i18n.e2eePinDesc
-                enabled: backend.loggedIn && backend.e2eeConnected && !backend.historyEnrolled
-                gestureHandlers: [
-                    TapHandler {
-                        onTapped: {
-                            if (backend.loggedIn && backend.e2eeConnected && !backend.historyEnrolled && accountPage.sheet) {
-                                accountPage.sheet.close();
-                                accountPage.sheet.openPinRequested();
-                            }
-                        }
-                    }
-                ]
-            }
-
-            StandardListItem {
-                imageSource: "asset:///icons/ic_refresh.png"
-                title: backend.i18n.retryE2ee
-                description: backend.e2eeStatus.length > 0 ? backend.e2eeStatus : (backend.e2eeConnected ? backend.i18n.e2eeConnected : backend.i18n.e2eeTapReconnect)
-                enabled: backend.loggedIn
-                gestureHandlers: [
-                    TapHandler {
-                        onTapped: {
-                            if (backend.loggedIn) {
-                                backend.reconnectE2EE();
-                            }
-                        }
-                    }
-                ]
-            }
-
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            SettingsRow {
+                iconSource: "asset:///icons/ic_lock.png"
+                title: backend.i18n.unlockE2ee
+                description: backend.historyEnrolled ? backend.i18n.e2eeUnlocked : backend.i18n.e2eePinDesc
+                rowEnabled: backend.loggedIn && backend.e2eeConnected && !backend.historyEnrolled
+                onClicked: {
+                    if (backend.loggedIn && backend.e2eeConnected && !backend.historyEnrolled && accountPage.sheet) {
+                        accountPage.sheet.close();
+                        accountPage.sheet.openPinRequested();
+                    }
+                }
+            }
+
+            SettingsRow {
+                iconSource: "asset:///icons/ic_refresh.png"
+                title: backend.i18n.retryE2ee
+                description: backend.e2eeStatus.length > 0 ? backend.e2eeStatus : (backend.e2eeConnected ? backend.i18n.e2eeConnected : backend.i18n.e2eeTapReconnect)
+                rowEnabled: backend.loggedIn
+                onClicked: {
+                    if (backend.loggedIn) {
+                        backend.reconnectE2EE();
+                    }
+                }
+            }
+
+            // Inline Toggle: Active Status
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
                 topPadding: ui.du(1.4)
                 bottomPadding: ui.du(1.4)
                 layout: StackLayout {
                     orientation: LayoutOrientation.LeftToRight
+                }
+
+                ImageView {
+                    imageSource: "asset:///icons/ic_account.png"
+                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: ui.du(5.2)
+                    preferredHeight: ui.du(5.2)
+                    rightMargin: ui.du(1.8)
+                    verticalAlignment: VerticalAlignment.Center
                 }
 
                 Container {
@@ -184,17 +205,18 @@ Page {
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.TitleText
+                            fontSize: FontSize.Medium
+                            fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
                     }
                     Label {
                         text: backend.i18n.activeStatusDesc
                         multiline: true
-                        topMargin: ui.du(0.3)
+                        topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            base: SystemDefaults.TextStyles.SmallText
+                            fontSize: FontSize.XSmall
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -212,28 +234,106 @@ Page {
             }
 
             Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            // Inline Toggle: Read Receipts
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                topPadding: ui.du(1.4)
+                bottomPadding: ui.du(1.4)
+                layout: StackLayout {
+                    orientation: LayoutOrientation.LeftToRight
+                }
+
+                ImageView {
+                    imageSource: "asset:///icons/ic_info.png"
+                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: ui.du(5.2)
+                    preferredHeight: ui.du(5.2)
+                    rightMargin: ui.du(1.8)
+                    verticalAlignment: VerticalAlignment.Center
+                }
+
+                Container {
+                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    verticalAlignment: VerticalAlignment.Center
+                    rightPadding: ui.du(1.4)
+                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    Label {
+                        text: backend.i18n.readReceipts
+                        topMargin: 0
+                        bottomMargin: 0
+                        textStyle {
+                            fontSize: FontSize.Medium
+                            fontWeight: FontWeight.Normal
+                            color: Color.create(backend.primaryText)
+                        }
+                    }
+                    Label {
+                        text: backend.i18n.readReceiptsDesc
+                        multiline: true
+                        topMargin: ui.du(0.15)
+                        bottomMargin: 0
+                        textStyle {
+                            fontSize: FontSize.XSmall
+                            color: Color.create(backend.secondaryText)
+                        }
+                    }
+                }
+
+                ToggleButton {
+                    verticalAlignment: VerticalAlignment.Center
+                    checked: backend.sendReadReceipts
+                    onCheckedChanged: {
+                        if (accountPage.ready && checked != backend.sendReadReceipts) {
+                            backend.setSendReadReceipts(checked);
+                        }
+                    }
+                }
+            }
+
+            // Saved Accounts Section
+            Container {
                 visible: backend.savedAccounts.length > 0
                 horizontalAlignment: HorizontalAlignment.Fill
-                topPadding: ui.du(1.4)
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
+                topPadding: ui.du(2.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
                 layout: StackLayout {
                     orientation: LayoutOrientation.TopToBottom
                 }
                 Label {
-                    text: backend.i18n.savedAccounts
+                    text: backend.i18n.savedAccounts.toUpperCase()
                     topMargin: 0
-                    bottomMargin: ui.du(0.8)
+                    bottomMargin: ui.du(0.7)
                     textStyle {
-                        base: SystemDefaults.TextStyles.SubtitleText
-                        fontWeight: FontWeight.Bold
-                        color: Color.create("#0084FF")
+                        fontSize: FontSize.XSmall
+                        fontWeight: FontWeight.Normal
+                        color: Color.create(backend.secondaryText)
                     }
+                }
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
                 }
                 ListView {
                     id: accountsList
+                    scrollRole: ScrollRole.None
                     horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.du(savedAccountsModel.size() * 7.6)
+                    preferredHeight: ui.du((backend.savedAccounts ? backend.savedAccounts.length : 0) * 9.8)
                     dataModel: savedAccountsModel
                     function switchAcc(uid) {
                         if (accountPage.sheet) {
@@ -292,18 +392,18 @@ Page {
                                             bottomMargin: 0
                                             textStyle {
                                                 fontSize: FontSize.Medium
-                                                fontWeight: FontWeight.Bold
+                                                fontWeight: FontWeight.Normal
                                                 color: Color.create(backend.primaryText)
                                             }
                                         }
                                         Label {
-                                            visible: ListItemData.email && ListItemData.email.length > 0
-                                            text: ListItemData.email || ""
+                                            visible: (ListItemData.email && ListItemData.email.length > 0) || (ListItemData.id && ListItemData.id.length > 0)
+                                            text: (ListItemData.id && ListItemData.id.length > 0) ? ("ID: " + ListItemData.id) : ListItemData.email
                                             textFormat: TextFormat.Plain
-                                            topMargin: ui.du(0.2)
+                                            topMargin: ui.du(0.15)
                                             bottomMargin: 0
                                             textStyle {
-                                                fontSize: FontSize.XXSmall
+                                                fontSize: FontSize.XSmall
                                                 color: Color.create(backend.secondaryText)
                                             }
                                         }
@@ -314,13 +414,12 @@ Page {
                                         text: "Active"
                                         textStyle {
                                             fontSize: FontSize.XSmall
-                                            fontWeight: FontWeight.Bold
-                                            color: Color.create("#0084FF")
+                                            color: Color.create(backend.secondaryText)
                                         }
                                     }
                                 }
                                 Container {
-                                    topMargin: ui.du(0.8)
+                                    topMargin: ui.du(0.9)
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     preferredHeight: ui.px(1)
                                     background: Color.create(backend.dividerColor)
@@ -332,38 +431,40 @@ Page {
             }
 
             Container {
-                visible: backend.loggedIn
                 horizontalAlignment: HorizontalAlignment.Fill
-                topPadding: ui.du(2.0)
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
-                Button {
+                topPadding: ui.du(0.8)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
                     horizontalAlignment: HorizontalAlignment.Fill
-                    text: backend.i18n.signOut
-                    onClicked: {
-                        if (accountPage.sheet) {
-                            accountPage.sheet.close();
-                            accountPage.sheet.logoutRequested();
-                        }
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            SettingsRow {
+                visible: backend.loggedIn
+                iconSource: "asset:///icons/ic_logout.png"
+                title: backend.i18n.signOut
+                destructive: true
+                showDivider: false
+                onClicked: {
+                    if (accountPage.sheet) {
+                        accountPage.sheet.close();
+                        accountPage.sheet.logoutRequested();
                     }
                 }
             }
 
-            Container {
+            SettingsRow {
                 visible: !backend.loggedIn
-                horizontalAlignment: HorizontalAlignment.Fill
-                topPadding: ui.du(2.0)
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
-                Button {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    appearance: ControlAppearance.Primary
-                    text: backend.i18n.signIn
-                    onClicked: {
-                        if (accountPage.sheet) {
-                            accountPage.sheet.close();
-                            accountPage.sheet.openLoginRequested();
-                        }
+                iconSource: "asset:///icons/ic_account.png"
+                title: backend.i18n.signIn
+                showDivider: false
+                onClicked: {
+                    if (accountPage.sheet) {
+                        accountPage.sheet.close();
+                        accountPage.sheet.openLoginRequested();
                     }
                 }
             }

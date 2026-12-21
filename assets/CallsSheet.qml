@@ -40,7 +40,7 @@ Sheet {
             }
 
             Label {
-                visible: callsModel.size() == 0
+                visible: !backend.callHistory || backend.callHistory.length === 0
                 text: backend.i18n.noCallsYet
                 horizontalAlignment: HorizontalAlignment.Center
                 verticalAlignment: VerticalAlignment.Center

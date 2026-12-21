@@ -227,3 +227,106 @@ func TestRecentCallsOrdering(t *testing.T) {
 		t.Fatalf("unexpected calls result: %+v", calls)
 	}
 }
+
+func TestPhase1ThreadActionsAndReadReceipts(t *testing.T) {
+	mgr := newTestManager(t)
+	t.Cleanup(func() {
+		time.Sleep(20 * time.Millisecond)
+		mgr.persistMu.Lock()
+		mgr.persistMu.Unlock()
+	})
+	mgr.mu.Lock()
+	mgr.threads[600] = &Thread{ID: 600, Name: "Group", ThreadType: int64(table.GROUP_THREAD), Folder: "inbox", LastActivityMs: 9000}
+	mgr.messages[600] = []*Message{
+		{ID: "mid.p1", ThreadID: 600, SenderID: 201, SenderName: "Alice", Text: "Important note", TimestampMs: 9000},
+	}
+	mgr.mu.Unlock()
+
+	if err := mgr.SetNickname(t.Context(), 600, 201, "Ali"); err != nil {
+		t.Fatalf("SetNickname: %v", err)
+	}
+	if err := mgr.SetQuickEmoji(t.Context(), 600, "🚀"); err != nil {
+		t.Fatalf("SetQuickEmoji: %v", err)
+	}
+	if err := mgr.SetPinnedMessage(t.Context(), 600, "mid.p1", true); err != nil {
+		t.Fatalf("SetPinnedMessage(true): %v", err)
+	}
+	if err := mgr.SetDisappearing(t.Context(), 600, 86400); err != nil {
+		t.Fatalf("SetDisappearing: %v", err)
+	}
+	if err := mgr.MarkUnread(t.Context(), 600); err != nil {
+		t.Fatalf("MarkUnread: %v", err)
+	}
+	mgr.mu.RLock()
+	th := mgr.threads[600]
+	nick := mgr.threadNicknames[600][201]
+	mgr.mu.RUnlock()
+	if nick != "Ali" || th.CustomEmoji != "🚀" || th.PinnedMessageID != "mid.p1" || th.PinnedMessageText != "Important note" || th.DisappearingTtl != 86400 || th.UnreadCount != 1 {
+		t.Fatalf("unexpected thread state after updates: nick=%q th=%+v", nick, th)
+	}
+	mgr.mu.Lock()
+	mgr.threads[601] = &Thread{ID: 601, Name: "Bob", ThreadType: int64(table.ONE_TO_ONE), Folder: "inbox", LastActivityMs: 9100}
+	mgr.mu.Unlock()
+	if err := mgr.SetNickname(t.Context(), 601, 601, "Bobby"); err != nil {
+		t.Fatalf("SetNickname(1:1): %v", err)
+	}
+	threads, err := mgr.Threads()
+	if err != nil {
+		t.Fatalf("Threads: %v", err)
+	}
+	var gotPeerNick string
+	for _, item := range threads {
+		if item.ID == 601 {
+			gotPeerNick = item.PeerNickname
+		}
+	}
+	if gotPeerNick != "Bobby" {
+		t.Fatalf("expected PeerNickname=%q on 1:1 thread, got %q", "Bobby", gotPeerNick)
+	}
+
+	mgr.SetReadReceipts(false)
+	if mgr.ReadReceiptsEnabled() {
+		t.Fatal("expected ReadReceiptsEnabled() == false")
+	}
+	if err := mgr.MarkRead(t.Context(), 600); err != nil {
+		t.Fatalf("MarkRead with receipts off: %v", err)
+	}
+	if err := mgr.RestrictThread(t.Context(), 600, true); err != nil {
+		t.Fatalf("RestrictThread(true): %v", err)
+	}
+	mgr.mu.RLock()
+	unreadAfter := mgr.threads[600].UnreadCount
+	folderAfter := mgr.threads[600].Folder
+	muteAfter := mgr.threads[600].MuteExpireMs
+	mgr.mu.RUnlock()
+	if unreadAfter != 0 || folderAfter != "archived" || muteAfter != -1 {
+		t.Fatalf("unexpected unread/restrict state: unread=%d folder=%q mute=%d", unreadAfter, folderAfter, muteAfter)
+	}
+}
+
+func TestPhase3ThreadDetailsIngestion(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.ingestTableLocked(&table.LSTable{
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{{
+			ThreadKey:                700,
+			ThreadName:               "Announcements",
+			ThreadType:               table.COMMUNITY_BROADCAST_JOINED_THREAD,
+			ThreadDescription:        "Official updates channel",
+			MemberCount:              42,
+			PendingJoinRequestsCount: 3,
+			ThreadInviteLink:         "https://m.me/j/comm700",
+			LastActivityTimestampMs:  9500,
+		}},
+	}, false)
+	mgr.mu.Unlock()
+
+	th, err := mgr.RefreshThreadInfo(t.Context(), 700)
+	if err != nil {
+		t.Fatalf("RefreshThreadInfo failed: %v", err)
+	}
+	if th.Description != "Official updates channel" || th.MemberCount != 42 || th.PendingJoinRequestsCount != 3 || th.InviteLink != "https://m.me/j/comm700" {
+		t.Fatalf("unexpected refreshed community thread: %+v", th)
+	}
+}

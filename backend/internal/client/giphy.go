@@ -18,7 +18,10 @@ import (
 // defaultGiphyAPIKey can be injected at build time via -ldflags "-X messenger-bb10/backend/internal/client.defaultGiphyAPIKey=...".
 var defaultGiphyAPIKey = ""
 
-var giphyAPIBase = "https://api.giphy.com/v1/gifs"
+var (
+	giphyAPIBase      = "https://api.giphy.com/v1/gifs"
+	giphyStickersBase = "https://api.giphy.com/v1/stickers"
+)
 
 // GifItem describes a GIPHY search or trending result cached locally for preview.
 type GifItem struct {
@@ -69,6 +72,15 @@ func sanitizeGifCacheID(id string) string {
 
 // SearchGifs queries GIPHY trending or search endpoints and caches still thumbnails locally.
 func (m *Manager) SearchGifs(ctx context.Context, query, apiKey string, limit int) ([]GifItem, error) {
+	return m.searchGiphyEndpoint(ctx, giphyAPIBase, "giphy_prev_", query, apiKey, limit)
+}
+
+// SearchStickers queries GIPHY sticker trending or search endpoints and caches still thumbnails locally.
+func (m *Manager) SearchStickers(ctx context.Context, query, apiKey string, limit int) ([]GifItem, error) {
+	return m.searchGiphyEndpoint(ctx, giphyStickersBase, "giphy_stk_", query, apiKey, limit)
+}
+
+func (m *Manager) searchGiphyEndpoint(ctx context.Context, apiBase, cachePrefix, query, apiKey string, limit int) ([]GifItem, error) {
 	key := firstNonEmpty(strings.TrimSpace(apiKey), strings.TrimSpace(os.Getenv("GIPHY_API_KEY")), strings.TrimSpace(defaultGiphyAPIKey))
 	if key == "" {
 		return nil, fmt.Errorf("%w: GIPHY API key not configured", ErrBadInput)
@@ -82,9 +94,9 @@ func (m *Manager) SearchGifs(ctx context.Context, query, apiKey string, limit in
 	q := strings.TrimSpace(query)
 	var endpoint string
 	if q == "" {
-		endpoint = fmt.Sprintf("%s/trending?api_key=%s&limit=%d&rating=g", strings.TrimRight(giphyAPIBase, "/"), url.QueryEscape(key), limit)
+		endpoint = fmt.Sprintf("%s/trending?api_key=%s&limit=%d&rating=g", strings.TrimRight(apiBase, "/"), url.QueryEscape(key), limit)
 	} else {
-		endpoint = fmt.Sprintf("%s/search?api_key=%s&q=%s&limit=%d&rating=g", strings.TrimRight(giphyAPIBase, "/"), url.QueryEscape(key), url.QueryEscape(q), limit)
+		endpoint = fmt.Sprintf("%s/search?api_key=%s&q=%s&limit=%d&rating=g", strings.TrimRight(apiBase, "/"), url.QueryEscape(key), url.QueryEscape(q), limit)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -138,7 +150,7 @@ func (m *Manager) SearchGifs(ctx context.Context, query, apiKey string, limit in
 			defer func() { <-sem }()
 			dlCtx, dlCancel := context.WithTimeout(ctx, 4*time.Second)
 			defer dlCancel()
-			items[idx].PreviewPath = m.downloadHTTPImage(dlCtx, pURL, "image/jpeg", "giphy_prev_"+sanitizeGifCacheID(items[idx].ID))
+			items[idx].PreviewPath = m.downloadHTTPImage(dlCtx, pURL, "image/jpeg", cachePrefix+sanitizeGifCacheID(items[idx].ID))
 		}(i, prevURLs[i])
 	}
 	wg.Wait()

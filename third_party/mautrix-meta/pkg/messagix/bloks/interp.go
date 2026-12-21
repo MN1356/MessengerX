@@ -744,6 +744,9 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		// not perform.
 		return BloksNull, nil
 	case "bk.action.bloks.GetVariable2", "bk.action.bloks.GetVariableWithScope":
+		if len(call.Args) < 1 {
+			return BloksNull, nil
+		}
 		// The second argument to the WithScope variant is an integer that may specify
 		// whether to get a local or global variable. For now, ignore.
 		varname, err := evalAs[string](ctx, i, &call.Args[0], "getvar2")

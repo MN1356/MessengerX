@@ -21,6 +21,7 @@ public:
                           qint64 timestampMs,
                           bool notify);
     void markThreadRead(const QString &threadId);
+    void syncThreadRead(const QString &threadId, qint64 upToTimestampMs);
     void markThreadUnread(const QString &threadId);
     void noteOutgoing(const QString &threadId,
                       const QString &preview,
