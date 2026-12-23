@@ -11,6 +11,7 @@ Page {
 
     onCreationCompleted: {
         backend.refreshCacheStats();
+        memoryPatch.refreshStatus();
     }
 
     ScrollView {
@@ -36,11 +37,12 @@ Page {
                         ? backend.i18n.headlessPatchInstalling
                         : (memoryPatch.headline.length > 0
                             ? memoryPatch.headline
-                            : (memoryPatch.installed
+                            : ((memoryPatch.installed
                                 ? backend.i18n.headlessPatchInstalled
                                 : (memoryPatch.rootAvailable
                                     ? backend.i18n.headlessPatchStock
-                                    : backend.i18n.headlessPatchNoRoot)))
+                                    : backend.i18n.headlessPatchNoRoot))
+                                + (memoryPatch.headlessLimitMiB > 0 ? (" · " + memoryPatch.headlessLimitMiB + " MiB") : "")))
                     rowEnabled: !memoryPatch.busy
                     onClicked: {
                         if (!memoryPatch.busy) {

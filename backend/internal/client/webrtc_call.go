@@ -95,6 +95,7 @@ func (m *Manager) endActiveCall(active *activeCallState, reason string, sendHang
 	m.activeCall = nil
 	stream := m.rtcStream
 	sessionID := m.rtcSessionID
+	m.rtcSessionID = newRTCSessionID()
 	userID := m.userID
 	pc := active.pc
 	seq := active.seq
@@ -187,6 +188,7 @@ func (m *Manager) StartCall(ctx context.Context, threadID int64, callType string
 		CallerName:   peerName,
 		E2eeRequired: true,
 	}
+	m.rtcSessionID = newRTCSessionID()
 	active := &activeCallState{info: info, threadID: threadID, seq: -1}
 	m.activeCall = active
 	m.pushEventLocked(Event{Type: "call", Call: &info})
@@ -647,6 +649,9 @@ func (m *Manager) HangupCall(ctx context.Context) error {
 	m.activeCall = nil
 	stream := m.rtcStream
 	sessionID := m.rtcSessionID
+	if active != nil {
+		m.rtcSessionID = newRTCSessionID()
+	}
 	userID := m.userID
 	var (
 		pc       *webrtc.PeerConnection

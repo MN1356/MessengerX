@@ -11,6 +11,7 @@ class MemoryPatch : public QObject
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(bool rootAvailable READ rootAvailable CONSTANT)
     Q_PROPERTY(bool installed READ installed NOTIFY changed)
+    Q_PROPERTY(int headlessLimitMiB READ headlessLimitMiB NOTIFY changed)
     Q_PROPERTY(QString headline READ headline NOTIFY changed)
 
 public:
@@ -19,8 +20,10 @@ public:
     bool busy() const { return m_busy; }
     bool rootAvailable() const { return !m_helper.isEmpty(); }
     bool installed() const { return m_installed; }
+    int headlessLimitMiB() const { return m_headlessLimitMiB; }
     QString headline() const { return m_headline; }
 
+    Q_INVOKABLE void refreshStatus();
     Q_INVOKABLE void install();
     Q_INVOKABLE void closeAll();
 
@@ -39,6 +42,7 @@ private:
     QString m_helper;
     QString m_headline;
     bool m_installed;
+    int m_headlessLimitMiB;
     bool m_busy;
     bool m_closingAll;
     QProcess m_process;

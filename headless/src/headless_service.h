@@ -44,6 +44,7 @@ private Q_SLOTS:
     void onNetworkChanged();
     void sendNetworkReconnect();
     void onRingVibrateTick();
+    void onHmemWatchTick();
 
 private:
     void startDaemon();
@@ -64,6 +65,7 @@ private:
     QTimer *m_restartTimer;
     QTimer *m_netReconnectTimer;
     QTimer *m_ringVibrateTimer;
+    QTimer *m_hmemWatchTimer;
     QNetworkReply *m_eventsReply;
     HubIntegration *m_hub;
     bb::system::InvokeManager *m_invoke;
@@ -79,6 +81,9 @@ private:
     bool m_inLockCallDialog;
     bool m_healthInFlight;
     int m_restartBackoffMs;
+    int m_capMiB;
+    int m_hmemTicks;
+    int m_hmemRootSeenTicks;
     qulonglong m_sinceSeq;
     QString m_baseUrl;
     QString m_daemonExePath;

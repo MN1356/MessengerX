@@ -594,6 +594,11 @@ func (m *Manager) persistCacheSnapshot() {
 		m.mu.RUnlock()
 		return
 	}
+	if m.activeCall != nil {
+		m.mu.RUnlock()
+		m.schedulePersistCacheSnapshot()
+		return
+	}
 	pc := persistedCache{
 		Contacts:        make(map[int64]string, len(m.contacts)),
 		Threads:         make(map[int64]*Thread, len(m.threads)),

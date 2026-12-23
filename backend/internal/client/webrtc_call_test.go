@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -429,5 +430,82 @@ func TestContainsH264IDR(t *testing.T) {
 	pAU := []byte{0x00, 0x00, 0x00, 0x01, 0x61, 0xe0, 0x11, 0x22}
 	if containsH264IDR(pAU) {
 		t.Fatalf("expected false for P-frame access unit")
+	}
+}
+
+func TestRTCSessionIDRotatesAcrossCalls(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.mu.Lock()
+	mgr.rtcSessionID = "1111111111"
+	mgr.mu.Unlock()
+
+	ring1 := &RTCMessage{
+		Header: RTCHeader{
+			ConferenceName: "ROOM:1",
+			TransactionID:  "tx-1",
+		},
+		Ring: &RTCRingRequest{CallerID: "2002"},
+	}
+	mgr.handleRPRingRequest(ring1)
+	mgr.mu.RLock()
+	s1 := mgr.rtcSessionID
+	mgr.mu.RUnlock()
+	if s1 == "" || s1 == "1111111111" {
+		t.Fatalf("expected fresh rtcSessionID on new incoming call, got %q", s1)
+	}
+
+	// Duplicate RingRequest for active call must keep the same rtcSessionID.
+	mgr.handleRPRingRequest(ring1)
+	mgr.mu.RLock()
+	s1Dup := mgr.rtcSessionID
+	mgr.mu.RUnlock()
+	if s1Dup != s1 {
+		t.Fatalf("duplicate RingRequest rotated rtcSessionID: got %q want %q", s1Dup, s1)
+	}
+
+	if err := mgr.HangupCall(context.Background()); err != nil {
+		t.Fatalf("HangupCall failed: %v", err)
+	}
+	mgr.mu.RLock()
+	activeAfterHangup := mgr.activeCall
+	s2 := mgr.rtcSessionID
+	mgr.mu.RUnlock()
+	if activeAfterHangup != nil {
+		t.Fatalf("expected activeCall nil after HangupCall")
+	}
+	if s2 == "" || s2 == s1 {
+		t.Fatalf("expected rtcSessionID rotated after HangupCall, got %q", s2)
+	}
+
+	mgr.handleRPRingRequest(&RTCMessage{
+		Header: RTCHeader{
+			ConferenceName: "ROOM:1",
+			TransactionID:  "tx-2",
+		},
+		Ring: &RTCRingRequest{CallerID: "2002"},
+	})
+	mgr.mu.RLock()
+	s3 := mgr.rtcSessionID
+	mgr.mu.RUnlock()
+	if s3 == "" || s3 == s1 || s3 == s2 {
+		t.Fatalf("expected fresh rtcSessionID on second incoming call, got %q (s1=%q s2=%q)", s3, s1, s2)
+	}
+
+	mgr.handleRPDismissRequest(&RTCMessage{
+		Header: RTCHeader{
+			ConferenceName: "ROOM:1",
+			TransactionID:  "tx-3",
+		},
+		Dismiss: &RTCDismissRequest{ReasonText: "Conference terminated"},
+	})
+	mgr.mu.RLock()
+	activeAfterDismiss := mgr.activeCall
+	s4 := mgr.rtcSessionID
+	mgr.mu.RUnlock()
+	if activeAfterDismiss != nil {
+		t.Fatalf("expected activeCall nil after DismissRequest")
+	}
+	if s4 == "" || s4 == s3 {
+		t.Fatalf("expected rtcSessionID rotated after DismissRequest, got %q", s4)
 	}
 }

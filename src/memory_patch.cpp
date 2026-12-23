@@ -33,9 +33,24 @@ static bool detectInstalled()
     return false;
 }
 
+static int readHeadlessLimitMiB()
+{
+    QFile rf(QDir::homePath() + "/headless_rlimit_mib.txt");
+    if (rf.open(QIODevice::ReadOnly)) {
+        bool ok = false;
+        const int v = QString::fromUtf8(rf.readAll()).trimmed().toInt(&ok);
+        rf.close();
+        if (ok && v > 0) {
+            return v;
+        }
+    }
+    return 0;
+}
+
 MemoryPatch::MemoryPatch(QObject *parent)
     : QObject(parent)
     , m_installed(detectInstalled())
+    , m_headlessLimitMiB(readHeadlessLimitMiB())
     , m_busy(false)
     , m_closingAll(false)
 {
@@ -52,6 +67,17 @@ MemoryPatch::MemoryPatch(QObject *parent)
             this, SLOT(processFinished(int, QProcess::ExitStatus)));
     connect(&m_process, SIGNAL(error(QProcess::ProcessError)),
             this, SLOT(processError(QProcess::ProcessError)));
+}
+
+void MemoryPatch::refreshStatus()
+{
+    const bool inst = detectInstalled();
+    const int lim = readHeadlessLimitMiB();
+    if (inst != m_installed || lim != m_headlessLimitMiB) {
+        m_installed = inst;
+        m_headlessLimitMiB = lim;
+        emit changed();
+    }
 }
 
 void MemoryPatch::fail(const QString &headline)

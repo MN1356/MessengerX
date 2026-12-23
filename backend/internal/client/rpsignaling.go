@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
@@ -33,8 +33,12 @@ type CallEvent struct {
 	Turn           *RTCTurnInfo `json:"turn,omitempty"`
 }
 
+var rtcSessionCounter atomic.Uint64
+
 func newRTCSessionID() string {
-	return fmt.Sprintf("%d", time.Now().UnixNano()%9000000000+1000000000)
+	seq := rtcSessionCounter.Add(1)
+	base := uint64(time.Now().UnixNano()) + seq*104729
+	return strconv.FormatUint(1000000000+(base%8999999999), 10)
 }
 
 func (m *Manager) connectRPSignaling() {
@@ -621,6 +625,8 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 	if tid == 0 {
 		tid = callerID
 	}
+	m.rtcSessionID = newRTCSessionID()
+	sessionID = m.rtcSessionID
 	m.activeCall = &activeCallState{info: callEvt, threadID: tid, seq: 0}
 	m.pushEventLocked(Event{
 		Type: "call",
@@ -685,6 +691,7 @@ func (m *Manager) handleRPDismissRequest(msg *RTCMessage) {
 			oldPC = m.activeCall.pc
 		}
 		m.activeCall = nil
+		m.rtcSessionID = newRTCSessionID()
 	}
 	m.pushEventLocked(Event{
 		Type: "call",

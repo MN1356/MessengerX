@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
 using namespace bb::data;
@@ -75,6 +76,7 @@ HeadlessService::HeadlessService(QObject *parent)
     , m_restartTimer(new QTimer(this))
     , m_netReconnectTimer(new QTimer(this))
     , m_ringVibrateTimer(new QTimer(this))
+    , m_hmemWatchTimer(new QTimer(this))
     , m_eventsReply(0)
     , m_hub(new HubIntegration(this))
     , m_invoke(new bb::system::InvokeManager(this))
@@ -89,6 +91,9 @@ HeadlessService::HeadlessService(QObject *parent)
     , m_inLockCallDialog(false)
     , m_healthInFlight(false)
     , m_restartBackoffMs(3000)
+    , m_capMiB(30)
+    , m_hmemTicks(0)
+    , m_hmemRootSeenTicks(0)
     , m_sinceSeq(0)
     , m_baseUrl("http://127.0.0.1:18080")
 {
@@ -110,6 +115,9 @@ HeadlessService::HeadlessService(QObject *parent)
 
     m_ringVibrateTimer->setInterval(2000);
     connect(m_ringVibrateTimer, SIGNAL(timeout()), this, SLOT(onRingVibrateTick()));
+
+    m_hmemWatchTimer->setInterval(5000);
+    connect(m_hmemWatchTimer, SIGNAL(timeout()), this, SLOT(onHmemWatchTick()));
 
     connect(m_netConfig, SIGNAL(onlineStateChanged(bool)), this, SLOT(onNetworkChanged()));
 
@@ -136,6 +144,7 @@ void HeadlessService::shutdown()
     m_restartTimer->stop();
     m_netReconnectTimer->stop();
     m_ringVibrateTimer->stop();
+    m_hmemWatchTimer->stop();
     vibration_request(VIBRATION_INTENSITY_HIGH, 0);
     dismissIncomingCallDialog();
     if (m_eventsReply) {
@@ -179,6 +188,17 @@ void HeadlessService::startDaemon()
     if (::getrlimit(RLIMIT_DATA, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0) {
         capMiB = (int)(rl.rlim_cur / (1024 * 1024));
     }
+    m_capMiB = capMiB;
+    {
+        QFile rf(QDir::homePath() + "/headless_rlimit_mib.txt");
+        if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            rf.write(QByteArray::number(capMiB));
+            rf.close();
+        }
+    }
+    if (capMiB < 64 && QFile::exists("/var/addons/headless-mem/init/start.sh") && !m_hmemWatchTimer->isActive()) {
+        m_hmemWatchTimer->start();
+    }
     const int goLimitMiB = qMax(16, (capMiB * 2) / 3);
 
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -203,6 +223,71 @@ void HeadlessService::restartDaemonLater()
     if (!m_healthTimer->isActive()) {
         m_healthTimer->start();
     }
+}
+
+void HeadlessService::onHmemWatchTick()
+{
+    if (m_shuttingDown || m_capMiB >= 64) {
+        m_hmemWatchTimer->stop();
+        return;
+    }
+    struct timespec ts;
+    qint64 uptimeSec = 0;
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        uptimeSec = (qint64)ts.tv_sec;
+    }
+    const qint64 bootEpoch = (QDateTime::currentMSecsSinceEpoch() / 1000) - uptimeSec;
+    const QString markerPath = QDir::homePath() + "/hmem_boot_retry.txt";
+    {
+        QFile mf(markerPath);
+        if (mf.open(QIODevice::ReadOnly)) {
+            const qint64 prevBoot = QString::fromUtf8(mf.readAll()).trimmed().toLongLong();
+            mf.close();
+            if (prevBoot > 0 && qAbs(bootEpoch - prevBoot) <= 30) {
+                m_hmemWatchTimer->stop();
+                return;
+            }
+        }
+    }
+    ++m_hmemTicks;
+    if (m_hmemTicks > 36) {
+        m_hmemWatchTimer->stop();
+        return;
+    }
+    const bool rootUp = QFile::exists("/base/bin/__root") || QFile::exists("/base/bin/u_root");
+    if (!rootUp) {
+        return;
+    }
+    ++m_hmemRootSeenTicks;
+    bool hmemLogged = false;
+    {
+        QFile lf("/var/log/installer.log");
+        if (lf.open(QIODevice::ReadOnly)) {
+            const QByteArray raw = lf.readAll();
+            lf.close();
+            if (raw.contains("[HMEM]")) {
+                hmemLogged = true;
+            }
+        }
+    }
+    // Wait until start.sh logged [HMEM] (if readable) or >= 2 ticks (~10s) after AutoRoot came up.
+    if (!hmemLogged && m_hmemRootSeenTicks < 2) {
+        return;
+    }
+    if (m_ringing) {
+        return;
+    }
+    {
+        QFile mf(markerPath);
+        if (mf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            mf.write(QByteArray::number(bootEpoch));
+            mf.close();
+        }
+    }
+    m_hmemWatchTimer->stop();
+    qDebug() << "[HMEM] AutoRoot ready while RLIMIT_DATA=" << m_capMiB << "MiB -> restarting headless for 128 MiB";
+    shutdown();
+    ::_exit(1);
 }
 
 void HeadlessService::onDaemonOutput()
