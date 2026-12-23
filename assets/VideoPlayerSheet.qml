@@ -3,6 +3,7 @@ import bb.multimedia 1.0
 
 Sheet {
     id: videoPlayerSheet
+    peekEnabled: false
     property string videoPath: ""
     property string videoName: ""
     property string videoMime: ""

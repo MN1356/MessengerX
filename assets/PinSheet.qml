@@ -5,6 +5,7 @@ Sheet {
 
     onCreationCompleted: {
         backend.pinSucceeded.connect(pinSheet.onPinDone);
+        e2eePinOtp.focusInput();
     }
 
     function onPinDone() {
@@ -27,9 +28,9 @@ Sheet {
             }
             acceptAction: ActionItem {
                 title: backend.i18n.unlockBtn
-                enabled: !backend.pinBusy && pinField.text.length == 6
+                enabled: !backend.pinBusy && e2eePinOtp.value.length == 6
                 onTriggered: {
-                    backend.restoreHistoryPin(pinField.text);
+                    backend.restoreHistoryPin(e2eePinOtp.value);
                 }
             }
         }
@@ -65,68 +66,61 @@ Sheet {
                         }
                     }
 
-                    TextField {
-                        id: pinField
-                        topMargin: ui.du(1.8)
-                        hintText: backend.i18n.pinHint
-                        enabled: !backend.pinBusy
-                    inputMode: TextFieldInputMode.Pin
-                    maximumLength: 6
-                    input {
-                        flags: TextInputFlag.AutoCorrectionOff | TextInputFlag.SpellCheckOff | TextInputFlag.PredictionOff
-                        submitKey: SubmitKey.Done
+                    PinOtpInput {
+                        id: e2eePinOtp
+                        topMargin: ui.du(2.0)
+                        inputEnabled: !backend.pinBusy
                         onSubmitted: {
-                            if (!backend.pinBusy && pinField.text.length == 6) {
-                                backend.restoreHistoryPin(pinField.text);
+                            if (!backend.pinBusy) {
+                                backend.restoreHistoryPin(pin);
                             }
                         }
                     }
-                }
 
-                Container {
-                    visible: backend.pinError.length > 0
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    topMargin: ui.du(1.6)
-                    leftPadding: ui.du(1.5)
-                    rightPadding: ui.du(1.5)
-                    topPadding: ui.du(1)
-                    bottomPadding: ui.du(1)
-                    background: Color.create(backend.lightMode ? "#FEE2E2" : "#3D1515")
-                    Label {
-                        text: backend.pinError
-                        multiline: true
-                        textStyle {
-                            fontSize: FontSize.Small
-                            color: Color.create(backend.lightMode ? "#B91C1C" : "#FF9E9E")
-                        }
-                    }
-                }
-
-                Container {
-                    topPadding: ui.du(2)
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    Button {
+                    Container {
+                        visible: backend.pinError.length > 0
                         horizontalAlignment: HorizontalAlignment.Fill
-                        appearance: ControlAppearance.Primary
-                        text: backend.i18n.unlockBtn
-                        enabled: !backend.pinBusy && pinField.text.length == 6
-                        onClicked: {
-                            backend.restoreHistoryPin(pinField.text);
+                        topMargin: ui.du(1.6)
+                        leftPadding: ui.du(1.5)
+                        rightPadding: ui.du(1.5)
+                        topPadding: ui.du(1)
+                        bottomPadding: ui.du(1)
+                        background: Color.create(backend.lightMode ? "#FEE2E2" : "#3D1515")
+                        Label {
+                            text: backend.pinError
+                            multiline: true
+                            textStyle {
+                                fontSize: FontSize.Small
+                                color: Color.create(backend.lightMode ? "#B91C1C" : "#FF9E9E")
+                            }
                         }
                     }
-                }
 
-                Container {
-                    topPadding: ui.du(1.6)
-                    horizontalAlignment: HorizontalAlignment.Center
-                    ActivityIndicator {
-                        running: backend.pinBusy
-                        preferredWidth: ui.du(5)
-                        preferredHeight: ui.du(5)
+                    Container {
+                        topPadding: ui.du(2)
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        Button {
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            appearance: ControlAppearance.Primary
+                            text: backend.i18n.unlockBtn
+                            enabled: !backend.pinBusy && e2eePinOtp.value.length == 6
+                            onClicked: {
+                                backend.restoreHistoryPin(e2eePinOtp.value);
+                            }
+                        }
+                    }
+
+                    Container {
+                        topPadding: ui.du(1.6)
+                        horizontalAlignment: HorizontalAlignment.Center
+                        ActivityIndicator {
+                            running: backend.pinBusy
+                            preferredWidth: ui.du(5)
+                            preferredHeight: ui.du(5)
+                        }
                     }
                 }
             }
-        }
         }
     }
 }

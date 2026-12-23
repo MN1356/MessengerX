@@ -1,9 +1,43 @@
 import bb.cascades 1.4
 import bb.system 1.2
 
-NavigationPane {
-    id: nav
+TabbedPane {
+    id: mainTabs
+    showTabsOnActionBar: false
     property variant emojiStyle: emojiFontDef.style
+
+    function syncCallsTab() {
+        callsTabModel.clear();
+        var list = backend.callHistory;
+        if (list && list.length > 0) {
+            callsTabModel.append(list);
+        }
+    }
+
+    onActiveTabChanged: {
+        if (activeTab === chatsTab) {
+            if (backend.showArchived) {
+                backend.setShowArchived(false);
+            }
+        } else if (activeTab === archivedTab) {
+            if (backend.showRequests) {
+                backend.setShowRequests(false);
+            }
+            if (!backend.showArchived) {
+                backend.setShowArchived(true);
+            }
+        } else if (activeTab === callsTab) {
+            mainTabs.syncCallsTab();
+            if (backend.loggedIn) {
+                backend.fetchCallHistory();
+            }
+        } else if (activeTab === peopleStoriesTab) {
+            rootPage.syncOnlineModel();
+            if (backend.loggedIn && backend.contactsCount === 0) {
+                backend.searchContacts("");
+            }
+        }
+    }
 
     Menu.definition: MenuDefinition {
         helpAction: HelpActionItem {
@@ -20,17 +54,43 @@ NavigationPane {
                 rootPage.openSettings();
             }
         }
+        actions: [
+            ActionItem {
+                title: backend.i18n.lockApp
+                imageSource: "asset:///icons/ic_lock.png"
+                enabled: backend.appLockEnabled && !backend.appLocked
+                onTriggered: {
+                    backend.lockAppNow();
+                }
+            }
+        ]
     }
 
     onCreationCompleted: {
         backend.toast.connect(rootPage.showToast);
         backend.callChanged.connect(rootPage.syncCallSheet);
+        backend.appLockChanged.connect(rootPage.syncAppLockSheet);
         backend.loginSucceeded.connect(rootPage.onLoginSucceeded);
         backend.openThreadRequested.connect(rootPage.openThreadFromNotification);
         backend.threadsSummaryChanged.connect(rootPage.syncOnlineModel);
+        backend.callHistoryChanged.connect(mainTabs.syncCallsTab);
         rootPage.syncOnlineModel();
+        rootPage.syncAppLockSheet();
+        mainTabs.syncCallsTab();
+        if (backend.loggedIn) {
+            backend.fetchCallHistory();
+        }
         Application.setCover(coverDef.createObject());
     }
+
+    Tab {
+        id: chatsTab
+        title: backend.i18n.chats
+        imageSource: "asset:///icons/ic_send.png"
+
+        NavigationPane {
+            id: nav
+            property variant emojiStyle: mainTabs.emojiStyle
 
     onPopTransitionEnded: {
         if (page.boundThreadId && page.boundThreadId == backend.activeThreadId) {
@@ -69,8 +129,21 @@ NavigationPane {
             }
         }
 
+        function syncAppLockSheet() {
+            if (backend.appLocked) {
+                if (!appLockSheet.opened) {
+                    appLockOtp.clear();
+                    appLockErrLabel.text = "";
+                    appLockSheet.open();
+                    appLockOtp.focusInput();
+                }
+            } else if (appLockSheet.opened) {
+                appLockSheet.close();
+            }
+        }
+
         function syncCallSheet() {
-            if (backend.callActive && !backend.callMinimized && !callSheetOpen) {
+            if (backend.callActive && !backend.callMinimized && !rootPage.callSheetOpen && !backend.appLocked) {
                 callSheetOpen = true;
                 var sheet = callSheetDef.createObject();
                 sheet.closed.connect(rootPage.onCallSheetClosed);
@@ -99,6 +172,7 @@ NavigationPane {
             if (!backend.historyEnrolled) {
                 rootPage.pendingPinAfterLogin = true;
             }
+            backend.fetchCallHistory();
         }
 
         function onLoginSheetClosed() {
@@ -384,6 +458,49 @@ NavigationPane {
             background: Color.create(backend.pageBg)
             layout: StackLayout {
                 orientation: LayoutOrientation.TopToBottom
+            }
+
+            Container {
+                visible: backend.callActive && !rootPage.callSheetOpen
+                horizontalAlignment: HorizontalAlignment.Fill
+                background: Color.create("#16A34A")
+                leftPadding: ui.du(2.0)
+                rightPadding: ui.du(2.0)
+                topPadding: ui.du(1.1)
+                bottomPadding: ui.du(1.1)
+                layout: StackLayout {
+                    orientation: LayoutOrientation.LeftToRight
+                }
+                gestureHandlers: [
+                    TapHandler {
+                        onTapped: {
+                            if (backend.callMinimized) {
+                                backend.setCallMinimized(false);
+                            }
+                            rootPage.syncCallSheet();
+                        }
+                    }
+                ]
+                ImageView {
+                    imageSource: "asset:///icons/ic_call.png"
+                    filterColor: Color.White
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: ui.du(3.2)
+                    preferredHeight: ui.du(3.2)
+                    rightMargin: ui.du(1.2)
+                    verticalAlignment: VerticalAlignment.Center
+                }
+                Label {
+                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    verticalAlignment: VerticalAlignment.Center
+                    text: (backend.callCallerName && backend.callCallerName.length > 0 ? backend.callCallerName : "Call") + " \u2014 " + (backend.callState === "ringing" ? "Incoming call" : "Tap to return")
+                    textStyle {
+                        fontSize: FontSize.Small
+                        fontWeight: FontWeight.Bold
+                        color: Color.White
+                    }
+                }
             }
 
             Container {
@@ -1402,11 +1519,11 @@ NavigationPane {
                                             }
 
                                             Label {
-                                                text: (ListItemData.pinned ? "\uD83D\uDCCC " : "") + (ListItemData.name || "")
+                                                text: ListItemData.name || ""
                                                 multiline: false
                                                 topMargin: 0
                                                 bottomMargin: 0
-                                                rightMargin: ui.du(1.0)
+                                                rightMargin: ui.du(0.6)
                                                 verticalAlignment: VerticalAlignment.Center
                                                 layoutProperties: StackLayoutProperties {
                                                     spaceQuota: 1
@@ -1417,6 +1534,17 @@ NavigationPane {
                                                     fontWeight: ListItemData.unread_count > 0 ? FontWeight.Bold : FontWeight.Normal
                                                     color: Color.create(backend.primaryText)
                                                 }
+                                            }
+
+                                            ImageView {
+                                                visible: !!ListItemData.pinned
+                                                imageSource: "asset:///icons/ic_pin_vertical.png"
+                                                filterColor: Color.create(backend.secondaryText)
+                                                loadEffect: ImageViewLoadEffect.None
+                                                preferredWidth: backend.compactMode ? ui.du(2.1) : ui.du(2.4)
+                                                preferredHeight: backend.compactMode ? ui.du(2.1) : ui.du(2.4)
+                                                rightMargin: ui.du(0.6)
+                                                verticalAlignment: VerticalAlignment.Center
                                             }
 
                                             Container {
@@ -1634,15 +1762,6 @@ NavigationPane {
                 }
             },
             ActionItem {
-                title: backend.i18n.callsHistory
-                imageSource: "asset:///icons/ic_call.png"
-                ActionBar.placement: ActionBarPlacement.InOverflow
-                enabled: backend.loggedIn
-                onTriggered: {
-                    rootPage.openCalls();
-                }
-            },
-            ActionItem {
                 title: backend.i18n.loadMore
                 imageSource: "asset:///icons/ic_history.png"
                 ActionBar.placement: ActionBarPlacement.InOverflow
@@ -1665,15 +1784,6 @@ NavigationPane {
                 }
             },
             ActionItem {
-                title: backend.showArchived ? backend.i18n.chats : backend.i18n.archivedChats
-                imageSource: "asset:///icons/ic_archive.png"
-                ActionBar.placement: ActionBarPlacement.InOverflow
-                enabled: backend.loggedIn
-                onTriggered: {
-                    backend.setShowArchived(!backend.showArchived);
-                }
-            },
-            ActionItem {
                 title: backend.showRequests ? backend.i18n.chats : (backend.i18n.messageRequests + (backend.requestsCount > 0 ? " (" + backend.requestsCount + ")" : ""))
                 imageSource: "asset:///icons/ic_requests.png"
                 ActionBar.placement: ActionBarPlacement.InOverflow
@@ -1684,10 +1794,644 @@ NavigationPane {
             }
         ]
     }
+    } // end NavigationPane nav
+    } // end Tab chatsTab
+
+    Tab {
+        id: peopleStoriesTab
+        property int peopleSubFilter: 0
+        enabled: backend.loggedIn
+        title: backend.i18n.peopleAndStories
+        imageSource: "asset:///icons/ic_account.png"
+
+        Page {
+            titleBar: TitleBar {
+                title: backend.i18n.peopleAndStories
+                acceptAction: ActionItem {
+                    title: backend.i18n.refresh
+                    onTriggered: {
+                        backend.refreshThreads();
+                        if (peopleMainSeg.selectedValue === 0 && peopleStoriesTab.peopleSubFilter === 0) {
+                            backend.searchContacts("");
+                        }
+                    }
+                }
+            }
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                verticalAlignment: VerticalAlignment.Fill
+                background: Color.create(backend.pageBg)
+                layout: StackLayout {
+                    orientation: LayoutOrientation.TopToBottom
+                }
+
+                // Main filter: People | Stories
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    leftPadding: ui.du(1.8)
+                    rightPadding: ui.du(1.8)
+                    topPadding: ui.du(1.2)
+                    bottomPadding: ui.du(1.0)
+                    SegmentedControl {
+                        id: peopleMainSeg
+                        Option {
+                            text: backend.i18n.peopleTab
+                            value: 0
+                            selected: true
+                        }
+                        Option {
+                            text: backend.i18n.storiesFilter
+                            value: 1
+                        }
+                    }
+                }
+
+                // People section with sub-filters: Active | Friends
+                Container {
+                    visible: peopleMainSeg.selectedValue === 0
+                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        leftPadding: ui.du(1.8)
+                        rightPadding: ui.du(1.8)
+                        topPadding: ui.du(0.2)
+                        bottomPadding: ui.du(0.8)
+                        layout: StackLayout {
+                            orientation: LayoutOrientation.LeftToRight
+                        }
+
+                        // Quick filter pill: Friends
+                        Container {
+                            rightMargin: ui.du(0.8)
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler {
+                                    onTapped: {
+                                        peopleStoriesTab.peopleSubFilter = 0;
+                                        if (backend.loggedIn && backend.contactsCount === 0) {
+                                            backend.searchContacts("");
+                                        }
+                                    }
+                                }
+                            ]
+                            ImageView {
+                                imageSource: "asset:///icons/bubble.amd"
+                                filterColor: Color.create(peopleStoriesTab.peopleSubFilter === 0 ? "#0084FF" : (backend.lightMode ? "#E5E7EB" : "#242526"))
+                                loadEffect: ImageViewLoadEffect.None
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                verticalAlignment: VerticalAlignment.Fill
+                            }
+                            Container {
+                                leftPadding: ui.du(1.5)
+                                rightPadding: ui.du(1.5)
+                                topPadding: ui.du(0.65)
+                                bottomPadding: ui.du(0.65)
+                                Label {
+                                    text: backend.i18n.friendsFilter
+                                    textStyle {
+                                        fontSize: FontSize.XSmall
+                                        fontWeight: FontWeight.Bold
+                                        color: Color.create(peopleStoriesTab.peopleSubFilter === 0 ? "#FFFFFF" : backend.primaryText)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Quick filter pill: Active
+                        Container {
+                            rightMargin: ui.du(0.8)
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler {
+                                    onTapped: {
+                                        peopleStoriesTab.peopleSubFilter = 1;
+                                        rootPage.syncOnlineModel();
+                                    }
+                                }
+                            ]
+                            ImageView {
+                                imageSource: "asset:///icons/bubble.amd"
+                                filterColor: Color.create(peopleStoriesTab.peopleSubFilter === 1 ? "#0084FF" : (backend.lightMode ? "#E5E7EB" : "#242526"))
+                                loadEffect: ImageViewLoadEffect.None
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                verticalAlignment: VerticalAlignment.Fill
+                            }
+                            Container {
+                                leftPadding: ui.du(1.5)
+                                rightPadding: ui.du(1.5)
+                                topPadding: ui.du(0.65)
+                                bottomPadding: ui.du(0.65)
+                                Label {
+                                    text: backend.i18n.activeNow + (backend.onlineThreads.length > 0 ? (" (" + backend.onlineThreads.length + ")") : "")
+                                    textStyle {
+                                        fontSize: FontSize.XSmall
+                                        fontWeight: FontWeight.Bold
+                                        color: Color.create(peopleStoriesTab.peopleSubFilter === 1 ? "#FFFFFF" : backend.primaryText)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Active-only sub-view
+                    Container {
+                        visible: peopleStoriesTab.peopleSubFilter === 1
+                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        layout: DockLayout {}
+                        Label {
+                            visible: backend.onlineThreads.length === 0
+                            text: backend.i18n.noActivePeople
+                            multiline: true
+                            horizontalAlignment: HorizontalAlignment.Center
+                            verticalAlignment: VerticalAlignment.Center
+                            textStyle {
+                                fontSize: FontSize.Medium
+                                color: Color.create(backend.secondaryText)
+                                textAlign: TextAlign.Center
+                            }
+                        }
+                        ListView {
+                            property real scaleZ: backend.compactMode ? 1.0 : 1.4
+                            scrollRole: ScrollRole.Main
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            verticalAlignment: VerticalAlignment.Fill
+                            dataModel: onlineModel
+                            onTriggered: {
+                                var item = onlineModel.data(indexPath);
+                                if (item && item.id) {
+                                    mainTabs.activeTab = chatsTab;
+                                    rootPage.openThreadFromNotification("" + item.id, "" + (item.name || ""), !!item.encrypted);
+                                }
+                            }
+                            listItemComponents: [
+                                ListItemComponent {
+                                    type: ""
+                                    Container {
+                                        id: activeRow
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                        Container {
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            leftPadding: ui.du(1.8 * activeRow.ListItem.view.scaleZ)
+                                            rightPadding: ui.du(1.8 * activeRow.ListItem.view.scaleZ)
+                                            topPadding: ui.du(1.0 * activeRow.ListItem.view.scaleZ)
+                                            bottomPadding: ui.du(1.0 * activeRow.ListItem.view.scaleZ)
+                                            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                            Container {
+                                                preferredWidth: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
+                                                preferredHeight: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
+                                                rightMargin: ui.du(1.4 * activeRow.ListItem.view.scaleZ)
+                                                verticalAlignment: VerticalAlignment.Center
+                                                layout: DockLayout {}
+                                                Container {
+                                                    visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
+                                                    horizontalAlignment: HorizontalAlignment.Fill
+                                                    verticalAlignment: VerticalAlignment.Fill
+                                                    layout: DockLayout {}
+                                                    ImageView {
+                                                        imageSource: "asset:///icons/circle.png"
+                                                        filterColor: Color.create(ListItemData.avatar_bg || "#0084FF")
+                                                        loadEffect: ImageViewLoadEffect.None
+                                                        horizontalAlignment: HorizontalAlignment.Fill
+                                                        verticalAlignment: VerticalAlignment.Fill
+                                                    }
+                                                    Label {
+                                                        text: ListItemData.initials || "?"
+                                                        horizontalAlignment: HorizontalAlignment.Center
+                                                        verticalAlignment: VerticalAlignment.Center
+                                                        topMargin: 0; bottomMargin: 0
+                                                        textStyle { fontSize: FontSize.Medium; fontWeight: FontWeight.Bold; color: Color.White }
+                                                    }
+                                                }
+                                                ImageView {
+                                                    visible: ListItemData.avatar_url && ListItemData.avatar_url.length > 0
+                                                    imageSource: ListItemData.avatar_url || ""
+                                                    loadEffect: ImageViewLoadEffect.None
+                                                    scalingMethod: ScalingMethod.AspectFill
+                                                    preferredWidth: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
+                                                    preferredHeight: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
+                                                    horizontalAlignment: HorizontalAlignment.Fill
+                                                    verticalAlignment: VerticalAlignment.Fill
+                                                }
+                                                ImageView {
+                                                    imageSource: "asset:///icons/circle.png"
+                                                    filterColor: Color.create("#22C55E")
+                                                    loadEffect: ImageViewLoadEffect.None
+                                                    preferredWidth: ui.du(1.8 * activeRow.ListItem.view.scaleZ)
+                                                    preferredHeight: ui.du(1.8 * activeRow.ListItem.view.scaleZ)
+                                                    horizontalAlignment: HorizontalAlignment.Right
+                                                    verticalAlignment: VerticalAlignment.Bottom
+                                                }
+                                            }
+                                            Container {
+                                                layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                                verticalAlignment: VerticalAlignment.Center
+                                                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                                Label {
+                                                    text: ListItemData.name || ListItemData.short_name || ""
+                                                    textFormat: TextFormat.Plain
+                                                    topMargin: 0; bottomMargin: 0
+                                                    textStyle {
+                                                        fontSize: FontSize.Medium
+                                                        fontWeight: FontWeight.Bold
+                                                        color: Color.create(backend.primaryText)
+                                                    }
+                                                }
+                                                Label {
+                                                    text: backend.i18n.activeNow
+                                                    textFormat: TextFormat.Plain
+                                                    topMargin: ui.du(0.15); bottomMargin: 0
+                                                    textStyle {
+                                                        fontSize: FontSize.XSmall
+                                                        color: Color.create("#22C55E")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Container {
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            leftPadding: ui.du(9.2 * activeRow.ListItem.view.scaleZ)
+                                            Container {
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                preferredHeight: ui.px(1)
+                                                background: Color.create(backend.dividerColor)
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+
+                    // Friends sub-view
+                    Container {
+                        visible: peopleStoriesTab.peopleSubFilter === 0
+                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        layout: DockLayout {}
+                        Label {
+                            visible: backend.contactsCount === 0
+                            text: backend.i18n.noPeopleYet
+                            multiline: true
+                            horizontalAlignment: HorizontalAlignment.Center
+                            verticalAlignment: VerticalAlignment.Center
+                            textStyle {
+                                fontSize: FontSize.Medium
+                                color: Color.create(backend.secondaryText)
+                                textAlign: TextAlign.Center
+                            }
+                        }
+                        ListView {
+                            property real scaleZ: backend.compactMode ? 1.0 : 1.4
+                            scrollRole: ScrollRole.Main
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            verticalAlignment: VerticalAlignment.Fill
+                            dataModel: backend.contactsModel
+                            onTriggered: {
+                                var item = dataModel.data(indexPath);
+                                if (item && !item.is_header && item.id) {
+                                    mainTabs.activeTab = chatsTab;
+                                    rootPage.openThreadFromNotification("" + item.id, "" + (item.name || ""), false);
+                                }
+                            }
+                            listItemComponents: [
+                                ListItemComponent {
+                                    type: ""
+                                    Container {
+                                        id: friendRow
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                        Container {
+                                            visible: !!ListItemData.is_header
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            leftPadding: ui.du(1.8)
+                                            rightPadding: ui.du(1.8)
+                                            topPadding: ui.du(0.8)
+                                            bottomPadding: ui.du(0.8)
+                                            background: Color.create(backend.surfaceBg)
+                                            Label {
+                                                text: ListItemData.header_title || ""
+                                                textFormat: TextFormat.Plain
+                                                textStyle {
+                                                    fontSize: FontSize.XSmall
+                                                    fontWeight: FontWeight.Bold
+                                                    color: Color.create(backend.secondaryText)
+                                                }
+                                            }
+                                        }
+                                        Container {
+                                            visible: !ListItemData.is_header
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                            Container {
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                leftPadding: ui.du(1.8 * friendRow.ListItem.view.scaleZ)
+                                                rightPadding: ui.du(1.8 * friendRow.ListItem.view.scaleZ)
+                                                topPadding: ui.du(1.0 * friendRow.ListItem.view.scaleZ)
+                                                bottomPadding: ui.du(1.0 * friendRow.ListItem.view.scaleZ)
+                                                layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                                Container {
+                                                    preferredWidth: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
+                                                    preferredHeight: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
+                                                    rightMargin: ui.du(1.4 * friendRow.ListItem.view.scaleZ)
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                    layout: DockLayout {}
+                                                    Container {
+                                                        visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
+                                                        horizontalAlignment: HorizontalAlignment.Fill
+                                                        verticalAlignment: VerticalAlignment.Fill
+                                                        layout: DockLayout {}
+                                                        ImageView {
+                                                            imageSource: "asset:///icons/circle.png"
+                                                            filterColor: Color.create(ListItemData.avatar_bg || "#0084FF")
+                                                            loadEffect: ImageViewLoadEffect.None
+                                                            horizontalAlignment: HorizontalAlignment.Fill
+                                                            verticalAlignment: VerticalAlignment.Fill
+                                                        }
+                                                        Label {
+                                                            text: ListItemData.initials || "?"
+                                                            horizontalAlignment: HorizontalAlignment.Center
+                                                            verticalAlignment: VerticalAlignment.Center
+                                                            topMargin: 0; bottomMargin: 0
+                                                            textStyle { fontSize: FontSize.Medium; fontWeight: FontWeight.Bold; color: Color.White }
+                                                        }
+                                                    }
+                                                    ImageView {
+                                                        visible: ListItemData.avatar_url && ListItemData.avatar_url.length > 0
+                                                        imageSource: ListItemData.avatar_url || ""
+                                                        loadEffect: ImageViewLoadEffect.None
+                                                        scalingMethod: ScalingMethod.AspectFill
+                                                        preferredWidth: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
+                                                        preferredHeight: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
+                                                        horizontalAlignment: HorizontalAlignment.Fill
+                                                        verticalAlignment: VerticalAlignment.Fill
+                                                    }
+                                                    ImageView {
+                                                        visible: !!ListItemData.online
+                                                        imageSource: "asset:///icons/circle.png"
+                                                        filterColor: Color.create("#22C55E")
+                                                        loadEffect: ImageViewLoadEffect.None
+                                                        preferredWidth: ui.du(1.8 * friendRow.ListItem.view.scaleZ)
+                                                        preferredHeight: ui.du(1.8 * friendRow.ListItem.view.scaleZ)
+                                                        horizontalAlignment: HorizontalAlignment.Right
+                                                        verticalAlignment: VerticalAlignment.Bottom
+                                                    }
+                                                }
+                                                Container {
+                                                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                                    Label {
+                                                        text: ListItemData.name || ""
+                                                        textFormat: TextFormat.Plain
+                                                        topMargin: 0; bottomMargin: 0
+                                                        textStyle {
+                                                            fontSize: FontSize.Medium
+                                                            fontWeight: FontWeight.Bold
+                                                            color: Color.create(backend.primaryText)
+                                                        }
+                                                    }
+                                                    Label {
+                                                        visible: !!(ListItemData.online || (ListItemData.subtitle && ListItemData.subtitle.length > 0))
+                                                        text: ListItemData.online ? backend.i18n.activeNow : (ListItemData.subtitle || "")
+                                                        textFormat: TextFormat.Plain
+                                                        topMargin: ui.du(0.15); bottomMargin: 0
+                                                        textStyle {
+                                                            fontSize: FontSize.XSmall
+                                                            color: Color.create(ListItemData.online ? "#22C55E" : backend.secondaryText)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Container {
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                leftPadding: ui.du(9.2 * friendRow.ListItem.view.scaleZ)
+                                                Container {
+                                                    horizontalAlignment: HorizontalAlignment.Fill
+                                                    preferredHeight: ui.px(1)
+                                                    background: Color.create(backend.dividerColor)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+
+                // Stories & Notes placeholder view
+                Container {
+                    visible: peopleMainSeg.selectedValue === 1
+                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    leftPadding: ui.du(3.2)
+                    rightPadding: ui.du(3.2)
+                    layout: DockLayout {}
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Center
+                        verticalAlignment: VerticalAlignment.Center
+                        layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                        ImageView {
+                            imageSource: "asset:///icons/ic_camera.png"
+                            filterColor: Color.create(backend.secondaryText)
+                            loadEffect: ImageViewLoadEffect.None
+                            scalingMethod: ScalingMethod.AspectFit
+                            preferredWidth: ui.du(9)
+                            preferredHeight: ui.du(9)
+                            horizontalAlignment: HorizontalAlignment.Center
+                            bottomMargin: ui.du(1.4)
+                        }
+                        Label {
+                            text: backend.i18n.storiesAndNotes
+                            horizontalAlignment: HorizontalAlignment.Center
+                            textStyle {
+                                fontSize: FontSize.Large
+                                fontWeight: FontWeight.Bold
+                                color: Color.create(backend.primaryText)
+                            }
+                        }
+                        Label {
+                            text: backend.i18n.storiesComingSoon
+                            multiline: true
+                            topMargin: ui.du(0.8)
+                            horizontalAlignment: HorizontalAlignment.Center
+                            textStyle {
+                                fontSize: FontSize.Small
+                                color: Color.create(backend.secondaryText)
+                                textAlign: TextAlign.Center
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Tab {
+        id: archivedTab
+        enabled: backend.loggedIn
+        title: backend.i18n.archivedChats
+        imageSource: "asset:///icons/ic_archive.png"
+
+        Page {
+            titleBar: TitleBar {
+                title: backend.i18n.archivedChats
+            }
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                verticalAlignment: VerticalAlignment.Fill
+                background: Color.create(backend.pageBg)
+                layout: DockLayout {}
+                Label {
+                    visible: backend.archivedCount === 0
+                    text: backend.i18n.noArchivedChats
+                    multiline: true
+                    horizontalAlignment: HorizontalAlignment.Center
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Medium
+                        color: Color.create(backend.secondaryText)
+                        textAlign: TextAlign.Center
+                    }
+                }
+                ListView {
+                    visible: backend.archivedCount > 0
+                    scrollRole: ScrollRole.Main
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    verticalAlignment: VerticalAlignment.Fill
+                    dataModel: backend.threadsModel
+                    onTriggered: {
+                        var item = backend.threadsModel.data(indexPath);
+                        if (item && item.id) {
+                            mainTabs.activeTab = chatsTab;
+                            rootPage.openThreadFromNotification(item.id);
+                        }
+                    }
+                    listItemComponents: [
+                        ListItemComponent {
+                            type: ""
+                            Container {
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                leftPadding: ui.du(1.8)
+                                rightPadding: ui.du(1.8)
+                                topPadding: ui.du(1.2)
+                                bottomPadding: ui.du(1.2)
+                                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                Label {
+                                    text: ListItemData.name || ""
+                                    textStyle {
+                                        fontSize: FontSize.Medium
+                                        fontWeight: ListItemData.unread ? FontWeight.Bold : FontWeight.Normal
+                                        color: Color.create(backend.primaryText)
+                                    }
+                                }
+                                Label {
+                                    visible: ListItemData.snippet && ListItemData.snippet.length > 0
+                                    text: ListItemData.snippet || ""
+                                    multiline: false
+                                    textStyle {
+                                        fontSize: FontSize.XSmall
+                                        color: Color.create(backend.secondaryText)
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    }
+
+    Tab {
+        id: callsTab
+        enabled: backend.loggedIn
+        title: backend.i18n.callsHistory
+        imageSource: "asset:///icons/ic_call.png"
+
+        Page {
+            titleBar: TitleBar {
+                title: backend.i18n.callsHistory
+                acceptAction: ActionItem {
+                    title: backend.i18n.refresh
+                    onTriggered: {
+                        backend.fetchCallHistory();
+                    }
+                }
+            }
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                verticalAlignment: VerticalAlignment.Fill
+                background: Color.create(backend.pageBg)
+                layout: DockLayout {}
+                Label {
+                    visible: !backend.callHistory || backend.callHistory.length === 0
+                    text: backend.i18n.noCallsYet
+                    multiline: true
+                    horizontalAlignment: HorizontalAlignment.Center
+                    verticalAlignment: VerticalAlignment.Center
+                    textStyle {
+                        fontSize: FontSize.Medium
+                        color: Color.create(backend.secondaryText)
+                        textAlign: TextAlign.Center
+                    }
+                }
+                ListView {
+                    scrollRole: ScrollRole.Main
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    verticalAlignment: VerticalAlignment.Fill
+                    dataModel: callsTabModel
+                    onTriggered: {
+                        var item = callsTabModel.data(indexPath);
+                        if (item && item.thread_id) {
+                            backend.startCallToThread(item.thread_id, item.thread_name || "", !!item.encrypted, item.call_type || "voice");
+                        }
+                    }
+                    listItemComponents: [
+                        ListItemComponent {
+                            type: ""
+                            Container {
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                leftPadding: ui.du(1.8)
+                                rightPadding: ui.du(1.8)
+                                topPadding: ui.du(1.2)
+                                bottomPadding: ui.du(1.2)
+                                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                Label {
+                                    text: ListItemData.thread_name || ""
+                                    textFormat: TextFormat.Plain
+                                    textStyle {
+                                        fontSize: FontSize.Medium
+                                        fontWeight: FontWeight.Bold
+                                        color: Color.create(ListItemData.call_missed ? "#EF4444" : backend.primaryText)
+                                    }
+                                }
+                                Label {
+                                    text: (ListItemData.text || ((ListItemData.call_type === "video") ? "Video" : "Voice")) + (ListItemData.timeLabel ? (" \u00B7 " + ListItemData.timeLabel) : "")
+                                    textFormat: TextFormat.Plain
+                                    textStyle {
+                                        fontSize: FontSize.XSmall
+                                        color: Color.create(ListItemData.call_missed ? "#EF4444" : backend.secondaryText)
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    }
 
     attachedObjects: [
         ArrayDataModel {
             id: onlineModel
+        },
+        ArrayDataModel {
+            id: callsTabModel
         },
         SystemToast {
             id: toast
@@ -1776,6 +2520,82 @@ NavigationPane {
         ComponentDefinition {
             id: newChatSheetDef
             source: "NewChatSheet.qml"
+        },
+        Sheet {
+            id: appLockSheet
+            peekEnabled: false
+            onClosed: {
+                rootPage.syncCallSheet();
+            }
+            Page {
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    verticalAlignment: VerticalAlignment.Fill
+                    background: Color.create(backend.pageBg)
+                    leftPadding: ui.du(4.0)
+                    rightPadding: ui.du(4.0)
+                    layout: DockLayout {
+                    }
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        verticalAlignment: VerticalAlignment.Center
+                        layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                        ImageView {
+                            imageSource: "asset:///icons/ic_lock.png"
+                            filterColor: Color.create(backend.primaryText)
+                            loadEffect: ImageViewLoadEffect.None
+                            preferredWidth: ui.du(9)
+                            preferredHeight: ui.du(9)
+                            horizontalAlignment: HorizontalAlignment.Center
+                            bottomMargin: ui.du(1.4)
+                        }
+                        Label {
+                            text: backend.i18n.appLock
+                            horizontalAlignment: HorizontalAlignment.Center
+                            textStyle {
+                                fontSize: FontSize.Large
+                                fontWeight: FontWeight.Bold
+                                color: Color.create(backend.primaryText)
+                            }
+                        }
+                        PinOtpInput {
+                            id: appLockOtp
+                            topMargin: ui.du(2.0)
+                            onSubmitted: {
+                                if (!backend.unlockApp(pin)) {
+                                    appLockErrLabel.text = backend.i18n.wrongPin;
+                                    appLockOtp.clear();
+                                    appLockOtp.focusInput();
+                                }
+                            }
+                        }
+                        Label {
+                            id: appLockErrLabel
+                            text: ""
+                            topMargin: ui.du(0.8)
+                            horizontalAlignment: HorizontalAlignment.Center
+                            textStyle {
+                                fontSize: FontSize.Small
+                                color: Color.create("#EF4444")
+                            }
+                        }
+                        Button {
+                            topMargin: ui.du(1.4)
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            appearance: ControlAppearance.Primary
+                            text: backend.i18n.unlockApp
+                            enabled: appLockOtp.value.length == 6
+                            onClicked: {
+                                if (!backend.unlockApp(appLockOtp.value)) {
+                                    appLockErrLabel.text = backend.i18n.wrongPin;
+                                    appLockOtp.clear();
+                                    appLockOtp.focusInput();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     ]
 }

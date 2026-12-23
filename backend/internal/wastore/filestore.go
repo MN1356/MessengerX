@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -45,8 +46,9 @@ type persistedPreKey struct {
 }
 
 type persistedSecret struct {
-	Sender string `json:"sender"`
-	Secret []byte `json:"secret"`
+	Sender    string `json:"sender"`
+	Secret    []byte `json:"secret"`
+	Timestamp int64  `json:"timestamp,omitempty"`
 }
 
 type persistedBufferedEvent struct {
@@ -75,12 +77,19 @@ type storeData struct {
 	OutgoingEvents map[string]*persistedOutgoingEvent `json:"outgoing_events,omitempty"`
 }
 
+const (
+	maxPersistedAuxiliaryEntries = 2000
+	fileStoreFlushDelay          = 500 * time.Millisecond
+)
+
 // FileStore implements whatsmeow's DeviceContainer and Signal stores in a single atomic JSON file.
 type FileStore struct {
 	store.NoopStore
-	path string
-	mu   sync.Mutex
-	data storeData
+	path       string
+	mu         sync.Mutex
+	data       storeData
+	dirty      bool
+	flushTimer *time.Timer
 }
 
 var (
@@ -154,12 +163,121 @@ func (fs *FileStore) LoadOrCreateDevice(log waLog.Logger) (*store.Device, bool, 
 func (fs *FileStore) Clear() error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	fs.stopFlushTimerLocked()
+	fs.dirty = false
 	fs.data = emptyStoreData()
 	err := os.Remove(fs.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err
+}
+
+// Flush synchronously writes any pending debounced state to disk.
+func (fs *FileStore) Flush() error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.stopFlushTimerLocked()
+	if !fs.dirty {
+		return nil
+	}
+	if err := fs.saveLocked(); err != nil {
+		return err
+	}
+	fs.dirty = false
+	return nil
+}
+
+func (fs *FileStore) stopFlushTimerLocked() {
+	if fs.flushTimer != nil {
+		fs.flushTimer.Stop()
+		fs.flushTimer = nil
+	}
+}
+
+func (fs *FileStore) saveDebouncedLocked() error {
+	fs.dirty = true
+	if fs.flushTimer != nil {
+		fs.flushTimer.Stop()
+	}
+	fs.flushTimer = time.AfterFunc(fileStoreFlushDelay, func() {
+		_ = fs.Flush()
+	})
+	return nil
+}
+
+func (fs *FileStore) pruneMapsLocked() bool {
+	changed := false
+	now := time.Now()
+	bufCutoff := now.Add(-14 * 24 * time.Hour).UnixMilli()
+	for k, ev := range fs.data.BufferedEvents {
+		if ev == nil || ev.InsertTime < bufCutoff {
+			delete(fs.data.BufferedEvents, k)
+			changed = true
+		}
+	}
+	outCutoff := now.Add(-7 * 24 * time.Hour).UnixMilli()
+	for k, ev := range fs.data.OutgoingEvents {
+		if ev == nil || ev.Timestamp < outCutoff {
+			delete(fs.data.OutgoingEvents, k)
+			changed = true
+		}
+	}
+	if len(fs.data.BufferedEvents) > maxPersistedAuxiliaryEntries {
+		type kv struct {
+			k string
+			t int64
+		}
+		items := make([]kv, 0, len(fs.data.BufferedEvents))
+		for k, v := range fs.data.BufferedEvents {
+			items = append(items, kv{k: k, t: v.InsertTime})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].t < items[j].t })
+		for i := 0; i < len(items)-maxPersistedAuxiliaryEntries; i++ {
+			delete(fs.data.BufferedEvents, items[i].k)
+		}
+		changed = true
+	}
+	if len(fs.data.OutgoingEvents) > maxPersistedAuxiliaryEntries {
+		type kv struct {
+			k string
+			t int64
+		}
+		items := make([]kv, 0, len(fs.data.OutgoingEvents))
+		for k, v := range fs.data.OutgoingEvents {
+			items = append(items, kv{k: k, t: v.Timestamp})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].t < items[j].t })
+		for i := 0; i < len(items)-maxPersistedAuxiliaryEntries; i++ {
+			delete(fs.data.OutgoingEvents, items[i].k)
+		}
+		changed = true
+	}
+	if len(fs.data.MessageSecrets) > maxPersistedAuxiliaryEntries {
+		type kv struct {
+			k string
+			t int64
+		}
+		items := make([]kv, 0, len(fs.data.MessageSecrets))
+		for k, v := range fs.data.MessageSecrets {
+			var ts int64
+			if v != nil {
+				ts = v.Timestamp
+			}
+			items = append(items, kv{k: k, t: ts})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].t != items[j].t {
+				return items[i].t < items[j].t
+			}
+			return items[i].k < items[j].k
+		})
+		for i := 0; i < len(items)-maxPersistedAuxiliaryEntries; i++ {
+			delete(fs.data.MessageSecrets, items[i].k)
+		}
+		changed = true
+	}
+	return changed
 }
 
 func (fs *FileStore) wireDevice(dev *store.Device) {
@@ -207,6 +325,9 @@ func (fs *FileStore) loadLocked() error {
 		d.OutgoingEvents = make(map[string]*persistedOutgoingEvent)
 	}
 	fs.data = d
+	if fs.pruneMapsLocked() {
+		fs.dirty = true
+	}
 	return nil
 }
 
@@ -219,7 +340,22 @@ func (fs *FileStore) saveLocked() error {
 		return err
 	}
 	tmp := fs.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Chmod(tmp, 0o600); err != nil {
@@ -298,7 +434,12 @@ func (fs *FileStore) PutDevice(_ context.Context, dev *store.Device) error {
 		FacebookUUID:   dev.FacebookUUID.String(),
 	}
 	fs.wireDevice(dev)
-	return fs.saveLocked()
+	fs.stopFlushTimerLocked()
+	if err := fs.saveLocked(); err != nil {
+		return err
+	}
+	fs.dirty = false
+	return nil
 }
 
 func (fs *FileStore) DeleteDevice(_ context.Context, _ *store.Device) error {
@@ -318,7 +459,7 @@ func (fs *FileStore) PutIdentity(_ context.Context, address string, key [32]byte
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	fs.data.Identities[address] = append([]byte(nil), key[:]...)
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) DeleteAllIdentities(_ context.Context, phone string) error {
@@ -330,14 +471,14 @@ func (fs *FileStore) DeleteAllIdentities(_ context.Context, phone string) error 
 			delete(fs.data.Identities, k)
 		}
 	}
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) DeleteIdentity(_ context.Context, address string) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	delete(fs.data.Identities, address)
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) IsTrustedIdentity(_ context.Context, address string, key [32]byte) (bool, error) {
@@ -390,7 +531,7 @@ func (fs *FileStore) PutSession(_ context.Context, address string, session []byt
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	fs.data.Sessions[address] = append([]byte(nil), session...)
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) PutManySessions(_ context.Context, sessions map[string][]byte) error {
@@ -399,7 +540,7 @@ func (fs *FileStore) PutManySessions(_ context.Context, sessions map[string][]by
 	for k, v := range sessions {
 		fs.data.Sessions[k] = append([]byte(nil), v...)
 	}
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) DeleteAllSessions(_ context.Context, phone string) error {
@@ -410,14 +551,14 @@ func (fs *FileStore) DeleteAllSessions(_ context.Context, phone string) error {
 			delete(fs.data.Sessions, k)
 		}
 	}
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) DeleteSession(_ context.Context, address string) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	delete(fs.data.Sessions, address)
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) MigratePNToLID(_ context.Context, _, _ types.JID) error {
@@ -455,7 +596,7 @@ func (fs *FileStore) GetOrGenPreKeys(_ context.Context, count uint32) ([]*keys.P
 		changed = true
 	}
 	if changed {
-		if err := fs.saveLocked(); err != nil {
+		if err := fs.saveDebouncedLocked(); err != nil {
 			return nil, err
 		}
 	}
@@ -473,7 +614,7 @@ func (fs *FileStore) GenOnePreKey(_ context.Context) (*keys.PreKey, error) {
 		Priv:     append([]byte(nil), nk.Priv[:]...),
 		Uploaded: false,
 	}
-	if err := fs.saveLocked(); err != nil {
+	if err := fs.saveDebouncedLocked(); err != nil {
 		return nil, err
 	}
 	return nk, nil
@@ -496,7 +637,7 @@ func (fs *FileStore) RemovePreKey(_ context.Context, id uint32) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	delete(fs.data.PreKeys, id)
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) MarkPreKeysAsUploaded(_ context.Context, upToID uint32) error {
@@ -507,7 +648,7 @@ func (fs *FileStore) MarkPreKeysAsUploaded(_ context.Context, upToID uint32) err
 			pk.Uploaded = true
 		}
 	}
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) UploadedPreKeyCount(_ context.Context) (int, error) {
@@ -532,7 +673,7 @@ func (fs *FileStore) PutSenderKey(_ context.Context, group, user string, session
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	fs.data.SenderKeys[senderKeyMapKey(group, user)] = append([]byte(nil), session...)
-	return fs.saveLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) GetSenderKey(_ context.Context, group, user string) ([]byte, error) {
@@ -554,14 +695,17 @@ func msgSecretKey(chat, sender types.JID, id types.MessageID) string {
 func (fs *FileStore) PutMessageSecrets(_ context.Context, inserts []store.MessageSecretInsert) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	now := time.Now().UnixMilli()
 	for _, ins := range inserts {
 		k := msgSecretKey(ins.Chat, ins.Sender, ins.ID)
 		fs.data.MessageSecrets[k] = &persistedSecret{
-			Sender: ins.Sender.String(),
-			Secret: append([]byte(nil), ins.Secret...),
+			Sender:    ins.Sender.String(),
+			Secret:    append([]byte(nil), ins.Secret...),
+			Timestamp: now,
 		}
 	}
-	return fs.saveLocked()
+	fs.pruneMapsLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) PutMessageSecret(_ context.Context, chat, sender types.JID, id types.MessageID, secret []byte) error {
@@ -569,10 +713,12 @@ func (fs *FileStore) PutMessageSecret(_ context.Context, chat, sender types.JID,
 	defer fs.mu.Unlock()
 	k := msgSecretKey(chat, sender, id)
 	fs.data.MessageSecrets[k] = &persistedSecret{
-		Sender: sender.String(),
-		Secret: append([]byte(nil), secret...),
+		Sender:    sender.String(),
+		Secret:    append([]byte(nil), secret...),
+		Timestamp: time.Now().UnixMilli(),
 	}
-	return fs.saveLocked()
+	fs.pruneMapsLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) GetMessageSecret(_ context.Context, chat, sender types.JID, id types.MessageID) ([]byte, types.JID, error) {
@@ -615,7 +761,8 @@ func (fs *FileStore) PutBufferedEvent(_ context.Context, ciphertextHash [32]byte
 		InsertTime: time.Now().UnixMilli(),
 		ServerTime: serverTimestamp.Unix(),
 	}
-	return fs.saveLocked()
+	fs.pruneMapsLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) ClearBufferedEventPlaintext(_ context.Context, ciphertextHash [32]byte) error {
@@ -623,7 +770,7 @@ func (fs *FileStore) ClearBufferedEventPlaintext(_ context.Context, ciphertextHa
 	defer fs.mu.Unlock()
 	if ev, ok := fs.data.BufferedEvents[hex.EncodeToString(ciphertextHash[:])]; ok {
 		ev.Plaintext = nil
-		return fs.saveLocked()
+		return fs.saveDebouncedLocked()
 	}
 	return nil
 }
@@ -640,7 +787,7 @@ func (fs *FileStore) DeleteOldBufferedHashes(_ context.Context) error {
 		}
 	}
 	if changed {
-		return fs.saveLocked()
+		return fs.saveDebouncedLocked()
 	}
 	return nil
 }
@@ -673,7 +820,8 @@ func (fs *FileStore) AddOutgoingEvent(_ context.Context, chatJID types.JID, id t
 		Plaintext: append([]byte(nil), plaintext...),
 		Timestamp: time.Now().UnixMilli(),
 	}
-	return fs.saveLocked()
+	fs.pruneMapsLocked()
+	return fs.saveDebouncedLocked()
 }
 
 func (fs *FileStore) DeleteOldOutgoingEvents(_ context.Context) error {
@@ -688,7 +836,7 @@ func (fs *FileStore) DeleteOldOutgoingEvents(_ context.Context) error {
 		}
 	}
 	if changed {
-		return fs.saveLocked()
+		return fs.saveDebouncedLocked()
 	}
 	return nil
 }

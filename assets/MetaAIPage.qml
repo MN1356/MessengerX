@@ -14,11 +14,9 @@ Page {
     signal openImageRequested(string url)
 
     function cleanup() {
-        backend.messageSent.disconnect(metaAiPage.clearComposer);
     }
 
     onCreationCompleted: {
-        backend.messageSent.connect(metaAiPage.clearComposer);
     }
 
     function clearComposer() {
@@ -38,6 +36,7 @@ Page {
         if (metaAiPage.imagineMode && trimmed.toLowerCase().indexOf("/imagine") !== 0) {
             payload = "/imagine " + trimmed;
         }
+        metaAiPage.clearComposer();
         backend.sendMessage(payload);
         aiComposer.requestFocus();
     }

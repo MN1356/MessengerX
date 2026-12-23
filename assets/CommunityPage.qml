@@ -115,11 +115,11 @@ Page {
                                     }
 
                                     Label {
-                                        text: (ListItemData.pinned ? "\uD83D\uDCCC " : "") + (ListItemData.name || "")
+                                        text: ListItemData.name || ""
                                         multiline: false
                                         topMargin: 0
                                         bottomMargin: 0
-                                        rightMargin: ui.du(1.0)
+                                        rightMargin: ui.du(0.6)
                                         verticalAlignment: VerticalAlignment.Center
                                         layoutProperties: StackLayoutProperties {
                                             spaceQuota: 1
@@ -130,6 +130,17 @@ Page {
                                             fontWeight: ListItemData.unread_count > 0 ? FontWeight.Bold : FontWeight.Normal
                                             color: Color.create(backend.primaryText)
                                         }
+                                    }
+
+                                    ImageView {
+                                        visible: !!ListItemData.pinned
+                                        imageSource: "asset:///icons/ic_pin_vertical.png"
+                                        filterColor: Color.create(backend.secondaryText)
+                                        loadEffect: ImageViewLoadEffect.None
+                                        preferredWidth: backend.compactMode ? ui.du(2.1) : ui.du(2.4)
+                                        preferredHeight: backend.compactMode ? ui.du(2.1) : ui.du(2.4)
+                                        rightMargin: ui.du(0.6)
+                                        verticalAlignment: VerticalAlignment.Center
                                     }
 
                                     Label {

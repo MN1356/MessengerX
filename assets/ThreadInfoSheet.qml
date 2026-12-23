@@ -462,6 +462,7 @@ Sheet {
                                 }
                             }
 
+                            // Row 1: 6 Messenger theme swatches
                             Container {
                                 topPadding: ui.du(1.0)
                                 horizontalAlignment: HorizontalAlignment.Fill
@@ -494,7 +495,32 @@ Sheet {
                                     }
                                 }
 
-                                // Swatch 2: #7C3AED
+                                // Swatch 2: #4F46E5
+                                Container {
+                                    preferredWidth: ui.du(5.0)
+                                    preferredHeight: ui.du(5.0)
+                                    rightMargin: ui.du(1.2)
+                                    layout: DockLayout {}
+                                    gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#4F46E5"); } } ]
+                                    ImageView {
+                                        imageSource: "asset:///icons/circle.png"
+                                        filterColor: Color.create("#4F46E5")
+                                        loadEffect: ImageViewLoadEffect.None
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
+                                    Label {
+                                        visible: backend.activeThreadAccentColor === "#4F46E5"
+                                        text: "\u2713"
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        horizontalAlignment: HorizontalAlignment.Center
+                                        verticalAlignment: VerticalAlignment.Center
+                                        textStyle { fontSize: FontSize.Small; fontWeight: FontWeight.Bold; color: Color.White }
+                                    }
+                                }
+
+                                // Swatch 3: #7C3AED
                                 Container {
                                     preferredWidth: ui.du(5.0)
                                     preferredHeight: ui.du(5.0)
@@ -519,7 +545,32 @@ Sheet {
                                     }
                                 }
 
-                                // Swatch 3: #E11D48
+                                // Swatch 4: #EC4899
+                                Container {
+                                    preferredWidth: ui.du(5.0)
+                                    preferredHeight: ui.du(5.0)
+                                    rightMargin: ui.du(1.2)
+                                    layout: DockLayout {}
+                                    gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#EC4899"); } } ]
+                                    ImageView {
+                                        imageSource: "asset:///icons/circle.png"
+                                        filterColor: Color.create("#EC4899")
+                                        loadEffect: ImageViewLoadEffect.None
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
+                                    Label {
+                                        visible: backend.activeThreadAccentColor === "#EC4899"
+                                        text: "\u2713"
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        horizontalAlignment: HorizontalAlignment.Center
+                                        verticalAlignment: VerticalAlignment.Center
+                                        textStyle { fontSize: FontSize.Small; fontWeight: FontWeight.Bold; color: Color.White }
+                                    }
+                                }
+
+                                // Swatch 5: #E11D48
                                 Container {
                                     preferredWidth: ui.du(5.0)
                                     preferredHeight: ui.du(5.0)
@@ -544,22 +595,21 @@ Sheet {
                                     }
                                 }
 
-                                // Swatch 4: #10B981
+                                // Swatch 6: #F97316
                                 Container {
                                     preferredWidth: ui.du(5.0)
                                     preferredHeight: ui.du(5.0)
-                                    rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
-                                    gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#10B981"); } } ]
+                                    gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#F97316"); } } ]
                                     ImageView {
                                         imageSource: "asset:///icons/circle.png"
-                                        filterColor: Color.create("#10B981")
+                                        filterColor: Color.create("#F97316")
                                         loadEffect: ImageViewLoadEffect.None
                                         horizontalAlignment: HorizontalAlignment.Fill
                                         verticalAlignment: VerticalAlignment.Fill
                                     }
                                     Label {
-                                        visible: backend.activeThreadAccentColor === "#10B981"
+                                        visible: backend.activeThreadAccentColor === "#F97316"
                                         text: "\u2713"
                                         topMargin: 0
                                         bottomMargin: 0
@@ -568,8 +618,17 @@ Sheet {
                                         textStyle { fontSize: FontSize.Small; fontWeight: FontWeight.Bold; color: Color.White }
                                     }
                                 }
+                            }
 
-                                // Swatch 5: #F59E0B
+                            // Row 2: 6 Messenger theme swatches
+                            Container {
+                                topPadding: ui.du(1.0)
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                layout: StackLayout {
+                                    orientation: LayoutOrientation.LeftToRight
+                                }
+
+                                // Swatch 7: #F59E0B
                                 Container {
                                     preferredWidth: ui.du(5.0)
                                     preferredHeight: ui.du(5.0)
@@ -594,7 +653,107 @@ Sheet {
                                     }
                                 }
 
-                                // Swatch 6: #475569
+                                // Swatch 8: #10B981
+                                Container {
+                                    preferredWidth: ui.du(5.0)
+                                    preferredHeight: ui.du(5.0)
+                                    rightMargin: ui.du(1.2)
+                                    layout: DockLayout {}
+                                    gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#10B981"); } } ]
+                                    ImageView {
+                                        imageSource: "asset:///icons/circle.png"
+                                        filterColor: Color.create("#10B981")
+                                        loadEffect: ImageViewLoadEffect.None
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
+                                    Label {
+                                        visible: backend.activeThreadAccentColor === "#10B981"
+                                        text: "\u2713"
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        horizontalAlignment: HorizontalAlignment.Center
+                                        verticalAlignment: VerticalAlignment.Center
+                                        textStyle { fontSize: FontSize.Small; fontWeight: FontWeight.Bold; color: Color.White }
+                                    }
+                                }
+
+                                // Swatch 9: #14B8A6
+                                Container {
+                                    preferredWidth: ui.du(5.0)
+                                    preferredHeight: ui.du(5.0)
+                                    rightMargin: ui.du(1.2)
+                                    layout: DockLayout {}
+                                    gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#14B8A6"); } } ]
+                                    ImageView {
+                                        imageSource: "asset:///icons/circle.png"
+                                        filterColor: Color.create("#14B8A6")
+                                        loadEffect: ImageViewLoadEffect.None
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
+                                    Label {
+                                        visible: backend.activeThreadAccentColor === "#14B8A6"
+                                        text: "\u2713"
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        horizontalAlignment: HorizontalAlignment.Center
+                                        verticalAlignment: VerticalAlignment.Center
+                                        textStyle { fontSize: FontSize.Small; fontWeight: FontWeight.Bold; color: Color.White }
+                                    }
+                                }
+
+                                // Swatch 10: #06B6D4
+                                Container {
+                                    preferredWidth: ui.du(5.0)
+                                    preferredHeight: ui.du(5.0)
+                                    rightMargin: ui.du(1.2)
+                                    layout: DockLayout {}
+                                    gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#06B6D4"); } } ]
+                                    ImageView {
+                                        imageSource: "asset:///icons/circle.png"
+                                        filterColor: Color.create("#06B6D4")
+                                        loadEffect: ImageViewLoadEffect.None
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
+                                    Label {
+                                        visible: backend.activeThreadAccentColor === "#06B6D4"
+                                        text: "\u2713"
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        horizontalAlignment: HorizontalAlignment.Center
+                                        verticalAlignment: VerticalAlignment.Center
+                                        textStyle { fontSize: FontSize.Small; fontWeight: FontWeight.Bold; color: Color.White }
+                                    }
+                                }
+
+                                // Swatch 11: #9333EA
+                                Container {
+                                    preferredWidth: ui.du(5.0)
+                                    preferredHeight: ui.du(5.0)
+                                    rightMargin: ui.du(1.2)
+                                    layout: DockLayout {}
+                                    gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#9333EA"); } } ]
+                                    ImageView {
+                                        imageSource: "asset:///icons/circle.png"
+                                        filterColor: Color.create("#9333EA")
+                                        loadEffect: ImageViewLoadEffect.None
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
+                                    Label {
+                                        visible: backend.activeThreadAccentColor === "#9333EA"
+                                        text: "\u2713"
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        horizontalAlignment: HorizontalAlignment.Center
+                                        verticalAlignment: VerticalAlignment.Center
+                                        textStyle { fontSize: FontSize.Small; fontWeight: FontWeight.Bold; color: Color.White }
+                                    }
+                                }
+
+                                // Swatch 12: #475569
                                 Container {
                                     preferredWidth: ui.du(5.0)
                                     preferredHeight: ui.du(5.0)
@@ -1090,6 +1249,14 @@ Sheet {
                             destructive: true
                             onClicked: {
                                 leaveGroupDialog.show();
+                            }
+                        }
+
+                        SettingsRow {
+                            iconSource: "asset:///icons/ic_copy.png"
+                            title: backend.i18n.exportChat
+                            onClicked: {
+                                backend.exportActiveThread();
                             }
                         }
 

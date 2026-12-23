@@ -6,11 +6,15 @@
 #include <bb/ApplicationInfo>
 #include <bb/cascades/Application>
 #include <bb/cascades/Color>
+#include <bb/cascades/ScreenIdleMode>
 #include <bb/cascades/ThemeSupport>
 #include <bb/cascades/VisualStyle>
+#include <bb/cascades/Window>
 #include <bb/ImageData>
 #include <bb/PixelFormat>
 #include <bb/data/JsonDataAccess>
+#include <bb/platform/NotificationDefaultApplicationSettings>
+#include <bb/platform/NotificationPolicy>
 #include <bb/device/DisplayInfo>
 #include <bb/device/DisplayTechnology>
 #include <bb/device/HardwareInfo>
@@ -25,6 +29,7 @@
 #include <bb/system/SystemUiButton>
 #include <bps/geolocation.h>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDate>
 #include <QDateTime>
 #include <QDebug>
@@ -50,13 +55,24 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+static QByteArray g_cachedDaemonToken;
+
+static void invalidateDaemonAuthToken()
+{
+    g_cachedDaemonToken.clear();
+}
+
 static QByteArray readDaemonAuthToken()
 {
+    if (!g_cachedDaemonToken.isEmpty()) {
+        return g_cachedDaemonToken;
+    }
     QFile f(QDir::homePath() + "/messenger-data/api.token");
     if (!f.open(QIODevice::ReadOnly)) {
         return QByteArray();
     }
-    return f.readAll().trimmed();
+    g_cachedDaemonToken = f.readAll().trimmed();
+    return g_cachedDaemonToken;
 }
 
 static QString threadInitials(const QString &name);
@@ -117,17 +133,28 @@ Backend::Backend(QObject *parent)
     , m_callNotifDialog(0)
     , m_callNotifAcceptBtn(0)
     , m_callNotifDeclineBtn(0)
+    , m_inLockCallDialog(false)
     , m_hasRemoteVideo(false)
     , m_hasLocalVideo(false)
     , m_callMuted(false)
     , m_callCameraEnabled(true)
     , m_callSpeaker(false)
+    , m_callProximityNear(false)
+    , m_callSheetOpen(false)
+    , m_callProximity(0)
     , m_callMinimized(false)
     , m_callSeconds(0)
     , m_callDurationTimer(new QTimer(this))
+    , m_remoteVideoIdleTimer(new QTimer(this))
     , m_typingTimer(new QTimer(this))
     , m_peerTypingTimer(new QTimer(this))
     , m_typingActive(false)
+    , m_outboxFlushing(false)
+    , m_appLockEnabled(false)
+    , m_appLocked(false)
+    , m_appLockAutoSeconds(60)
+    , m_backgroundedAtMs(0)
+    , m_lastSendMs(0)
     , m_lightMode(false)
     , m_compactMode(false)
     , m_showNicknames(true)
@@ -139,6 +166,7 @@ Backend::Backend(QObject *parent)
     , m_compressImages(false)
     , m_activeStatusVisible(true)
     , m_sendReadReceipts(true)
+    , m_vibrateOnRing(true)
     , m_cacheFileCount(0)
     , m_unreadTotal(0)
     , m_shuttingDown(false)
@@ -155,6 +183,7 @@ Backend::Backend(QObject *parent)
     , m_threadsRefreshTimer(new QTimer(this))
     , m_threadsRebuildTimer(new QTimer(this))
     , m_globalSearchTimer(new QTimer(this))
+    , m_draftSaveTimer(new QTimer(this))
     , m_sinceSeq(0)
     , m_baseUrl("http://127.0.0.1:18080")
     , m_statusText("Starting local Messenger engine...")
@@ -174,8 +203,11 @@ Backend::Backend(QObject *parent)
     , m_hasMoreHistory(false)
     , m_autoLoginTried(false)
     , m_appFullscreen(true)
+    , m_appAsleep(false)
     , m_uiFgLockFd(-1)
+    , m_uiAliveLockFd(-1)
     , m_healthMissCount(0)
+    , m_healthInFlight(false)
     , m_pendingCallAccept(false)
     , m_eventsPrimed(false)
     , m_updateChecking(false)
@@ -249,6 +281,10 @@ Backend::Backend(QObject *parent)
     m_callDurationTimer->setInterval(1000);
     connect(m_callDurationTimer, SIGNAL(timeout()), this, SLOT(onCallTick()));
 
+    m_remoteVideoIdleTimer->setSingleShot(true);
+    m_remoteVideoIdleTimer->setInterval(2200);
+    connect(m_remoteVideoIdleTimer, SIGNAL(timeout()), this, SLOT(onRemoteVideoIdle()));
+
     m_typingTimer->setSingleShot(true);
     m_typingTimer->setInterval(3000);
     connect(m_typingTimer, SIGNAL(timeout()), this, SLOT(onTypingTimeout()));
@@ -283,9 +319,23 @@ Backend::Backend(QObject *parent)
     m_globalSearchTimer->setInterval(250);
     connect(m_globalSearchTimer, SIGNAL(timeout()), this, SLOT(runGlobalSearch()));
 
+    m_draftSaveTimer->setSingleShot(true);
+    m_draftSaveTimer->setInterval(600);
+    connect(m_draftSaveTimer, SIGNAL(timeout()), this, SLOT(flushDrafts()));
+
     m_contactSearchTimer->setSingleShot(true);
     m_contactSearchTimer->setInterval(280);
     connect(m_contactSearchTimer, SIGNAL(timeout()), this, SLOT(onContactSearchTimeout()));
+
+    {
+        QSettings settings("Nhatu3rn", "Messenger10");
+        m_outboxQueue = settings.value("outbox/queue").toList();
+        m_appLockPinHash = settings.value("security/pinHash").toString();
+        m_appLockAutoSeconds = settings.value("security/autoLockSec", 60).toInt();
+        m_appLockEnabled = !m_appLockPinHash.isEmpty();
+        m_appLocked = m_appLockEnabled;
+        m_vibrateOnRing = settings.value("call/vibrateOnRing", true).toBool();
+    }
 
     m_darkPageBg = "#000000";
 
@@ -332,12 +382,15 @@ Backend::Backend(QObject *parent)
         connect(Application::instance(), SIGNAL(fullscreen()), this, SLOT(onAppFullscreen()));
         connect(Application::instance(), SIGNAL(thumbnail()), this, SLOT(onAppBackgrounded()));
         connect(Application::instance(), SIGNAL(invisible()), this, SLOT(onAppBackgrounded()));
+        connect(Application::instance(), SIGNAL(asleep()), this, SLOT(onAppAsleep()));
+        connect(Application::instance(), SIGNAL(awake()), this, SLOT(onAppAwake()));
     }
     connect(m_invoke, SIGNAL(invoked(const bb::system::InvokeRequest &)), this, SLOT(onInvoked(const bb::system::InvokeRequest &)));
     connect(m_invoke, SIGNAL(childCardDone(const bb::system::CardDoneMessage &)), this, SLOT(onChildCardDone(const bb::system::CardDoneMessage &)));
     connect(m_callVideo, SIGNAL(frameReady()), this, SLOT(onRemoteVideoFrameReady()));
     connect(m_callVideo, SIGNAL(localFrameReady()), this, SLOT(onLocalVideoFrameReady()));
 
+    acquireUiAliveLock();
     acquireUiForegroundLock();
     probeHealth();
     m_healthTimer->start();
@@ -366,10 +419,19 @@ void Backend::shutdown()
         return;
     }
     m_shuttingDown = true;
+    updateCallProximity();
+    updateCallScreenIdleMode();
     m_healthTimer->stop();
     m_threadsRefreshTimer->stop();
     m_threadsRebuildTimer->stop();
     m_globalSearchTimer->stop();
+    if (m_remoteVideoIdleTimer) {
+        m_remoteVideoIdleTimer->stop();
+    }
+    if (m_draftSaveTimer->isActive()) {
+        m_draftSaveTimer->stop();
+        flushDrafts();
+    }
     if (m_nativeReply) {
         m_nativeReply->abort();
         m_nativeReply = 0;
@@ -379,6 +441,7 @@ void Backend::shutdown()
         m_nativeCancelReply = 0;
     }
     releaseUiForegroundLock();
+    releaseUiAliveLock();
     dismissIncomingCallDialog();
     cancelVoiceRecord();
     stopLiveLocation();
@@ -442,6 +505,7 @@ void Backend::startDaemon()
     QStringList args;
     args << "-addr" << "127.0.0.1:18080" << "-data" << (QDir::homePath() + "/messenger-data");
     m_daemon->setProcessChannelMode(QProcess::MergedChannels);
+    invalidateDaemonAuthToken();
     m_daemon->start(m_daemonExePath, args);
 }
 
@@ -946,6 +1010,7 @@ QString Backend::callType() const { return m_callType; }
 bool Backend::callMuted() const { return m_callMuted; }
 bool Backend::callCameraEnabled() const { return m_callCameraEnabled; }
 bool Backend::callSpeaker() const { return m_callSpeaker; }
+bool Backend::callProximityNear() const { return m_callProximityNear; }
 bool Backend::callMinimized() const { return m_callMinimized; }
 bb::cascades::Image Backend::remoteVideoImage() const { return m_remoteVideoImage; }
 bool Backend::hasRemoteVideo() const { return m_hasRemoteVideo; }
@@ -1776,6 +1841,11 @@ void Backend::saveDraft(const QString &threadId, const QString &text)
         }
         m_drafts.insert(tid, text);
     }
+    m_draftSaveTimer->start();
+}
+
+void Backend::flushDrafts()
+{
     QVariantMap draftMap;
     for (QHash<QString, QString>::const_iterator it = m_drafts.constBegin(); it != m_drafts.constEnd(); ++it) {
         draftMap.insert(it.key(), it.value());
@@ -1783,7 +1853,9 @@ void Backend::saveDraft(const QString &threadId, const QString &text)
     QSettings settings("Nhatu3rn", "Messenger10");
     settings.setValue("ui/drafts", draftMap);
     settings.sync();
-    scheduleThreadsModelRebuild();
+    if (m_activeThreadId.isEmpty()) {
+        scheduleThreadsModelRebuild();
+    }
 }
 
 QString Backend::draftForThread(const QString &threadId) const
@@ -1956,6 +2028,7 @@ void Backend::onThreadActionFinished()
         return;
     }
     const bool refreshParts = reply->property("refresh_participants").toBool();
+    const QString successToast = reply->property("success_toast").toString();
     reply->deleteLater();
     QString err;
     QVariant v = parseJsonReply(reply, &err);
@@ -1964,6 +2037,9 @@ void Backend::onThreadActionFinished()
             emit toast(err);
         }
         return;
+    }
+    if (!successToast.isEmpty()) {
+        emit toast(successToast);
     }
     if (refreshParts && m_activeThreadIsGroup) {
         fetchActiveThreadParticipants();
@@ -1974,6 +2050,26 @@ void Backend::onThreadActionFinished()
 bool Backend::compressImages() const
 {
     return m_compressImages;
+}
+
+bool Backend::vibrateOnRing() const
+{
+    return m_vibrateOnRing;
+}
+
+void Backend::setVibrateOnRing(bool on)
+{
+    if (m_vibrateOnRing == on) {
+        return;
+    }
+    m_vibrateOnRing = on;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("call/vibrateOnRing", on);
+    settings.sync();
+    bb::platform::NotificationDefaultApplicationSettings notifSettings;
+    notifSettings.setVibrate(on ? bb::platform::NotificationPolicy::Allow : bb::platform::NotificationPolicy::Deny);
+    notifSettings.apply();
+    emit vibrateOnRingChanged();
 }
 
 void Backend::setCompressImages(bool on)
@@ -2081,6 +2177,19 @@ void Backend::setPinnedMessage(const QString &messageId, bool pin)
     connect(reply, SIGNAL(finished()), this, SLOT(onThreadActionFinished()));
 }
 
+void Backend::bumpMessage(const QString &messageId)
+{
+    const QString mid = messageId.trimmed();
+    if (m_activeThreadId.isEmpty() || mid.isEmpty() || !m_loggedIn || !m_activeThreadEncrypted) {
+        return;
+    }
+    QVariantMap body;
+    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/messages/" + mid + "/bump", body);
+    reply->setProperty("refresh_participants", false);
+    reply->setProperty("success_toast", trKey("toastBumped"));
+    connect(reply, SIGNAL(finished()), this, SLOT(onThreadActionFinished()));
+}
+
 void Backend::setThreadDisappearing(int ttlSeconds)
 {
     if (m_activeThreadId.isEmpty() || !m_loggedIn) {
@@ -2146,6 +2255,7 @@ void Backend::onCacheStatsFinished()
 
 void Backend::clearMediaCache()
 {
+    GifAnimator::clearCache();
     if (!m_daemonReady) {
         return;
     }
@@ -2281,6 +2391,11 @@ bb::cascades::DataModel *Backend::contactsModel() const
     return m_contactsModel;
 }
 
+int Backend::contactsCount() const
+{
+    return m_contactsModel ? m_contactsModel->size() : 0;
+}
+
 bool Backend::contactSearching() const
 {
     return m_contactSearching;
@@ -2398,6 +2513,9 @@ QVariant Backend::parseJsonReply(QNetworkReply *reply, QString *errorOut) const
     JsonDataAccess jda;
     QVariant parsed = jda.loadFromBuffer(data);
 
+    if (statusCode == 401) {
+        invalidateDaemonAuthToken();
+    }
     if (reply->error() != QNetworkReply::NoError || statusCode >= 400) {
         QString msg;
         if (parsed.type() == QVariant::Map) {
@@ -2422,15 +2540,17 @@ QVariant Backend::parseJsonReply(QNetworkReply *reply, QString *errorOut) const
 
 void Backend::probeHealth()
 {
-    if (m_shuttingDown) {
+    if (m_shuttingDown || m_healthInFlight) {
         return;
     }
+    m_healthInFlight = true;
     QNetworkReply *reply = getRequest("/health");
     connect(reply, SIGNAL(finished()), this, SLOT(onHealthFinished()));
 }
 
 void Backend::onHealthFinished()
 {
+    m_healthInFlight = false;
     QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
     if (!reply) {
         return;
@@ -2527,6 +2647,9 @@ void Backend::applyStatusMap(const QVariantMap &m)
         m_lastError.clear();
     }
 
+    if (m_loggedIn && m_connected && !m_outboxQueue.isEmpty() && !m_outboxFlushing) {
+        QTimer::singleShot(400, this, SLOT(flushOutboxQueue()));
+    }
     if (m.contains("active_call") && m.value("active_call").type() == QVariant::Map && m_callState.isEmpty()) {
         const QVariantMap c = m.value("active_call").toMap();
         const QString st = c.value("state").toString();
@@ -2998,6 +3121,7 @@ void Backend::onLogoutFinished()
 
     QString err;
     parseJsonReply(reply, &err);
+    GifAnimator::clearCache();
     m_loggedIn = false;
     m_connected = false;
     m_e2eeConnected = false;
@@ -3008,6 +3132,13 @@ void Backend::onLogoutFinished()
         m_pinBusy = false;
     }
     m_threadsRefreshing = false;
+    m_outboxQueue.clear();
+    m_outboxFlushing = false;
+    {
+        QSettings settings("Nhatu3rn", "Messenger10");
+        settings.remove("outbox/queue");
+        settings.sync();
+    }
     m_threadsRefreshPending = false;
     m_threadsRefreshTimer->stop();
     m_threadsRebuildTimer->stop();
@@ -3368,7 +3499,6 @@ void Backend::rebuildCommunityThreadsModel()
 
 void Backend::rebuildThreadsModel()
 {
-    m_threadsModel->clear();
     QString q = m_threadFilter.toLower();
     QHash<QString, QVariantMap> folderMeta;
     for (int i = 0; i < m_allThreads.size(); ++i) {
@@ -3553,7 +3683,25 @@ void Backend::rebuildThreadsModel()
     filtered.reserve(pinned.size() + normal.size());
     filtered.append(pinned);
     filtered.append(normal);
-    m_threadsModel->append(filtered);
+    if (filtered.isEmpty()) {
+        m_threadsModel->clear();
+    } else {
+        int oldSize = m_threadsModel->size();
+        int newSize = filtered.size();
+        int common = qMin(oldSize, newSize);
+        for (int i = 0; i < common; ++i) {
+            if (m_threadsModel->value(i).toMap() != filtered.at(i).toMap()) {
+                m_threadsModel->replace(i, filtered.at(i));
+            }
+        }
+        if (newSize > oldSize) {
+            m_threadsModel->append(filtered.mid(oldSize));
+        } else if (newSize < oldSize) {
+            for (int i = oldSize - 1; i >= newSize; --i) {
+                m_threadsModel->removeAt(i);
+            }
+        }
+    }
 
     if (reqCount != m_requestsCount) {
         m_requestsCount = reqCount;
@@ -4057,22 +4205,77 @@ void Backend::sendMessageWithMentions(const QString &text, const QVariantList &m
     if (trimmed.isEmpty() || m_activeThreadId.isEmpty()) {
         return;
     }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastSendMs > 0 && (nowMs - m_lastSendMs) < 600 &&
+        m_lastSendThreadId == m_activeThreadId &&
+        m_lastSendText == trimmed &&
+        m_lastSendReplyTo == m_replyToId) {
+        return;
+    }
+    const QString replyToId = m_replyToId;
+    const QString replyToSender = m_replyToSender;
+    const QString replyToText = m_replyToText;
+    m_lastSendThreadId = m_activeThreadId;
+    m_lastSendText = trimmed;
+    m_lastSendReplyTo = replyToId;
+    m_lastSendMs = nowMs;
     m_typingTimer->stop();
     m_typingActive = false;
     m_chatError.clear();
-    emit activeThreadChanged();
     QVariantMap body;
     body.insert("text", trimmed);
-    if (!m_replyToId.isEmpty()) {
-        body.insert("reply_to_id", m_replyToId);
+    if (!replyToId.isEmpty()) {
+        body.insert("reply_to_id", replyToId);
+        clearReplyTarget();
+    } else {
+        emit activeThreadChanged();
     }
     if (!mentions.isEmpty()) {
         body.insert("mentions", mentions);
     }
+    const QString pendingId = QString("pending_%1").arg(nowMs);
+    QVariantMap pendingMsg;
+    pendingMsg.insert("id", pendingId);
+    pendingMsg.insert("thread_id", m_activeThreadId.toLongLong());
+    pendingMsg.insert("sender_id", m_userId.toLongLong());
+    pendingMsg.insert("sender_name", m_userName);
+    pendingMsg.insert("kind", QString("text"));
+    pendingMsg.insert("text", trimmed);
+    if (!replyToId.isEmpty()) {
+        pendingMsg.insert("reply_to_id", replyToId);
+        pendingMsg.insert("reply_to_sender", replyToSender);
+        pendingMsg.insert("reply_to_text", replyToText);
+    }
+    pendingMsg.insert("is_self", true);
+    pendingMsg.insert("timestamp_ms", nowMs);
+    appendOrPrependMessage(pendingMsg, true);
+    emit messageSent();
+
+    if (!m_connected) {
+        QVariantMap item;
+        item.insert("id", pendingId);
+        item.insert("thread_id", m_activeThreadId);
+        item.insert("text", trimmed);
+        if (!replyToId.isEmpty()) {
+            item.insert("reply_to_id", replyToId);
+        }
+        if (!mentions.isEmpty()) {
+            item.insert("mentions", mentions);
+        }
+        item.insert("timestamp_ms", nowMs);
+        m_outboxQueue.append(item);
+        QSettings settings("Nhatu3rn", "Messenger10");
+        settings.setValue("outbox/queue", m_outboxQueue);
+        settings.sync();
+        emit toast(trKey("queuedOffline"));
+        return;
+    }
+
     QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/send", body);
     reply->setProperty("send_thread_id", m_activeThreadId);
     reply->setProperty("send_text", trimmed);
-    reply->setProperty("send_reply_to", m_replyToId);
+    reply->setProperty("send_reply_to", replyToId);
+    reply->setProperty("send_pending_id", pendingId);
     connect(reply, SIGNAL(finished()), this, SLOT(onSendFinished()));
 }
 
@@ -4246,6 +4449,37 @@ void Backend::onSendFinished()
 
     QString err;
     QVariant v = parseJsonReply(reply, &err);
+    const QString outboxId = reply->property("send_outbox_id").toString();
+    const QString pendingId = reply->property("send_pending_id").toString();
+    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (!outboxId.isEmpty()) {
+        m_outboxFlushing = false;
+        const bool transientFail = (!v.isValid() || v.type() != QVariant::Map) && (httpStatus == 0 || httpStatus >= 500 || !m_connected);
+        if (transientFail) {
+            return;
+        }
+        for (int i = m_outboxQueue.size() - 1; i >= 0; --i) {
+            if (m_outboxQueue.at(i).toMap().value("id").toString() == outboxId) {
+                m_outboxQueue.removeAt(i);
+            }
+        }
+        QSettings settings("Nhatu3rn", "Messenger10");
+        settings.setValue("outbox/queue", m_outboxQueue);
+        settings.sync();
+        if (!m_outboxQueue.isEmpty() && m_connected) {
+            QTimer::singleShot(250, this, SLOT(flushOutboxQueue()));
+        }
+    }
+    bool removedPending = false;
+    if (!pendingId.isEmpty()) {
+        for (int i = m_rawMessages.size() - 1; i >= 0; --i) {
+            if (m_rawMessages.at(i).value("id").toString() == pendingId) {
+                m_rawMessages.removeAt(i);
+                removedPending = true;
+            }
+        }
+        m_messageIds.remove(pendingId);
+    }
     if (!v.isValid() || v.type() != QVariant::Map) {
         if (!err.isEmpty()) {
             qWarning() << "[send] failed:" << err;
@@ -4270,7 +4504,11 @@ void Backend::onSendFinished()
             failedMsg.insert("timestamp_ms", nowMs);
             clearReplyTarget();
             appendOrPrependMessage(failedMsg, true);
-            emit messageSent();
+            if (pendingId.isEmpty()) {
+                emit messageSent();
+            }
+        } else if (removedPending) {
+            rebuildMessagesModel();
         }
         m_chatError = trKey("toastSendFailed");
         emit activeThreadChanged();
@@ -4279,13 +4517,19 @@ void Backend::onSendFinished()
     }
     clearReplyTarget();
     QVariantMap sentMsg = v.toMap();
-    appendOrPrependMessage(sentMsg, true);
+    if (!insertOrUpdateRawMessage(sentMsg) && removedPending) {
+        rebuildMessagesModel();
+    } else {
+        rebuildMessagesModel();
+    }
     if (m_hub && !m_activeThreadId.isEmpty()) {
         const QString preview = sentMsg.value("text").toString().trimmed();
         const qint64 ts = sentMsg.value("timestamp_ms").toLongLong();
         m_hub->noteOutgoing(m_activeThreadId, preview.isEmpty() ? QString("Sent a message") : preview, ts);
     }
-    emit messageSent();
+    if (pendingId.isEmpty()) {
+        emit messageSent();
+    }
 }
 
 void Backend::sendMedia(const QString &filePath)
@@ -4779,6 +5023,7 @@ void Backend::onContactsFinished()
     }
     m_contactsModel->clear();
     m_contactsModel->append(rows);
+    emit contactsChanged();
 }
 
 void Backend::votePoll(const QString &pollId, const QVariantList &selectedOptionIds)
@@ -4962,17 +5207,25 @@ void Backend::onEventsFinished()
 
     QVariantMap payload = v.toMap();
     qulonglong seq = payload.value("seq").toULongLong();
-    if (seq > m_sinceSeq) {
+    bool needRefreshThreads = false;
+    bool needReloadActiveThread = false;
+    if (seq < m_sinceSeq) {
+        m_sinceSeq = seq;
+        needRefreshThreads = true;
+        needReloadActiveThread = true;
+    } else if (seq > m_sinceSeq) {
         m_sinceSeq = seq;
     }
 
     bool threadsDirty = false;
-    bool needRefreshThreads = false;
     QVariantList evts = payload.value("events").toList();
     for (int i = 0; i < evts.size(); ++i) {
         QVariantMap ev = evts.at(i).toMap();
         QString type = ev.value("type").toString();
-        if (type == "status" && ev.contains("status")) {
+        if (type == "resync") {
+            needRefreshThreads = true;
+            needReloadActiveThread = true;
+        } else if (type == "status" && ev.contains("status")) {
             applyStatusMap(ev.value("status").toMap());
         } else if (type == "thread_update" && ev.contains("thread")) {
             upsertThreadMap(ev.value("thread").toMap(), true);
@@ -5023,7 +5276,9 @@ void Backend::onEventsFinished()
             if (shouldNotify) {
                 postMessageNotification(tid, msg);
             }
-            needRefreshThreads = true;
+            if (findThreadById(tid).isEmpty()) {
+                needRefreshThreads = true;
+            }
         } else if (type == "typing" && ev.contains("typing")) {
             QVariantMap tp = ev.value("typing").toMap();
             QString tid = QString::number(tp.value("thread_id").toLongLong());
@@ -5051,9 +5306,12 @@ void Backend::onEventsFinished()
             QVariantMap c = ev.value("call").toMap();
             QString st = c.value("state").toString();
             if (st == "ringing" || st == "calling" || st == "ringing_out") {
+                const bool isNewCall = m_callState.isEmpty();
                 m_callDurationTimer->stop();
                 m_callSeconds = 0;
-                m_callMinimized = false;
+                if (isNewCall) {
+                    m_callMinimized = false;
+                }
                 m_callState = st;
                 m_callCallerName = c.value("caller_name").toString();
                 if (m_callCallerName.isEmpty()) {
@@ -5074,17 +5332,27 @@ void Backend::onEventsFinished()
                     m_callType = "voice";
                 }
                 emit callChanged();
+                updateCallProximity();
+                updateCallScreenIdleMode();
                 if (st == "ringing") {
-                    if (m_appFullscreen) {
-                        m_callAudio->startTone(true);
-                    } else if (!headlessActive) {
+                    m_callAudio->startTone(true);
+                    if (m_appAsleep || (!m_appFullscreen && !headlessActive)) {
                         showIncomingCallDialog(m_callCallerName, m_callType);
                     }
                 } else {
                     m_callAudio->startTone(false);
                 }
+                if (m_callType == "video" && m_callCameraEnabled && m_appFullscreen && m_callVideo && !m_callVideo->isRunning()) {
+                    m_callVideo->startPreview();
+                }
             } else if (st == "connected") {
-                dismissIncomingCallDialog();
+                if (!m_inLockCallDialog) {
+                    dismissIncomingCallDialog();
+                } else {
+                    const QString key = QLatin1String("incoming_call");
+                    bb::platform::Notification::clearEffects(key);
+                    bb::platform::Notification::deleteFromInbox(key);
+                }
                 bool callUpgraded = false;
                 if (c.value("call_type").toString() == "video" && m_callType != "video") {
                     m_callType = "video";
@@ -5095,6 +5363,8 @@ void Backend::onEventsFinished()
                     m_callSeconds = 0;
                     m_callDurationTimer->start();
                     emit callChanged();
+                    updateCallProximity();
+                    updateCallScreenIdleMode();
                     if (!m_callAudio->isCallAudioRunning()) {
                         m_callAudio->startPlayback("127.0.0.1", 18080);
                     }
@@ -5103,6 +5373,8 @@ void Backend::onEventsFinished()
                     }
                 } else if (callUpgraded) {
                     emit callChanged();
+                    updateCallProximity();
+                    updateCallScreenIdleMode();
                     if (!m_callVideo->isRunning()) {
                         m_callVideo->startVideo("127.0.0.1", 18080);
                     }
@@ -5128,6 +5400,8 @@ void Backend::onEventsFinished()
                 m_callCallerName.clear();
                 m_callCallerAvatarUrl.clear();
                 m_callType.clear();
+                updateCallProximity();
+                updateCallScreenIdleMode();
                 emit callChanged();
             }
         } else if (type == "update" && ev.contains("update")) {
@@ -5160,6 +5434,10 @@ void Backend::onEventsFinished()
     }
     if (needRefreshThreads) {
         refreshThreads();
+    }
+    if (needReloadActiveThread && !m_activeThreadId.isEmpty()) {
+        QNetworkReply *msgReply = getRequest("/threads/" + m_activeThreadId + "/messages");
+        connect(msgReply, SIGNAL(finished()), this, SLOT(onMessagesFinished()));
     }
 
     QTimer::singleShot(50, this, SLOT(pollEvents()));
@@ -5540,6 +5818,23 @@ void Backend::rebuildMessagesModel()
             }
         }
         return;
+    }
+
+    // Incremental prepend fast path when new message(s) arrived at index 0.
+    if (oldSize > 0 && newSize > oldSize && !oldFirstId.isEmpty()) {
+        int delta = newSize - oldSize;
+        if (delta <= 10 && rows.at(delta).toMap().value("id").toString() == oldFirstId) {
+            for (int k = delta - 1; k >= 0; --k) {
+                m_messagesModel->insert(0, rows.at(k));
+            }
+            int refreshEnd = qMin(newSize, delta + 3);
+            for (int i = delta; i < refreshEnd; ++i) {
+                if (m_messagesModel->value(i).toMap() != rows.at(i).toMap()) {
+                    m_messagesModel->replace(i, rows.at(i));
+                }
+            }
+            return;
+        }
     }
 
     m_messagesModel->clear();
@@ -6426,6 +6721,37 @@ void Backend::releaseUiForegroundLock()
     }
 }
 
+void Backend::acquireUiAliveLock()
+{
+    if (m_uiAliveLockFd >= 0) {
+        return;
+    }
+    const QByteArray path = (QDir::homePath() + "/ui_alive.lock").toLocal8Bit();
+    int fd = ::open(path.constData(), O_RDWR | O_CREAT, 0600);
+    if (fd < 0) {
+        return;
+    }
+    struct flock fl;
+    std::memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    if (::fcntl(fd, F_SETLK, &fl) == -1) {
+        ::close(fd);
+        return;
+    }
+    m_uiAliveLockFd = fd;
+}
+
+void Backend::releaseUiAliveLock()
+{
+    if (m_uiAliveLockFd >= 0) {
+        ::close(m_uiAliveLockFd);
+        m_uiAliveLockFd = -1;
+    }
+}
+
 bool Backend::isHeadlessRunning() const
 {
     const QByteArray path = (QDir::homePath() + "/headless.lock").toLocal8Bit();
@@ -6483,6 +6809,14 @@ void Backend::onHeadlessInvokeFinished()
 void Backend::onAppFullscreen()
 {
     m_appFullscreen = true;
+    if (m_appLockEnabled && !m_appLocked && m_backgroundedAtMs > 0) {
+        const qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - m_backgroundedAtMs;
+        if (elapsedMs >= static_cast<qint64>(m_appLockAutoSeconds) * 1000LL) {
+            m_appLocked = true;
+            emit appLockChanged();
+        }
+    }
+    m_backgroundedAtMs = 0;
     acquireUiForegroundLock();
     dismissIncomingCallDialog();
     if (!m_daemonReady && !isHeadlessRunning()) {
@@ -6495,6 +6829,8 @@ void Backend::onAppFullscreen()
     if (m_callState == "ringing" && m_callAudio) {
         m_callAudio->startTone(true);
     }
+    updateCallProximity();
+    updateCallScreenIdleMode();
     if (!m_activeThreadId.isEmpty()) {
         clearThreadNotification(m_activeThreadId);
     }
@@ -6503,10 +6839,223 @@ void Backend::onAppFullscreen()
 void Backend::onAppBackgrounded()
 {
     m_appFullscreen = false;
+    m_backgroundedAtMs = QDateTime::currentMSecsSinceEpoch();
+    GifAnimator::clearCache();
     releaseUiForegroundLock();
-    if (m_callState == "ringing" && m_callAudio) {
-        m_callAudio->stopPlayback();
+    updateCallProximity();
+    updateCallScreenIdleMode();
+}
+
+void Backend::onAppAsleep()
+{
+    m_appAsleep = true;
+}
+
+void Backend::onAppAwake()
+{
+    m_appAsleep = false;
+    updateCallScreenIdleMode();
+}
+
+void Backend::updateCallScreenIdleMode()
+{
+    if (!Application::instance()) {
+        return;
     }
+    Window *win = Application::instance()->mainWindow();
+    if (!win) {
+        return;
+    }
+    const bool keepAwake = !m_shuttingDown && (
+        m_callState == "ringing" ||
+        m_callState == "calling" ||
+        m_callState == "ringing_out" ||
+        (m_callState == "connected" && m_callType == "video"));
+    win->setScreenIdleMode(keepAwake ? ScreenIdleMode::KeepAwake : ScreenIdleMode::Normal);
+}
+
+static QString hashLocalPin(const QString &pin)
+{
+    return QString::fromLatin1(
+        QCryptographicHash::hash((QString("mx-pin-v1:") + pin).toUtf8(), QCryptographicHash::Sha1).toHex());
+}
+
+bool Backend::appLockEnabled() const { return m_appLockEnabled; }
+bool Backend::appLocked() const { return m_appLocked; }
+int Backend::appLockAutoSeconds() const { return m_appLockAutoSeconds; }
+
+void Backend::setAppLockAutoSeconds(int seconds)
+{
+    if (seconds < 0) {
+        seconds = 0;
+    }
+    if (m_appLockAutoSeconds == seconds) {
+        return;
+    }
+    m_appLockAutoSeconds = seconds;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("security/autoLockSec", m_appLockAutoSeconds);
+    settings.sync();
+    emit appLockChanged();
+}
+
+bool Backend::setAppLockPin(const QString &pin)
+{
+    const QString clean = pin.trimmed();
+    bool digitsOnly = true;
+    for (int i = 0; i < clean.length(); ++i) {
+        const ushort ch = clean.at(i).unicode();
+        if (ch < '0' || ch > '9') {
+            digitsOnly = false;
+            break;
+        }
+    }
+    if (clean.length() != 6 || !digitsOnly) {
+        emit toast(trKey("pinTooShort"));
+        return false;
+    }
+    m_appLockPinHash = hashLocalPin(clean);
+    m_appLockEnabled = true;
+    m_appLocked = false;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.setValue("security/pinHash", m_appLockPinHash);
+    settings.sync();
+    emit appLockChanged();
+    emit toast(trKey("pinSaved"));
+    return true;
+}
+
+bool Backend::disableAppLock(const QString &currentPin)
+{
+    if (!m_appLockEnabled) {
+        return true;
+    }
+    if (hashLocalPin(currentPin.trimmed()) != m_appLockPinHash) {
+        emit toast(trKey("wrongPin"));
+        return false;
+    }
+    m_appLockPinHash.clear();
+    m_appLockEnabled = false;
+    m_appLocked = false;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.remove("security/pinHash");
+    settings.sync();
+    emit appLockChanged();
+    emit toast(trKey("pinDisabled"));
+    return true;
+}
+
+bool Backend::unlockApp(const QString &pin)
+{
+    if (!m_appLocked) {
+        return true;
+    }
+    if (hashLocalPin(pin.trimmed()) != m_appLockPinHash) {
+        emit toast(trKey("wrongPin"));
+        return false;
+    }
+    m_appLocked = false;
+    m_backgroundedAtMs = 0;
+    emit appLockChanged();
+    return true;
+}
+
+void Backend::lockAppNow()
+{
+    if (!m_appLockEnabled || m_appLocked) {
+        return;
+    }
+    m_appLocked = true;
+    emit appLockChanged();
+}
+
+void Backend::flushOutboxQueue()
+{
+    if (!m_loggedIn || !m_connected || m_outboxFlushing || m_outboxQueue.isEmpty()) {
+        return;
+    }
+    const QVariantMap item = m_outboxQueue.first().toMap();
+    const QString tid = item.value("thread_id").toString();
+    const QString text = item.value("text").toString();
+    const QString outboxId = item.value("id").toString();
+    const QString replyTo = item.value("reply_to_id").toString();
+    const QVariantList mentions = item.value("mentions").toList();
+    if (tid.isEmpty() || text.isEmpty()) {
+        m_outboxQueue.removeFirst();
+        QSettings settings("Nhatu3rn", "Messenger10");
+        settings.setValue("outbox/queue", m_outboxQueue);
+        settings.sync();
+        if (!m_outboxQueue.isEmpty()) {
+            QTimer::singleShot(100, this, SLOT(flushOutboxQueue()));
+        }
+        return;
+    }
+    QVariantMap body;
+    body.insert("text", text);
+    if (!replyTo.isEmpty()) {
+        body.insert("reply_to_id", replyTo);
+    }
+    if (!mentions.isEmpty()) {
+        body.insert("mentions", mentions);
+    }
+    m_outboxFlushing = true;
+    QNetworkReply *reply = postJson("/threads/" + tid + "/send", body);
+    reply->setProperty("send_thread_id", tid);
+    reply->setProperty("send_text", text);
+    reply->setProperty("send_reply_to", replyTo);
+    reply->setProperty("send_pending_id", outboxId);
+    reply->setProperty("send_outbox_id", outboxId);
+    connect(reply, SIGNAL(finished()), this, SLOT(onSendFinished()));
+}
+
+void Backend::exportActiveThread()
+{
+    if (m_activeThreadId.isEmpty() || m_rawMessages.isEmpty()) {
+        emit toast(trKey("exportChatEmpty"));
+        return;
+    }
+    const QString docDir = "/accounts/1000/shared/documents";
+    QDir().mkpath(docDir);
+    QString safeName = m_activeThreadName.trimmed();
+    for (int i = 0; i < safeName.size(); ++i) {
+        const QChar ch = safeName.at(i);
+        if (!ch.isLetterOrNumber() && ch != '_' && ch != '-') {
+            safeName[i] = '_';
+        }
+    }
+    if (safeName.isEmpty()) {
+        safeName = m_activeThreadId;
+    }
+    const QString fileName = QString("MessengerX_%1_%2.txt")
+        .arg(safeName.left(32))
+        .arg(QDateTime::currentDateTime().toString("yyyyMMdd-HHmm"));
+    QFile f(docDir + "/" + fileName);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        emit toast(f.errorString());
+        return;
+    }
+    for (int i = m_rawMessages.size() - 1; i >= 0; --i) {
+        const QVariantMap msg = m_rawMessages.at(i);
+        const QString ts = QDateTime::fromMSecsSinceEpoch(msg.value("timestamp_ms").toLongLong()).toString("yyyy-MM-dd HH:mm");
+        const QString sender = msg.value("is_self").toBool()
+            ? (m_userName.isEmpty() ? QString("Me") : m_userName)
+            : msg.value("sender_name").toString();
+        QString body = msg.value("text").toString().trimmed();
+        if (body.isEmpty()) {
+            if (!msg.value("file_name").toString().isEmpty()) {
+                body = "[" + msg.value("file_name").toString() + "]";
+            } else if (!msg.value("image_url").toString().isEmpty()) {
+                body = "[Image]";
+            } else if (!msg.value("link_url").toString().isEmpty()) {
+                body = msg.value("link_url").toString();
+            }
+        }
+        const QByteArray line = QString("[%1] %2: %3\n").arg(ts, sender, body).toUtf8();
+        f.write(line);
+    }
+    f.flush();
+    f.close();
+    emit toast(trKey("exportChatSaved") + ": " + fileName);
 }
 
 void Backend::tryOpenPendingThread()
@@ -6570,6 +7119,10 @@ void Backend::onInvoked(const bb::system::InvokeRequest &req)
     if (action == "bb.action.OPEN" || action == "bb.action.VIEW") {
         const QString tid = extractThreadIdFromInvoke(req);
         if (tid == QLatin1String("call_open")) {
+            dismissIncomingCallDialog();
+            if (m_callMinimized) {
+                setCallMinimized(false);
+            }
             return;
         }
         if (tid == QLatin1String("call_accept")) {

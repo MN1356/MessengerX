@@ -275,7 +275,7 @@ func (m *Manager) applyLinkPreview(targets []linkPreviewTarget, data *linkPrevie
 	}
 	m.mu.Unlock()
 	if anyChanged {
-		go m.persistCacheSnapshot()
+		m.schedulePersistCacheSnapshot()
 	}
 }
 

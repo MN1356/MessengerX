@@ -43,12 +43,15 @@ private Q_SLOTS:
     void onIncomingCallDialogFinished(bb::platform::NotificationResult::Type result);
     void onNetworkChanged();
     void sendNetworkReconnect();
+    void onRingVibrateTick();
 
 private:
     void startDaemon();
     bool isUiForeground() const;
+    bool isUiAlive() const;
     void postMessageNotification(const QString &threadId, const QVariantMap &msg);
     void showIncomingCallDialog(const QString &callerName, const QString &callType);
+    void showActiveLockCallDialog(const QString &callerName);
     void dismissIncomingCallDialog();
     QVariant parseJsonReply(QNetworkReply *reply, QString *errorOut) const;
     QNetworkReply *getRequest(const QString &path);
@@ -60,6 +63,7 @@ private:
     QTimer *m_healthTimer;
     QTimer *m_restartTimer;
     QTimer *m_netReconnectTimer;
+    QTimer *m_ringVibrateTimer;
     QNetworkReply *m_eventsReply;
     HubIntegration *m_hub;
     bb::system::InvokeManager *m_invoke;
@@ -72,10 +76,15 @@ private:
     bool m_polling;
     bool m_primed;
     bool m_ringing;
+    bool m_inLockCallDialog;
+    bool m_healthInFlight;
+    int m_restartBackoffMs;
     qulonglong m_sinceSeq;
     QString m_baseUrl;
     QString m_daemonExePath;
     QString m_ringingConference;
+    QString m_ringingCallerName;
+    QString m_ringingCallType;
     QMap<QString, QString> m_threadNames;
 };
 

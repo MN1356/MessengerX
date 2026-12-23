@@ -20,6 +20,7 @@ scripts/build-*.sh
 .codex/
 AGENTS.md
 CLAUDE.md
+SESSION_HANDOFF.md
 
 # Secrets, BB10 signing keys & session data
 .env

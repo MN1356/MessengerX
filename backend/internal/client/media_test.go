@@ -1014,7 +1014,7 @@ func TestIngestCommunityFolderAndSubThreads(t *testing.T) {
 	mgr.ingestTableLocked(&table.LSTable{
 		LSUpdateThreadNullState: []*table.LSUpdateThreadNullState{{
 			ThreadKey:                1270509408171622,
-			ThreadPictureUrl:         "https://example.com/community-avatar.jpg",
+			ThreadPictureUrl:         "https://scontent.example.com/v/t1.30497-1/community-avatar.jpg",
 			ThreadPictureUrlFallback: "/messaging/lightspeed/media_fallback/?entity_id=1270509408171622",
 		}},
 	}, false)
@@ -1022,7 +1022,7 @@ func TestIngestCommunityFolderAndSubThreads(t *testing.T) {
 	if nsThread == nil || nsThread.ThreadType != int64(table.COMMUNITY_FOLDER) {
 		t.Fatalf("expected COMMUNITY_FOLDER thread from LSUpdateThreadNullState, got %+v", nsThread)
 	}
-	if got := mgr.threadAvatarURL[1270509408171622]; got != "https://example.com/community-avatar.jpg" {
+	if got := mgr.threadAvatarURL[1270509408171622]; got != "https://scontent.example.com/v/t1.30497-1/community-avatar.jpg" {
 		t.Fatalf("expected threadAvatarURL recorded, got %q", got)
 	}
 
@@ -1066,6 +1066,25 @@ func TestIngestCommunityFolderAndSubThreads(t *testing.T) {
 	}
 	if got := mgr.threadAvatarURL[2019546202122951]; got != "https://example.com/te-real.jpg" {
 		t.Fatalf("expected threadAvatarURL updated from LSPopulateCommunityFolderData, got %q", got)
+	}
+
+	// Ensure a broadcast channel (type 152) with an existing real avatar is NOT clobbered by grp_mock on empty ThreadPictureUrl update.
+	mgr.threads[9146291798827537] = &Thread{
+		ID:         9146291798827537,
+		Name:       "Broadcast Channel",
+		ThreadType: 152,
+		AvatarPath: "/tmp/real_channel_avatar.png",
+	}
+	mgr.threadCustomPic[9146291798827537] = true
+	mgr.ingestTableLocked(&table.LSTable{
+		LSUpdateOrInsertThread: []*table.LSUpdateOrInsertThread{{
+			ThreadKey:  9146291798827537,
+			ThreadName: "Broadcast Channel",
+			ThreadType: table.ThreadType(152),
+		}},
+	}, false)
+	if !mgr.threadCustomPic[9146291798827537] || mgr.threads[9146291798827537].AvatarPath != "/tmp/real_channel_avatar.png" {
+		t.Fatalf("expected broadcast channel real avatar preserved, got custom=%v avatar=%q", mgr.threadCustomPic[9146291798827537], mgr.threads[9146291798827537].AvatarPath)
 	}
 }
 

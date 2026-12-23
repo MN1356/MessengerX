@@ -33,6 +33,10 @@ type CallEvent struct {
 	Turn           *RTCTurnInfo `json:"turn,omitempty"`
 }
 
+func newRTCSessionID() string {
+	return fmt.Sprintf("%d", time.Now().UnixNano()%9000000000+1000000000)
+}
+
 func (m *Manager) connectRPSignaling() {
 	m.rtcMu.Lock()
 	defer m.rtcMu.Unlock()
@@ -48,7 +52,7 @@ func (m *Manager) connectRPSignaling() {
 	origin := cli.GetEndpoint("base_url")
 	dialOpts := *cli.GetHTTP().GetWebsocketDialer()
 	ctx, cancel := context.WithCancel(context.Background())
-	sessionID := fmt.Sprintf("%d", time.Now().UnixNano()%9000000000+1000000000)
+	sessionID := newRTCSessionID()
 
 	var sock *dgw.Socket
 	sock = dgw.NewSocket(dgw.SocketOptions{
@@ -73,6 +77,9 @@ func (m *Manager) connectRPSignaling() {
 			m.mu.Lock()
 			if m.rtcSock == s {
 				m.rtcStream = stream
+				if m.activeCall == nil {
+					m.rtcSessionID = newRTCSessionID()
+				}
 			}
 			m.mu.Unlock()
 			m.logger.Info().Msg("RP signaling stream established")
@@ -103,11 +110,21 @@ func (m *Manager) runRPSignalingLoop(ctx context.Context, sock *dgw.Socket) {
 	for {
 		start := time.Now()
 		err := sock.Connect(ctx)
+		var staleCall *activeCallState
 		m.mu.Lock()
 		if m.rtcSock == sock {
 			m.rtcStream = nil
+			if m.activeCall != nil {
+				st := m.activeCall.info.State
+				if st == "calling" || st == "ringing" || st == "ringing_out" {
+					staleCall = m.activeCall
+				}
+			}
 		}
 		m.mu.Unlock()
+		if staleCall != nil {
+			m.endActiveCall(staleCall, "signaling_disconnected", false)
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -200,6 +217,10 @@ func (m *Manager) nextRTCOutgoingSeq() (stream *dgw.PersistentStream, sessionID 
 	return stream, sessionID, seq
 }
 
+func isParticipantEnded(st int32) bool {
+	return (st >= 1 && st <= 5) || st >= 10
+}
+
 func (m *Manager) handleRPConferenceStateRequest(msg *RTCMessage) {
 	stream, sessionID, seq := m.nextRTCOutgoingSeq()
 	if stream != nil {
@@ -208,6 +229,7 @@ func (m *Manager) handleRPConferenceStateRequest(msg *RTCMessage) {
 	}
 
 	var activeConf, direction, callerID, prevState, nextState string
+	var dropCall *activeCallState
 	m.mu.Lock()
 	active := m.activeCall
 	if active != nil {
@@ -215,14 +237,26 @@ func (m *Manager) handleRPConferenceStateRequest(msg *RTCMessage) {
 		direction = active.info.Direction
 		callerID = active.info.CallerID
 		prevState = active.info.State
-		if len(msg.ParticipantStates) > 0 && active.info.Direction == "outgoing" && active.info.ConferenceName == msg.Header.ConferenceName {
-			if st, ok := msg.ParticipantStates[active.info.CallerID]; ok {
-				if st >= 8 && active.info.State != "connected" {
+		if len(msg.ParticipantStates) > 0 && active.info.ConferenceName == msg.Header.ConferenceName {
+			selfKey := ""
+			if m.userID > 0 {
+				selfKey = strconv.FormatInt(m.userID, 10)
+			}
+			peerSt, hasPeer := msg.ParticipantStates[active.info.CallerID]
+			selfSt, hasSelf := msg.ParticipantStates[selfKey]
+			// On incoming calls before connected, self is not yet in the conference so selfSt can be 1..5.
+			peerEnded := hasPeer && isParticipantEnded(peerSt)
+			selfEnded := hasSelf && active.info.State == "connected" && isParticipantEnded(selfSt)
+			if peerEnded || selfEnded {
+				dropCall = active
+				nextState = "ended"
+			} else if active.info.Direction == "outgoing" && hasPeer {
+				if (peerSt == 8 || peerSt == 9) && active.info.State != "connected" {
 					nextState = "connected"
 					if active.connectedAt.IsZero() {
 						active.connectedAt = time.Now()
 					}
-				} else if (st == 6 || st == 7) && active.info.State == "calling" {
+				} else if (peerSt == 6 || peerSt == 7) && active.info.State == "calling" {
 					nextState = "ringing_out"
 				}
 				if nextState != "" {
@@ -234,6 +268,9 @@ func (m *Manager) handleRPConferenceStateRequest(msg *RTCMessage) {
 		}
 	}
 	m.mu.Unlock()
+	if dropCall != nil {
+		m.endActiveCall(dropCall, "peer_disconnected", false)
+	}
 
 	m.logger.Info().
 		Str("conference", msg.Header.ConferenceName).
@@ -401,9 +438,19 @@ func (m *Manager) handleRPDataMessageRequest(msg *RTCMessage) {
 		m.mu.RLock()
 		var e2ee *callE2EESession
 		var sframe *sframeKeyRing
+		var selfEp string
+		var confName string
+		var srvInfo string
 		if m.activeCall != nil {
 			e2ee = m.activeCall.e2ee
 			sframe = m.activeCall.sframe
+			selfEp = m.activeCall.selfEndpointID
+			confName = m.activeCall.info.ConferenceName
+			srvInfo = m.activeCall.info.ServerInfoData
+		}
+		selfUserID := ""
+		if m.userID > 0 {
+			selfUserID = strconv.FormatInt(m.userID, 10)
 		}
 		m.mu.RUnlock()
 		if e2ee != nil {
@@ -437,6 +484,23 @@ func (m *Manager) handleRPDataMessageRequest(msg *RTCMessage) {
 							m.pushEventLocked(Event{Type: "call", Call: &evCopy})
 						}
 						m.mu.Unlock()
+						if sender != "" && selfEp != "" && selfUserID != "" {
+							recipientID := strings.SplitN(sender, ":", 2)[0]
+							if recipientID != "" && recipientID != selfUserID {
+								if ackData, ackErr := e2ee.EncryptE2eeAck(context.Background(), selfEp, sender); ackErr == nil {
+									if srvInfo == "" {
+										srvInfo = msg.Header.ServerInfoData
+									}
+									ackStream, ackSess, ackSeq := m.nextRTCOutgoingSeq()
+									if ackStream != nil {
+										ackPkt := EncodeE2eeKeyDataMessage(confName, srvInfo, nextRTCTxID(), ackSess, selfUserID, recipientID, ackSeq, ackData)
+										go m.sendRPSignalingPayload(ackStream, ackPkt, "DataMessageRequest(E2eeKey ack)")
+									}
+								} else {
+									m.logger.Warn().Err(ackErr).Str("sender", sender).Msg("RP signaling: encrypt E2eeKey ack failed")
+								}
+							}
+						}
 					}
 				}
 			}
@@ -538,7 +602,18 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 		E2eeRequired:   msg.Ring.E2eeRequired,
 		Turn:           msg.Ring.Turn,
 	}
+	var oldPC interface{ Close() error }
+	if m.activeCall != nil && m.activeCall.info.ConferenceName == confName && confName != "" {
+		m.mu.Unlock()
+		m.logger.Info().Str("conference", confName).Msg("RP signaling: ignoring duplicate RingRequest for active call")
+		if stream != nil {
+			ack := EncodeRingResponse(msg.Header, sessionID, selfUserID)
+			go m.sendRPSignalingPayload(stream, ack, "RingResponse")
+		}
+		return
+	}
 	if m.activeCall != nil {
+		oldPC = m.activeCall.pc
 		m.activeCall.closeDone()
 	}
 	p2p.rememberRelay(msg.Ring.Turn)
@@ -552,6 +627,9 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 		Call: &callEvt,
 	})
 	m.mu.Unlock()
+	if oldPC != nil {
+		_ = oldPC.Close()
+	}
 
 	if callerName == "" && callerID > 0 && cli != nil {
 		go func(id int64, conference string) {

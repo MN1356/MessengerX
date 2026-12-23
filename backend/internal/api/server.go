@@ -85,6 +85,7 @@ type Service interface {
 	SetNickname(ctx context.Context, threadID, contactID int64, nickname string) error
 	SetQuickEmoji(ctx context.Context, threadID int64, emoji string) error
 	SetPinnedMessage(ctx context.Context, threadID int64, messageID string, pinned bool) error
+	BumpMessage(ctx context.Context, threadID int64, messageID string) error
 	SetDisappearing(ctx context.Context, threadID int64, ttlSeconds int64) error
 	MarkUnread(ctx context.Context, threadID int64) error
 	RestrictThread(ctx context.Context, threadID int64, restrict bool) error
@@ -152,6 +153,7 @@ func NewHandlerWithToken(svc Service, authToken string) http.Handler {
 	mux.HandleFunc("POST /threads/{id}/nickname", h.setNickname)
 	mux.HandleFunc("POST /threads/{id}/emoji", h.setQuickEmoji)
 	mux.HandleFunc("POST /threads/{id}/pin", h.setPinnedMessage)
+	mux.HandleFunc("POST /threads/{id}/messages/{msgId}/bump", h.bumpMessage)
 	mux.HandleFunc("POST /threads/{id}/disappearing", h.setDisappearing)
 	mux.HandleFunc("POST /threads/{id}/unread", h.markUnread)
 	mux.HandleFunc("POST /threads/{id}/restrict", h.restrictThread)
@@ -882,7 +884,10 @@ func (h *handler) removeParticipant(w http.ResponseWriter, r *http.Request) {
 		ContactID json.RawMessage `json:"contact_id"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req)
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
 	}
 	var contactID int64
 	if raw := strings.TrimSpace(strings.Trim(string(req.ContactID), `"`)); raw != "" && raw != "null" {
@@ -1106,6 +1111,24 @@ func (h *handler) setPinnedMessage(w http.ResponseWriter, r *http.Request) {
 		pinned = *req.Pinned
 	}
 	if err := h.svc.SetPinnedMessage(r.Context(), threadID, req.MessageID, pinned); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *handler) bumpMessage(w http.ResponseWriter, r *http.Request) {
+	threadID, err := parseThreadID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	msgID := strings.TrimSpace(r.PathValue("msgId"))
+	if msgID == "" {
+		writeErr(w, http.StatusBadRequest, "message_id is required")
+		return
+	}
+	if err := h.svc.BumpMessage(r.Context(), threadID, msgID); err != nil {
 		writeServiceErr(w, err)
 		return
 	}

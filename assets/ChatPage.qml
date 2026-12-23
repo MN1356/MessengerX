@@ -50,7 +50,6 @@ Page {
     signal backRequested()
 
     function cleanup() {
-        backend.messageSent.disconnect(chatPage.clearComposer);
         chatPage.backRequested.disconnect(chatPage.stopVoiceInline);
         backend.messagesModel.itemUpdated.disconnect(chatPage.checkPendingVideo);
         backend.messagesModel.itemsChanged.disconnect(chatPage.checkPendingVideo);
@@ -59,9 +58,22 @@ Page {
         }
     }
 
+    function scrollToNewestOnSend() {
+        msgList.scrollToPosition(ScrollPosition.Beginning, ScrollAnimation.Smooth);
+    }
+
+    function cleanupChatSignals() {
+        chatPage.stopVoiceInline();
+        backend.messageSent.disconnect(chatPage.scrollToNewestOnSend);
+        backend.audioPrepared.disconnect(chatPage.startPreparedVoice);
+        backend.messagesModel.itemUpdated.disconnect(chatPage.checkPendingVideo);
+        backend.messagesModel.itemsChanged.disconnect(chatPage.checkPendingVideo);
+    }
+
     onCreationCompleted: {
-        backend.messageSent.connect(chatPage.clearComposer);
-        chatPage.backRequested.connect(chatPage.stopVoiceInline);
+        chatPage.backRequested.connect(chatPage.cleanupChatSignals);
+        backend.messageSent.connect(chatPage.scrollToNewestOnSend);
+        backend.audioPrepared.connect(chatPage.startPreparedVoice);
         backend.messagesModel.itemUpdated.connect(chatPage.checkPendingVideo);
         backend.messagesModel.itemsChanged.connect(chatPage.checkPendingVideo);
     }
@@ -154,6 +166,18 @@ Page {
         composer.requestFocus();
     }
 
+    function foldMentionText(s) {
+        var out = ("" + (s || "")).toLowerCase();
+        out = out.replace(/[\u00E0\u00E1\u1EA1\u1EA3\u00E3\u00E2\u1EA7\u1EA5\u1EAD\u1EA9\u1EAB\u0103\u1EB1\u1EAF\u1EB7\u1EB3\u1EB5]/g, "a");
+        out = out.replace(/[\u00E8\u00E9\u1EB9\u1EBB\u1EBD\u00EA\u1EC1\u1EBF\u1EC7\u1EC3\u1EC5]/g, "e");
+        out = out.replace(/[\u00EC\u00ED\u1ECB\u1EC9\u0129]/g, "i");
+        out = out.replace(/[\u00F2\u00F3\u1ECD\u1ECF\u00F5\u00F4\u1ED3\u1ED1\u1ED9\u1ED5\u1ED7\u01A1\u1EDD\u1EDB\u1EE3\u1EDF\u1EE1]/g, "o");
+        out = out.replace(/[\u00F9\u00FA\u1EE5\u1EE7\u0169\u01B0\u1EEB\u1EE9\u1EF1\u1EED\u1EEF]/g, "u");
+        out = out.replace(/[\u1EF3\u00FD\u1EF5\u1EF7\u1EF9]/g, "y");
+        out = out.replace(/\u0111/g, "d");
+        return out;
+    }
+
     function updateMentionSuggestions(txt) {
         mentionModel.clear();
         if (!backend.activeThreadIsGroup || !txt) {
@@ -165,19 +189,19 @@ Page {
             chatPage.mentionOpen = false;
             return;
         }
-        var q = m[1].toLowerCase();
+        var q = chatPage.foldMentionText(m[1]);
         var parts = backend.activeThreadParticipants;
         var added = 0;
-        if (q.length === 0 || "everyone".indexOf(q) >= 0) {
+        if (q.length === 0 || "everyone".indexOf(q) >= 0 || "all".indexOf(q) >= 0 || "moi".indexOf(q) >= 0) {
             mentionModel.append({ "id": 0, "name": "everyone", "mention_type": "t" });
             added++;
         }
-        for (var i = 0; i < parts.length && added < 8; ++i) {
+        for (var i = 0; i < parts.length && added < 10; ++i) {
             var p = parts[i];
             if (!p || p.is_self || !p.name) {
                 continue;
             }
-            if (q.length === 0 || ("" + p.name).toLowerCase().indexOf(q) >= 0) {
+            if (q.length === 0 || chatPage.foldMentionText(p.name).indexOf(q) >= 0) {
                 mentionModel.append(p);
                 added++;
             }
@@ -324,19 +348,24 @@ Page {
 
     function rebuildForwardModel(query) {
         forwardModel.clear();
-        var q = query ? ("" + query).trim().toLowerCase() : "";
+        var q = query ? chatPage.foldMentionText(("" + query).trim()) : "";
         var all = backend.allThreadsList();
         for (var i = 0; i < all.length; i++) {
             var th = all[i];
             if (!th || !th.id || th.id == backend.activeThreadId) {
                 continue;
             }
-            var nm = th.name ? ("" + th.name) : "";
-            if (q.length === 0 || nm.toLowerCase().indexOf(q) >= 0) {
+            var nm = th.name ? ("" + th.name).trim() : "";
+            if (nm.length === 0 || /^thread(\s|\d|$)/i.test(nm) || /^\d+$/.test(nm)) {
+                continue;
+            }
+            if (q.length === 0 || chatPage.foldMentionText(nm).indexOf(q) >= 0) {
                 forwardModel.append({
                     "id": "" + th.id,
                     "name": nm,
-                    "snippet": th.snippet ? ("" + th.snippet) : ""
+                    "avatar_url": th.avatar_url ? ("" + th.avatar_url) : "",
+                    "initials": th.initials ? ("" + th.initials) : (nm.length > 0 ? nm.charAt(0).toUpperCase() : "?"),
+                    "avatar_color": th.avatar_color ? ("" + th.avatar_color) : "#0084FF"
                 });
             }
         }
@@ -475,8 +504,9 @@ Page {
                 chatPage.cancelEdit();
                 chatPage.clearComposer();
             } else {
-                backend.sendMessageWithMentions(val, chatPage.pendingMentions);
-                chatPage.pendingMentions = [];
+                var mentions = chatPage.pendingMentions;
+                chatPage.clearComposer();
+                backend.sendMessageWithMentions(val, mentions);
                 composer.requestFocus();
             }
         }
@@ -505,12 +535,7 @@ Page {
         return m + ":" + (s < 10 ? "0" : "") + s;
     }
 
-    function playVoiceInline(path, title) {
-        var raw = path ? ("" + path).trim() : "";
-        if (raw.length === 0) {
-            return;
-        }
-        var uri = backend.preparePlayableAudioUri(raw);
+    function startPreparedVoice(rawPath, title, uri) {
         if (!uri || uri.length === 0) {
             return;
         }
@@ -519,7 +544,7 @@ Page {
         if (cleanTitle.length === 0 || lowerT.indexOf("voice_note") === 0 || lowerT.indexOf("voicenote") === 0 || lowerT === "audio.ogg" || lowerT === "audio.m4a") {
             cleanTitle = backend.i18n.voiceMessage;
         }
-        chatPage.playingAudioPath = raw;
+        chatPage.playingAudioPath = rawPath;
         chatPage.playingAudioTitle = cleanTitle;
         chatPage.voiceProgress = 0.0;
         chatPage.voiceLiveTime = "0:00";
@@ -528,6 +553,14 @@ Page {
         voicePlayer.reset();
         voicePlayer.sourceUrl = uri;
         voicePlayer.play();
+    }
+
+    function playVoiceInline(path, title) {
+        var raw = path ? ("" + path).trim() : "";
+        if (raw.length === 0) {
+            return;
+        }
+        backend.preparePlayableAudioAsync(raw, title ? ("" + title) : "");
     }
 
     function toggleVoicePlayPause() {
@@ -1141,12 +1174,34 @@ Page {
             property bool bulkSelectMode: chatPage.bulkSelectMode
             property string highlightedId: backend.highlightedMessageId
             property string accentColor: backend.activeThreadAccentColor
+            property variant waveColorSelf: Color.create("#FFFFFF")
+            property variant waveColorActive: Color.create(msgList.accentColor)
+            property variant waveColorIdle: Color.create(backend.primaryText)
             property string playingPath: chatPage.playingAudioPath
             property bool audioIsPlaying: chatPage.voiceIsPlaying
             property real audioProgress: chatPage.voiceProgress
             property string audioLiveTime: chatPage.voiceLiveTime
             property double audioSpeedVal: chatPage.audioSpeed
             property bool gifPlaybackActive: !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !mediaPreviewSheet.opened && !locationSheet.opened && !chatPage.emojiPickerOpen
+            property variant pausedGifIds: ({})
+            function toggleGifPaused(msgId) {
+                if (!msgId || msgId.length === 0) {
+                    return;
+                }
+                var next = {};
+                var cur = msgList.pausedGifIds || {};
+                for (var k in cur) {
+                    if (cur.hasOwnProperty(k) && cur[k]) {
+                        next[k] = true;
+                    }
+                }
+                if (next[msgId]) {
+                    delete next[msgId];
+                } else {
+                    next[msgId] = true;
+                }
+                msgList.pausedGifIds = next;
+            }
             property string pendingVideoId: chatPage.pendingVideoMsgId
             property real bubbleMaxW: Math.round(chatPage.pageWidth * 5.0 / 9.0)
             scrollRole: chatPage.emojiPickerOpen ? ScrollRole.None : ScrollRole.Main
@@ -1360,6 +1415,13 @@ Page {
                     return;
                 }
                 backend.setPinnedMessage(messageId, backend.activeThreadPinnedId !== messageId);
+            }
+
+            function bumpMsg(messageId) {
+                if (!messageId || messageId.length === 0) {
+                    return;
+                }
+                backend.bumpMessage(messageId);
             }
 
             function openDeleteDialog(messageId, isSelf) {
@@ -1718,6 +1780,14 @@ Page {
                                         }
                                     },
                                     ActionItem {
+                                        title: backend.i18n.bumpMessage
+                                        imageSource: "asset:///icons/ic_reply.png"
+                                        enabled: backend.connected && backend.activeThreadEncrypted && ListItemData.id && ListItemData.id.length > 0 && ListItemData.kind != "unsent" && ListItemData.kind != "call"
+                                        onTriggered: {
+                                            msgRow.ListItem.view.bumpMsg(ListItemData.id);
+                                        }
+                                    },
+                                    ActionItem {
                                         title: (backend.connected && ListItemData.is_self && ListItemData.kind != "unsent" && ListItemData.kind != "call" && ListItemData.kind != "poll" && ListItemData.text && ListItemData.text.length > 0) ? (backend.i18n.edit + " / " + backend.i18n.selectItems) : backend.i18n.selectItems
                                         imageSource: "asset:///icons/ic_compact.png"
                                         enabled: ListItemData.id && ListItemData.id.length > 0 && ListItemData.kind != "unsent"
@@ -1914,14 +1984,20 @@ Page {
                                     attachedObjects: [
                                         GifAnimator {
                                             id: gifAnim
-                                            source: (ListItemData.is_gif && !ListItemData.is_video && ListItemData.image_url) ? ListItemData.image_url : ""
-                                            active: !!ListItemData.is_gif && !ListItemData.is_video && msgRow.ListItem.view.gifPlaybackActive
+                                            source: ListItemData.is_gif
+                                                ? ((ListItemData.file_path && ListItemData.file_path.length > 0)
+                                                    ? ListItemData.file_path
+                                                    : (ListItemData.image_url ? ListItemData.image_url : ""))
+                                                : ""
+                                            active: !!ListItemData.is_gif && msgRow.ListItem.view.gifPlaybackActive && !(msgRow.ListItem.view.pausedGifIds && msgRow.ListItem.view.pausedGifIds[ListItemData.id])
                                         }
                                     ]
                                     gestureHandlers: [
                                         TapHandler {
                                             onTapped: {
-                                                if (ListItemData.is_video) {
+                                                if (ListItemData.is_gif && gifAnim.hasAnimation) {
+                                                    msgRow.ListItem.view.toggleGifPaused(ListItemData.id);
+                                                } else if (ListItemData.is_video) {
                                                     msgRow.ListItem.view.playVideoItem(ListItemData.id, ListItemData.file_path, ListItemData.file_mime);
                                                 } else {
                                                     msgRow.ListItem.view.openPhoto(ListItemData.image_url);
@@ -1930,7 +2006,7 @@ Page {
                                         }
                                     ]
                                     Container {
-                                        visible: !!ListItemData.is_video && (!ListItemData.image_url || ListItemData.image_url.length === 0)
+                                        visible: !!ListItemData.is_video && !gifAnim.hasAnimation && (!ListItemData.image_url || ListItemData.image_url.length === 0)
                                         preferredWidth: Math.min(ui.du(34.0), Math.max(ui.du(20.0), msgRow.ListItem.view.bubbleMaxW - ui.du(3.0)))
                                         preferredHeight: ui.du(20.0)
                                         background: Color.create("#1C1E21")
@@ -1940,8 +2016,8 @@ Page {
                                         image: gifAnim.frame
                                         loadEffect: ImageViewLoadEffect.None
                                         scalingMethod: ScalingMethod.AspectFit
-                                        preferredWidth: msgRow.ListItem.view.photoDispW(ListItemData.image_w, ListItemData.image_h)
-                                        preferredHeight: msgRow.ListItem.view.photoDispH(ListItemData.image_w, ListItemData.image_h)
+                                        preferredWidth: msgRow.ListItem.view.photoDispW(gifAnim.frameWidth > 0 ? gifAnim.frameWidth : ListItemData.image_w, gifAnim.frameHeight > 0 ? gifAnim.frameHeight : ListItemData.image_h)
+                                        preferredHeight: msgRow.ListItem.view.photoDispH(gifAnim.frameWidth > 0 ? gifAnim.frameWidth : ListItemData.image_w, gifAnim.frameHeight > 0 ? gifAnim.frameHeight : ListItemData.image_h)
                                     }
                                     ImageView {
                                         visible: !gifAnim.hasAnimation && ListItemData.image_url && ListItemData.image_url.length > 0
@@ -1967,7 +2043,7 @@ Page {
                                             verticalAlignment: VerticalAlignment.Fill
                                         }
                                         ActivityIndicator {
-                                            running: !ListItemData.file_path || ListItemData.file_path.length === 0 || (msgRow.ListItem.view.pendingVideoId === ListItemData.id)
+                                            running: (!!ListItemData.is_video && !ListItemData.is_gif) && (!ListItemData.file_path || ListItemData.file_path.length === 0 || (msgRow.ListItem.view.pendingVideoId === ListItemData.id))
                                             visible: running
                                             preferredWidth: ui.du(8.0)
                                             preferredHeight: ui.du(8.0)
@@ -1986,7 +2062,7 @@ Page {
                                         }
                                     }
                                     Container {
-                                        visible: !!ListItemData.is_gif
+                                        visible: !!ListItemData.is_gif && (!gifAnim.hasAnimation || !gifAnim.active)
                                         horizontalAlignment: HorizontalAlignment.Left
                                         verticalAlignment: VerticalAlignment.Bottom
                                         leftMargin: ui.du(0.8)
@@ -2130,22 +2206,22 @@ Page {
                                             }
                                         ]
 
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.1); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.02 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.0); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.08 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.9); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.14 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.6); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.20 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.5); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.27 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(3.3); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.33 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.1); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.40 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.4); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.47 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.8); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.53 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(3.2); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.60 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.8); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.67 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.6); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.73 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.5); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.80 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.9); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.87 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.0); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.93 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.2); verticalAlignment: VerticalAlignment.Center; background: Color.create(ListItemData.is_self ? "#FFFFFF" : (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path ? msgRow.ListItem.view.accentColor : backend.primaryText)); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.98 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.1); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.02 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.0); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.08 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.9); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.14 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.6); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.20 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.5); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.27 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(3.3); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.33 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.1); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.40 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.4); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.47 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.8); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.53 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(3.2); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.60 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.8); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.67 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.6); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.73 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.5); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.80 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.9); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.87 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.0); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.93 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.2); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.98 ? 1.0 : 0.35) : 0.85 }
                                     }
 
                                     // Duration timer (live elapsed while playing, total duration when idle)
@@ -4412,6 +4488,7 @@ Page {
                         }
                     }
                     ListView {
+                        property real scaleZ: backend.compactMode ? 1.0 : 1.4
                         dataModel: forwardModel
                         scrollRole: ScrollRole.Main
                         layoutProperties: StackLayoutProperties {
@@ -4433,30 +4510,91 @@ Page {
                             ListItemComponent {
                                 type: ""
                                 Container {
+                                    id: fwdRow
                                     horizontalAlignment: HorizontalAlignment.Fill
-                                    leftPadding: ui.du(2.0)
-                                    rightPadding: ui.du(2.0)
-                                    topPadding: ui.du(1.2)
-                                    bottomPadding: ui.du(1.2)
                                     layout: StackLayout {
                                         orientation: LayoutOrientation.TopToBottom
                                     }
-                                    Label {
-                                        text: ListItemData.name || ""
-                                        textFormat: TextFormat.Plain
-                                        textStyle {
-                                            fontSize: FontSize.Medium
-                                            fontWeight: FontWeight.Bold
-                                            color: Color.create(backend.primaryText)
+                                    Container {
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        leftPadding: ui.du(1.8 * fwdRow.ListItem.view.scaleZ)
+                                        rightPadding: ui.du(1.8 * fwdRow.ListItem.view.scaleZ)
+                                        topPadding: ui.du(1.0 * fwdRow.ListItem.view.scaleZ)
+                                        bottomPadding: ui.du(1.0 * fwdRow.ListItem.view.scaleZ)
+                                        layout: StackLayout {
+                                            orientation: LayoutOrientation.LeftToRight
+                                        }
+                                        Container {
+                                            preferredWidth: ui.du(6.0 * fwdRow.ListItem.view.scaleZ)
+                                            preferredHeight: ui.du(6.0 * fwdRow.ListItem.view.scaleZ)
+                                            rightMargin: ui.du(1.4 * fwdRow.ListItem.view.scaleZ)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            layout: DockLayout {}
+                                            Container {
+                                                visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                                layout: DockLayout {}
+                                                ImageView {
+                                                    imageSource: "asset:///icons/circle.png"
+                                                    filterColor: Color.create(ListItemData.avatar_color || "#0084FF")
+                                                    loadEffect: ImageViewLoadEffect.None
+                                                    horizontalAlignment: HorizontalAlignment.Fill
+                                                    verticalAlignment: VerticalAlignment.Fill
+                                                }
+                                                Label {
+                                                    horizontalAlignment: HorizontalAlignment.Center
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                    topMargin: 0
+                                                    bottomMargin: 0
+                                                    text: ListItemData.initials || "?"
+                                                    textStyle {
+                                                        fontSize: FontSize.Medium
+                                                        fontWeight: FontWeight.Bold
+                                                        color: Color.White
+                                                    }
+                                                }
+                                            }
+                                            ImageView {
+                                                visible: ListItemData.avatar_url && ListItemData.avatar_url.length > 0
+                                                imageSource: ListItemData.avatar_url || ""
+                                                loadEffect: ImageViewLoadEffect.None
+                                                scalingMethod: ScalingMethod.AspectFill
+                                                preferredWidth: ui.du(6.0 * fwdRow.ListItem.view.scaleZ)
+                                                preferredHeight: ui.du(6.0 * fwdRow.ListItem.view.scaleZ)
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                            }
+                                            ImageView {
+                                                visible: backend.lightMode && ListItemData.avatar_url && ListItemData.avatar_url.length > 0
+                                                imageSource: "asset:///icons/avatar_ring.png"
+                                                filterColor: Color.create("#D1D5DB")
+                                                loadEffect: ImageViewLoadEffect.None
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                            }
+                                        }
+                                        Label {
+                                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: ListItemData.name || ""
+                                            textFormat: TextFormat.Plain
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                fontSize: FontSize.Medium
+                                                fontWeight: FontWeight.Bold
+                                                color: Color.create(backend.primaryText)
+                                            }
                                         }
                                     }
-                                    Label {
-                                        visible: ListItemData.snippet && ListItemData.snippet.length > 0
-                                        text: ListItemData.snippet || ""
-                                        textFormat: TextFormat.Plain
-                                        textStyle {
-                                            fontSize: FontSize.XSmall
-                                            color: Color.create(backend.secondaryText)
+                                    Container {
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        leftPadding: ui.du(9.2 * fwdRow.ListItem.view.scaleZ)
+                                        Container {
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            preferredHeight: ui.px(1)
+                                            background: Color.create(backend.dividerColor)
                                         }
                                     }
                                 }

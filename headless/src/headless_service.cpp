@@ -2,9 +2,15 @@
 
 #include <bb/data/JsonDataAccess>
 #include <bb/platform/Notification>
+#include <bb/platform/NotificationApplicationSettings>
+#include <bb/platform/NotificationGlobalSettings>
+#include <bb/platform/NotificationMode>
+#include <bb/platform/NotificationPolicy>
 #include <bb/platform/NotificationType>
+#include <bps/vibration.h>
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
@@ -31,6 +37,9 @@ static void clearIncomingCallSystemNotification()
     const QString key = QString::fromLatin1(kIncomingCallNotifKey);
     bb::platform::Notification::clearEffects(key);
     bb::platform::Notification::deleteFromInbox(key);
+    const QString legacyKey = QLatin1String("messenger10-incoming-call");
+    bb::platform::Notification::clearEffects(legacyKey);
+    bb::platform::Notification::deleteFromInbox(legacyKey);
 }
 
 static QString firstExistingPath(const QStringList &candidates)
@@ -65,6 +74,7 @@ HeadlessService::HeadlessService(QObject *parent)
     , m_healthTimer(new QTimer(this))
     , m_restartTimer(new QTimer(this))
     , m_netReconnectTimer(new QTimer(this))
+    , m_ringVibrateTimer(new QTimer(this))
     , m_eventsReply(0)
     , m_hub(new HubIntegration(this))
     , m_invoke(new bb::system::InvokeManager(this))
@@ -76,6 +86,9 @@ HeadlessService::HeadlessService(QObject *parent)
     , m_polling(false)
     , m_primed(false)
     , m_ringing(false)
+    , m_inLockCallDialog(false)
+    , m_healthInFlight(false)
+    , m_restartBackoffMs(3000)
     , m_sinceSeq(0)
     , m_baseUrl("http://127.0.0.1:18080")
 {
@@ -95,8 +108,10 @@ HeadlessService::HeadlessService(QObject *parent)
     m_netReconnectTimer->setInterval(1500);
     connect(m_netReconnectTimer, SIGNAL(timeout()), this, SLOT(sendNetworkReconnect()));
 
+    m_ringVibrateTimer->setInterval(2000);
+    connect(m_ringVibrateTimer, SIGNAL(timeout()), this, SLOT(onRingVibrateTick()));
+
     connect(m_netConfig, SIGNAL(onlineStateChanged(bool)), this, SLOT(onNetworkChanged()));
-    connect(m_netConfig, SIGNAL(configurationChanged(const QNetworkConfiguration &)), this, SLOT(onNetworkChanged()));
 
     connect(m_invoke, SIGNAL(invoked(const bb::system::InvokeRequest &)),
             this, SLOT(onInvoked(const bb::system::InvokeRequest &)));
@@ -120,6 +135,8 @@ void HeadlessService::shutdown()
     m_healthTimer->stop();
     m_restartTimer->stop();
     m_netReconnectTimer->stop();
+    m_ringVibrateTimer->stop();
+    vibration_request(VIBRATION_INTENSITY_HIGH, 0);
     dismissIncomingCallDialog();
     if (m_eventsReply) {
         m_eventsReply->abort();
@@ -162,12 +179,12 @@ void HeadlessService::startDaemon()
     if (::getrlimit(RLIMIT_DATA, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0) {
         capMiB = (int)(rl.rlim_cur / (1024 * 1024));
     }
-    const int goLimitMiB = qMax(20, (capMiB * 4) / 5);
+    const int goLimitMiB = qMax(16, (capMiB * 2) / 3);
 
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert("SSL_CERT_FILE", certPath);
     env.insert("GOMEMLIMIT", QString("%1MiB").arg(goLimitMiB));
-    env.insert("GOGC", "50");
+    env.insert("GOGC", "25");
     qDebug() << "Headless RLIMIT_DATA=" << capMiB << "MiB, GOMEMLIMIT=" << goLimitMiB << "MiB";
     m_daemon->setProcessEnvironment(env);
 
@@ -211,7 +228,9 @@ void HeadlessService::onDaemonFinished(int exitCode, QProcess::ExitStatus exitSt
     }
     qWarning() << "Daemon exited unexpectedly:" << exitCode << exitStatus;
     m_daemonReady = false;
-    m_restartTimer->start();
+    m_primed = false;
+    m_restartTimer->start(m_restartBackoffMs);
+    m_restartBackoffMs = qMin(m_restartBackoffMs * 2, 60000);
 }
 
 void HeadlessService::onNetworkChanged()
@@ -244,6 +263,27 @@ void HeadlessService::onInvoked(const bb::system::InvokeRequest &req)
 bool HeadlessService::isUiForeground() const
 {
     const QByteArray path = (QDir::homePath() + "/ui_fg.lock").toLocal8Bit();
+    int fd = ::open(path.constData(), O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    struct flock fl;
+    std::memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    bool locked = false;
+    if (::fcntl(fd, F_GETLK, &fl) == 0 && fl.l_type != F_UNLCK) {
+        locked = true;
+    }
+    ::close(fd);
+    return locked;
+}
+
+bool HeadlessService::isUiAlive() const
+{
+    const QByteArray path = (QDir::homePath() + "/ui_alive.lock").toLocal8Bit();
     int fd = ::open(path.constData(), O_RDONLY);
     if (fd < 0) {
         return false;
@@ -332,15 +372,17 @@ QVariant HeadlessService::parseJsonReply(QNetworkReply *reply, QString *errorOut
 
 void HeadlessService::probeHealth()
 {
-    if (m_shuttingDown) {
+    if (m_shuttingDown || m_healthInFlight) {
         return;
     }
+    m_healthInFlight = true;
     QNetworkReply *reply = getRequest("/health");
     connect(reply, SIGNAL(finished()), this, SLOT(onHealthFinished()));
 }
 
 void HeadlessService::onHealthFinished()
 {
+    m_healthInFlight = false;
     QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
     if (!reply) {
         return;
@@ -355,6 +397,7 @@ void HeadlessService::onHealthFinished()
 
     const bool wasReady = m_daemonReady;
     m_daemonReady = true;
+    m_restartBackoffMs = 3000;
     m_healthTimer->stop();
     m_restartTimer->stop();
 
@@ -410,7 +453,7 @@ void HeadlessService::onEventsFinished()
 
     const QVariantMap payload = v.toMap();
     const qulonglong seq = payload.value("seq").toULongLong();
-    if (seq > m_sinceSeq) {
+    if (seq != m_sinceSeq) {
         m_sinceSeq = seq;
     }
 
@@ -464,7 +507,16 @@ void HeadlessService::onEventsFinished()
                 pendingCallerName = caller;
                 pendingCallType = ctype;
                 pendingConference = conf;
-            } else if (st == "connected" || st == "dismissed" || st == "ended") {
+            } else if (st == "connected") {
+                m_ringing = false;
+                pendingRinging = false;
+                m_ringVibrateTimer->stop();
+                vibration_request(VIBRATION_INTENSITY_HIGH, 0);
+                clearIncomingCallSystemNotification();
+                if (!m_inLockCallDialog) {
+                    dismissIncomingCallDialog();
+                }
+            } else if (st == "dismissed" || st == "ended") {
                 m_ringing = false;
                 pendingRinging = false;
                 dismissIncomingCallDialog();
@@ -474,8 +526,13 @@ void HeadlessService::onEventsFinished()
     }
 
     if (pendingRinging && !isUiForeground()) {
-        if (!m_callNotifDialog || m_ringingConference != pendingConference) {
+        const bool isNewRing = (!m_callNotifDialog || m_ringingConference != pendingConference);
+        if (isNewRing) {
             showIncomingCallDialog(pendingCallerName, pendingCallType);
+            onRingVibrateTick();
+            if (!m_ringVibrateTimer->isActive()) {
+                m_ringVibrateTimer->start();
+            }
         }
         m_ringingConference = pendingConference;
 
@@ -485,12 +542,34 @@ void HeadlessService::onEventsFinished()
         callReq.setMimeType("text/plain");
         callReq.setData(QByteArray("call_open"));
 
+        const QString callTitle = pendingCallType == "video" ? QString("Incoming video call") : QString("Incoming voice call");
+        const QString callBody = pendingCallerName.isEmpty() ? QString("Messenger call") : pendingCallerName;
+        if (m_hub) {
+            m_hub->upsertThreadItem(QLatin1String("call_open"), callTitle, callBody, QDateTime::currentMSecsSinceEpoch(), false);
+        }
+
+        bb::platform::NotificationGlobalSettings gs;
+        bb::platform::NotificationApplicationSettings appNotif;
+        const bool soundAllowed = appNotif.alertsEnabled() &&
+                                  gs.mode() != bb::platform::NotificationMode::Silent &&
+                                  gs.mode() != bb::platform::NotificationMode::Vibrate &&
+                                  gs.sound() != bb::platform::NotificationPolicy::Deny &&
+                                  appNotif.sound() != bb::platform::NotificationPolicy::Deny;
+        const QString ringPath = HubIntegration::publicAssetPath() + QLatin1String("ringtone.wav");
         bb::platform::Notification notif(QString::fromLatin1(kIncomingCallNotifKey));
+        notif.setType(bb::platform::NotificationType::HubOff);
         notif.setIconUrl(QUrl::fromLocalFile(HubIntegration::publicAssetPath() + QLatin1String("ic_hub_in_unread_logo.png")));
-        notif.setTitle(pendingCallType == "video" ? QString("Incoming video call") : QString("Incoming voice call"));
-        notif.setBody(pendingCallerName.isEmpty() ? QString("Messenger call") : pendingCallerName);
+        notif.setTitle(callTitle);
+        notif.setBody(callBody);
+        if (soundAllowed && QFile::exists(ringPath)) {
+            notif.setSoundUrl(QUrl::fromLocalFile(ringPath));
+        }
         notif.setInvokeRequest(callReq);
         notif.notify();
+
+        if (isNewRing && m_invoke && (pendingCallType == "video" || !isUiAlive())) {
+            m_invoke->invoke(callReq);
+        }
     }
 
     QTimer::singleShot(50, this, SLOT(pollEvents()));
@@ -561,9 +640,29 @@ void HeadlessService::postMessageNotification(const QString &threadId, const QVa
     notif.notify();
 }
 
+void HeadlessService::onRingVibrateTick()
+{
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.sync();
+    const bool vibratePref = settings.value("call/vibrateOnRing", true).toBool();
+    bb::platform::NotificationApplicationSettings appNotif;
+    if (m_ringing && !isUiForeground() && vibratePref && appNotif.alertsEnabled()) {
+        vibration_request(VIBRATION_INTENSITY_HIGH, 700);
+    } else {
+        m_ringVibrateTimer->stop();
+        vibration_request(VIBRATION_INTENSITY_HIGH, 0);
+    }
+}
+
 void HeadlessService::dismissIncomingCallDialog()
 {
+    m_ringVibrateTimer->stop();
+    vibration_request(VIBRATION_INTENSITY_HIGH, 0);
     m_ringingConference.clear();
+    if (m_hub) {
+        m_hub->removeThreadItem(QLatin1String("call_open"));
+    }
+    m_inLockCallDialog = false;
     if (!m_callNotifDialog) {
         m_callNotifAcceptBtn = 0;
         m_callNotifDeclineBtn = 0;
@@ -581,23 +680,59 @@ void HeadlessService::dismissIncomingCallDialog()
 void HeadlessService::showIncomingCallDialog(const QString &callerName, const QString &callType)
 {
     dismissIncomingCallDialog();
+    m_ringingCallerName = callerName;
+    m_ringingCallType = callType;
+    m_inLockCallDialog = false;
     m_callNotifDialog = new bb::platform::NotificationDialog(this);
     m_callNotifDialog->setTitle(callType == "video"
         ? QString("Incoming video call \u2014 MessengerX")
         : QString("Incoming voice call \u2014 MessengerX"));
     m_callNotifDialog->setBody(callerName.isEmpty() ? QString("Messenger call") : callerName);
     m_callNotifDialog->setRepeat(true);
+    bb::platform::NotificationGlobalSettings gs;
+    bb::platform::NotificationApplicationSettings appNotif;
+    const bool soundAllowed = appNotif.alertsEnabled() &&
+                              gs.mode() != bb::platform::NotificationMode::Silent &&
+                              gs.mode() != bb::platform::NotificationMode::Vibrate &&
+                              gs.sound() != bb::platform::NotificationPolicy::Deny &&
+                              appNotif.sound() != bb::platform::NotificationPolicy::Deny;
+    const QString ringPath = HubIntegration::publicAssetPath() + QLatin1String("ringtone.wav");
+    if (soundAllowed && QFile::exists(ringPath)) {
+        m_callNotifDialog->setSoundUrl(QUrl::fromLocalFile(ringPath));
+    }
 
     m_callNotifAcceptBtn = new bb::system::SystemUiButton("Answer");
     m_callNotifDeclineBtn = new bb::system::SystemUiButton("Decline");
 
-    bb::system::InvokeRequest acceptReq;
-    acceptReq.setTarget("com.NhatLee.MessengerX");
-    acceptReq.setAction("bb.action.OPEN");
-    acceptReq.setMimeType("text/plain");
-    acceptReq.setData(QByteArray("call_accept"));
+    const bool answerOnLock = (callType != "video" && isUiAlive());
+    if (answerOnLock) {
+        m_callNotifDialog->appendButton(m_callNotifAcceptBtn);
+    } else {
+        bb::system::InvokeRequest acceptReq;
+        acceptReq.setTarget("com.NhatLee.MessengerX");
+        acceptReq.setAction("bb.action.OPEN");
+        acceptReq.setMimeType("text/plain");
+        acceptReq.setData(QByteArray("call_accept"));
+        m_callNotifDialog->appendButton(m_callNotifAcceptBtn, acceptReq);
+    }
+    m_callNotifDialog->appendButton(m_callNotifDeclineBtn);
 
-    m_callNotifDialog->appendButton(m_callNotifAcceptBtn, acceptReq);
+    connect(m_callNotifDialog, SIGNAL(finished(bb::platform::NotificationResult::Type)),
+            this, SLOT(onIncomingCallDialogFinished(bb::platform::NotificationResult::Type)));
+    m_callNotifDialog->show();
+}
+
+void HeadlessService::showActiveLockCallDialog(const QString &callerName)
+{
+    dismissIncomingCallDialog();
+    m_inLockCallDialog = true;
+    m_callNotifDialog = new bb::platform::NotificationDialog(this);
+    m_callNotifDialog->setTitle(QString("In call \u2014 MessengerX"));
+    m_callNotifDialog->setBody(callerName.isEmpty() ? QString("Messenger call") : callerName);
+    m_callNotifDialog->setRepeat(false);
+
+    m_callNotifAcceptBtn = 0;
+    m_callNotifDeclineBtn = new bb::system::SystemUiButton("Hang Up");
     m_callNotifDialog->appendButton(m_callNotifDeclineBtn);
 
     connect(m_callNotifDialog, SIGNAL(finished(bb::platform::NotificationResult::Type)),
@@ -611,11 +746,31 @@ void HeadlessService::onIncomingCallDialogFinished(bb::platform::NotificationRes
         return;
     }
     bb::system::SystemUiButton *sel = m_callNotifDialog->buttonSelection();
+    const bool wasAccept = (m_callNotifAcceptBtn && sel == m_callNotifAcceptBtn);
     const bool wasDecline = (m_callNotifDeclineBtn && sel == m_callNotifDeclineBtn);
+    const bool wasInCallDlg = m_inLockCallDialog;
+    const QString caller = m_ringingCallerName;
     dismissIncomingCallDialog();
 
     if (result == bb::platform::NotificationResult::Error) {
         qWarning() << "[Call] NotificationDialog error";
+        return;
+    }
+    if (wasInCallDlg) {
+        if (wasDecline) {
+            QNetworkReply *reply = postJson("/call/hangup", QVariantMap());
+            connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+        }
+        return;
+    }
+    if (wasAccept && m_ringing) {
+        m_ringing = false;
+        m_ringVibrateTimer->stop();
+        vibration_request(VIBRATION_INTENSITY_HIGH, 0);
+        clearIncomingCallSystemNotification();
+        QNetworkReply *reply = postJson("/call/accept", QVariantMap());
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+        showActiveLockCallDialog(caller);
         return;
     }
     if (wasDecline && m_ringing) {

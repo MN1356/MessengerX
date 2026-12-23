@@ -126,7 +126,7 @@ func (m *Manager) RenameThread(ctx context.Context, threadID int64, name string)
 	m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
 	m.mu.Unlock()
 
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 
 	if connected && cli != nil {
 		resp, err := cli.ExecuteTasks(ctx, &socket.RenameThreadTask{
@@ -235,7 +235,7 @@ func (m *Manager) SetThreadImage(ctx context.Context, threadID int64, filePath s
 		m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
 	}
 	m.mu.Unlock()
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 	return nil
 }
 
@@ -348,7 +348,7 @@ func (m *Manager) RemoveParticipant(ctx context.Context, threadID int64, contact
 		}
 	}
 	m.mu.Unlock()
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 	return nil
 }
 
@@ -419,7 +419,7 @@ func (m *Manager) MuteThread(ctx context.Context, threadID int64, expireMs int64
 	connected := m.connected
 	m.mu.Unlock()
 
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 
 	if connected && cli != nil {
 		if _, err := cli.ExecuteTasks(ctx, &socket.MuteThreadTask{
@@ -457,7 +457,7 @@ func (m *Manager) AcceptMessageRequest(ctx context.Context, threadID int64) erro
 	isEncrypted := th.Encrypted
 	m.mu.Unlock()
 
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 
 	if !isEncrypted && connected && cli != nil {
 		resp, err := cli.ExecuteTasks(ctx, &socket.AcceptMessageRequestTask{
@@ -512,7 +512,7 @@ func (m *Manager) DeleteThread(ctx context.Context, threadID int64) error {
 	m.removeThreadLocalLocked(threadID)
 	m.mu.Unlock()
 
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 
 	if !isEncrypted && connected && cli != nil {
 		if _, err := cli.ExecuteTasks(ctx, &socket.DeleteThreadTask{
@@ -573,7 +573,7 @@ func (m *Manager) DeleteMessageForMe(ctx context.Context, threadID int64, messag
 	isEncrypted := th.Encrypted
 	m.mu.Unlock()
 
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 
 	if !isEncrypted && connected && cli != nil {
 		if _, err := cli.ExecuteTasks(ctx, &socket.DeleteMessageMeOnlyTask{
@@ -1110,6 +1110,6 @@ func (m *Manager) ClearMediaCache() (int64, int, error) {
 	}
 	m.userAvatarPath = ""
 	m.mu.Unlock()
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 	return bytesBefore, countBefore, nil
 }

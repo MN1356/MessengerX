@@ -2,6 +2,7 @@ import bb.cascades 1.4
 
 Sheet {
     id: imageViewerSheet
+    peekEnabled: false
     property string imageUrl: ""
     property bool isGif: false
     property variant galleryUrls: []

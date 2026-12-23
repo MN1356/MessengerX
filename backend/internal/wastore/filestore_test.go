@@ -2,6 +2,7 @@ package wastore
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"go.mau.fi/whatsmeow/types"
@@ -57,6 +58,9 @@ func TestFileStoreRoundTripAndSignalStores(t *testing.T) {
 	}
 	if err := dev.PreKeys.MarkPreKeysAsUploaded(ctx, pks[1].KeyID); err != nil {
 		t.Fatalf("MarkPreKeysAsUploaded failed: %v", err)
+	}
+	if err := fs.Flush(); err != nil {
+		t.Fatalf("Flush failed: %v", err)
 	}
 
 	// Reload from disk in fresh instance
@@ -115,5 +119,32 @@ func TestGetManySessionsIncludesMissingForWithCachedSessions(t *testing.T) {
 	hasSession, present := existing["web:442"]
 	if !present || hasSession {
 		t.Fatalf("expected existing[\"web:442\"] = (false, true), got (%v, %v)", hasSession, present)
+	}
+}
+
+func TestFileStorePrunesMessageSecretsCap(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	fs := New(dir)
+	if _, _, err := fs.LoadOrCreateDevice(waLog.Noop); err != nil {
+		t.Fatalf("LoadOrCreateDevice failed: %v", err)
+	}
+	chat := types.JID{User: "123", Server: types.MessengerServer}
+	sender := types.JID{User: "456", Server: types.MessengerServer}
+	total := maxPersistedAuxiliaryEntries + 50
+	for i := 0; i < total; i++ {
+		if err := fs.PutMessageSecret(ctx, chat, sender, fmt.Sprintf("m-%d", i), []byte{byte(i)}); err != nil {
+			t.Fatalf("PutMessageSecret failed: %v", err)
+		}
+	}
+	fs.mu.Lock()
+	got := len(fs.data.MessageSecrets)
+	fs.mu.Unlock()
+	if got != maxPersistedAuxiliaryEntries {
+		t.Fatalf("expected MessageSecrets capped at %d, got %d", maxPersistedAuxiliaryEntries, got)
+	}
+	if err := fs.Flush(); err != nil {
+		t.Fatalf("Flush failed: %v", err)
 	}
 }

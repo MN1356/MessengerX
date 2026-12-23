@@ -407,7 +407,7 @@ func (m *Manager) fetchPollDetails(rawThreadKey, threadID, pollID int64) {
 		m.mu.Lock()
 		m.ingestTableLocked(resp, false)
 		m.mu.Unlock()
-		go m.persistCacheSnapshot()
+		m.schedulePersistCacheSnapshot()
 	}
 }
 
@@ -521,7 +521,7 @@ func (m *Manager) VotePoll(ctx context.Context, threadID, pollID int64, selected
 		m.ingestTableLocked(resp, false)
 		m.mu.Unlock()
 	}
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 	return nil
 }
 
@@ -569,6 +569,6 @@ func (m *Manager) CreatePoll(ctx context.Context, threadID int64, question strin
 		m.ingestTableLocked(resp, false)
 		m.mu.Unlock()
 	}
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 	return nil
 }

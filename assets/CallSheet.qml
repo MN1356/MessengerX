@@ -3,9 +3,11 @@ import bb.cascades 1.4
 Sheet {
     id: callSheet
     property bool swapVideos: false
+    property bool proximityBlocked: backend.callProximityNear && backend.callState == "connected" && !backend.callSpeaker && backend.callType != "video" && !backend.callMinimized
 
     onCreationCompleted: {
         backend.callChanged.connect(callSheet.checkClose);
+        backend.setCallSheetOpen(true);
     }
 
     function checkClose() {
@@ -31,6 +33,7 @@ Sheet {
 
     onClosed: {
         if (typeof backend !== "undefined" && backend) {
+            backend.setCallSheetOpen(false);
             backend.callChanged.disconnect(callSheet.checkClose);
         }
         callSheet.destroy();
@@ -40,7 +43,7 @@ Sheet {
         Container {
             horizontalAlignment: HorizontalAlignment.Fill
             verticalAlignment: VerticalAlignment.Fill
-            background: Color.create(backend.pageBg)
+            background: callSheet.proximityBlocked ? Color.Black : Color.create(backend.pageBg)
             layout: DockLayout {
             }
 
@@ -55,6 +58,7 @@ Sheet {
             }
 
             Container {
+                visible: !callSheet.proximityBlocked
                 horizontalAlignment: HorizontalAlignment.Fill
                 verticalAlignment: VerticalAlignment.Fill
                 leftPadding: ui.du(2.5)
@@ -736,6 +740,17 @@ Sheet {
                     }
                 }
             }
+            }
+
+            Container {
+                visible: callSheet.proximityBlocked
+                preferredWidth: ui.px(2000)
+                preferredHeight: ui.px(2000)
+                horizontalAlignment: HorizontalAlignment.Fill
+                verticalAlignment: VerticalAlignment.Fill
+                background: Color.Black
+                onTouch: {
+                }
             }
         }
     }

@@ -30,6 +30,89 @@ Page {
     attachedObjects: [
         ArrayDataModel {
             id: savedAccountsModel
+        },
+        Sheet {
+            id: pinConfigSheet
+            peekEnabled: false
+            property string mode: "set"
+
+            function openFor(m) {
+                mode = m;
+                pinConfigOtp.clear();
+                pinConfigErrLabel.text = "";
+                pinConfigSheet.open();
+                pinConfigOtp.focusInput();
+            }
+
+            function submit(pin) {
+                var p = (pin && pin.length > 0) ? pin : pinConfigOtp.value;
+                if (mode === "disable") {
+                    if (backend.disableAppLock(p)) {
+                        pinConfigSheet.close();
+                    } else {
+                        pinConfigErrLabel.text = backend.i18n.wrongPin;
+                        pinConfigOtp.clear();
+                        pinConfigOtp.focusInput();
+                    }
+                } else {
+                    if (backend.setAppLockPin(p)) {
+                        pinConfigSheet.close();
+                    } else {
+                        pinConfigErrLabel.text = backend.i18n.pinTooShort;
+                        pinConfigOtp.clear();
+                        pinConfigOtp.focusInput();
+                    }
+                }
+            }
+
+            Page {
+                titleBar: TitleBar {
+                    title: pinConfigSheet.mode === "disable"
+                        ? backend.i18n.disablePin
+                        : (backend.appLockEnabled ? backend.i18n.changePin : backend.i18n.setPin)
+                    dismissAction: ActionItem {
+                        title: backend.i18n.cancel
+                        onTriggered: pinConfigSheet.close()
+                    }
+                }
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    verticalAlignment: VerticalAlignment.Fill
+                    background: Color.create(backend.pageBg)
+                    leftPadding: ui.du(3.2)
+                    rightPadding: ui.du(3.2)
+                    topPadding: ui.du(3.2)
+                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    PinOtpInput {
+                        id: pinConfigOtp
+                        topMargin: ui.du(1.6)
+                        onSubmitted: {
+                            pinConfigSheet.submit(pin);
+                        }
+                    }
+                    Label {
+                        id: pinConfigErrLabel
+                        text: ""
+                        multiline: true
+                        topMargin: ui.du(0.8)
+                        horizontalAlignment: HorizontalAlignment.Center
+                        textStyle {
+                            fontSize: FontSize.Small
+                            color: Color.create("#EF4444")
+                        }
+                    }
+                    Button {
+                        topMargin: ui.du(1.8)
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        appearance: ControlAppearance.Primary
+                        enabled: pinConfigOtp.value.length == 6
+                        text: pinConfigSheet.mode === "disable"
+                            ? backend.i18n.disablePin
+                            : (backend.appLockEnabled ? backend.i18n.changePin : backend.i18n.setPin)
+                        onClicked: pinConfigSheet.submit(pinConfigOtp.value)
+                    }
+                }
+            }
         }
     ]
 
@@ -299,6 +382,70 @@ Page {
                     onCheckedChanged: {
                         if (accountPage.ready && checked != backend.sendReadReceipts) {
                             backend.setSendReadReceipts(checked);
+                        }
+                    }
+                }
+            }
+
+            // App Lock (Local PIN)
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    preferredHeight: ui.px(1)
+                    background: Color.create(backend.dividerColor)
+                }
+            }
+
+            SettingsRow {
+                iconSource: "asset:///icons/ic_lock.png"
+                title: backend.i18n.appLock
+                description: backend.appLockEnabled ? backend.i18n.changePin : backend.i18n.setPin
+                showChevron: true
+                onClicked: {
+                    pinConfigSheet.openFor("set");
+                }
+            }
+
+            SettingsRow {
+                visible: backend.appLockEnabled
+                iconSource: "asset:///icons/ic_lock.png"
+                title: backend.i18n.disablePin
+                destructive: true
+                onClicked: {
+                    pinConfigSheet.openFor("disable");
+                }
+            }
+
+            Container {
+                visible: backend.appLockEnabled
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                topPadding: ui.du(0.8)
+                bottomPadding: ui.du(1.4)
+                DropDown {
+                    title: backend.i18n.appLock
+                    Option {
+                        text: backend.i18n.autoLockImmediate
+                        value: 0
+                        selected: backend.appLockAutoSeconds === 0
+                    }
+                    Option {
+                        text: backend.i18n.autoLock1Min
+                        value: 60
+                        selected: backend.appLockAutoSeconds === 60
+                    }
+                    Option {
+                        text: backend.i18n.autoLock5Min
+                        value: 300
+                        selected: backend.appLockAutoSeconds === 300
+                    }
+                    onSelectedValueChanged: {
+                        if (accountPage.ready) {
+                            backend.setAppLockAutoSeconds(selectedValue);
                         }
                     }
                 }

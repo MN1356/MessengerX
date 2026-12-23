@@ -143,4 +143,14 @@ func TestEncryptE2eeKeyAndCapturedBundleDecode(t *testing.T) {
 	if err != nil || !stillPreKey {
 		t.Fatalf("expected outbound PreKeySignalMessage after inbound decrypt, got isPreKey=%v err=%v", stillPreKey, err)
 	}
+
+	// Verify EncryptE2eeAck round-trip on the session established by DecryptE2eeKey.
+	ackPayload, err := send2.EncryptE2eeAck(ctx, "1001:selfTag12345678", "2002:peerTag")
+	if err != nil {
+		t.Fatalf("EncryptE2eeAck: %v", err)
+	}
+	ackSender, ackKind, ackPT, err := recv2.DecryptE2eeKey(ctx, ackPayload)
+	if err != nil || ackSender != "1001:selfTag12345678" || string(ackPT) != "ack" {
+		t.Fatalf("DecryptE2eeKey(ack) mismatch: sender=%q kind=%q pt=%q err=%v", ackSender, ackKind, string(ackPT), err)
+	}
 }

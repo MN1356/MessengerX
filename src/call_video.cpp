@@ -106,6 +106,7 @@ public:
         , m_height(0)
         , m_fps(15.0)
         , m_lastPreviewMs(0)
+        , m_loggedVfFmt(false)
         , m_head(0)
         , m_tail(0)
         , m_count(0)
@@ -126,6 +127,7 @@ public:
         close();
         camera_unit_t unit = front ? CAMERA_UNIT_FRONT : CAMERA_UNIT_REAR;
         if (camera_open(unit, CAMERA_MODE_RW, &m_handle) != CAMERA_EOK) {
+            qWarning() << "[CallVideoTX] camera_open failed front=" << front;
             m_handle = CAMERA_HANDLE_INVALID;
             return false;
         }
@@ -182,7 +184,16 @@ public:
             CAMERA_IMGPROP_CREATEWINDOW, 0,
             CAMERA_IMGPROP_WIDTH, w,
             CAMERA_IMGPROP_HEIGHT, h,
-            CAMERA_IMGPROP_FRAMERATE, fps);
+            CAMERA_IMGPROP_FRAMERATE, fps,
+            CAMERA_IMGPROP_FORMAT, CAMERA_FRAMETYPE_NV12);
+        if (vfErr != CAMERA_EOK) {
+            vfErr = camera_set_vf_property(
+                m_handle,
+                CAMERA_IMGPROP_CREATEWINDOW, 0,
+                CAMERA_IMGPROP_WIDTH, w,
+                CAMERA_IMGPROP_HEIGHT, h,
+                CAMERA_IMGPROP_FRAMERATE, fps);
+        }
         if (vfErr != CAMERA_EOK) {
             qWarning() << "[CallVideoTX] camera_set_vf_property failed:" << vfErr << w << "x" << h;
             close();
@@ -291,6 +302,7 @@ public:
         m_width = 0;
         m_height = 0;
         m_lastPreviewMs = 0;
+        m_loggedVfFmt = false;
         m_ringCv.wakeAll();
     }
 
@@ -307,46 +319,102 @@ private:
     static void onViewfinder(camera_handle_t, camera_buffer_t *buf, void *arg)
     {
         NativeCameraCapture *self = reinterpret_cast<NativeCameraCapture *>(arg);
-        if (!self || !self->m_owner || !buf || buf->frametype != CAMERA_FRAMETYPE_NV12 || !buf->framebuf) {
+        if (!self || !self->m_owner || !buf || !buf->framebuf) {
             return;
+        }
+        if (!self->m_loggedVfFmt) {
+            self->m_loggedVfFmt = true;
+            qDebug() << "[CallVideoTX] first vf frametype=" << static_cast<int>(buf->frametype);
         }
         qint64 nowMs = videoMonotonicMs();
         if ((nowMs - self->m_lastPreviewMs) < 80) {
             return;
         }
-        int w = static_cast<int>(buf->framedesc.nv12.width);
-        int h = static_cast<int>(buf->framedesc.nv12.height);
-        int stride = static_cast<int>(buf->framedesc.nv12.stride);
-        int64_t uvOff = buf->framedesc.nv12.uv_offset;
-        int uvStride = static_cast<int>(buf->framedesc.nv12.uv_stride);
-        if (w < 2 || h < 2 || stride < w || uvOff <= 0 || uvStride < w) {
-            return;
-        }
-        self->m_lastPreviewMs = nowMs;
-
-        const int outW = w / 2;
-        const int outH = h / 2;
-        QByteArray rgbx(outW * outH * 4, 0);
-        unsigned char *dst = reinterpret_cast<unsigned char *>(rgbx.data());
-        const unsigned char *yBase = buf->framebuf;
-        const unsigned char *uvBase = buf->framebuf + uvOff;
-
-        for (int dy = 0; dy < outH; ++dy) {
-            const unsigned char *yRow = yBase + (dy * 2) * stride;
-            const unsigned char *uvRow = uvBase + dy * uvStride;
-            unsigned char *outRow = dst + dy * outW * 4;
-            for (int dx = 0; dx < outW; ++dx) {
-                int c = static_cast<int>(yRow[dx * 2]) - 16;
-                int d = static_cast<int>(uvRow[dx * 2]) - 128;
-                int e = static_cast<int>(uvRow[dx * 2 + 1]) - 128;
-                int yMul = 298 * c;
-                outRow[dx * 4 + 0] = static_cast<unsigned char>(clampByte((yMul + 409 * e + 128) >> 8));
-                outRow[dx * 4 + 1] = static_cast<unsigned char>(clampByte((yMul - 100 * d - 208 * e + 128) >> 8));
-                outRow[dx * 4 + 2] = static_cast<unsigned char>(clampByte((yMul + 516 * d + 128) >> 8));
-                outRow[dx * 4 + 3] = 0xff;
+        if (buf->frametype == CAMERA_FRAMETYPE_NV12) {
+            int w = static_cast<int>(buf->framedesc.nv12.width);
+            int h = static_cast<int>(buf->framedesc.nv12.height);
+            int stride = static_cast<int>(buf->framedesc.nv12.stride);
+            int64_t uvOff = buf->framedesc.nv12.uv_offset;
+            int uvStride = static_cast<int>(buf->framedesc.nv12.uv_stride);
+            if (w < 2 || h < 2 || stride < w || uvOff <= 0 || uvStride < w) {
+                return;
             }
+            self->m_lastPreviewMs = nowMs;
+            const int outW = w / 2;
+            const int outH = h / 2;
+            QByteArray rgbx(outW * outH * 4, 0);
+            unsigned char *dst = reinterpret_cast<unsigned char *>(rgbx.data());
+            const unsigned char *yBase = buf->framebuf;
+            const unsigned char *uvBase = buf->framebuf + uvOff;
+            for (int dy = 0; dy < outH; ++dy) {
+                const unsigned char *yRow = yBase + (dy * 2) * stride;
+                const unsigned char *uvRow = uvBase + dy * uvStride;
+                unsigned char *outRow = dst + dy * outW * 4;
+                for (int dx = 0; dx < outW; ++dx) {
+                    int c = static_cast<int>(yRow[dx * 2]) - 16;
+                    int d = static_cast<int>(uvRow[dx * 2]) - 128;
+                    int e = static_cast<int>(uvRow[dx * 2 + 1]) - 128;
+                    int yMul = 298 * c;
+                    outRow[dx * 4 + 0] = static_cast<unsigned char>(clampByte((yMul + 409 * e + 128) >> 8));
+                    outRow[dx * 4 + 1] = static_cast<unsigned char>(clampByte((yMul - 100 * d - 208 * e + 128) >> 8));
+                    outRow[dx * 4 + 2] = static_cast<unsigned char>(clampByte((yMul + 516 * d + 128) >> 8));
+                    outRow[dx * 4 + 3] = 0xff;
+                }
+            }
+            self->m_owner->postLocalFrame(rgbx, outW, outH);
+        } else if (buf->frametype == CAMERA_FRAMETYPE_CBYCRY) {
+            int w = static_cast<int>(buf->framedesc.cbycry.width);
+            int h = static_cast<int>(buf->framedesc.cbycry.height);
+            int stride = static_cast<int>(buf->framedesc.cbycry.stride);
+            if (w < 2 || h < 2 || stride < w * 2) {
+                return;
+            }
+            self->m_lastPreviewMs = nowMs;
+            const int outW = w / 2;
+            const int outH = h / 2;
+            QByteArray rgbx(outW * outH * 4, 0);
+            unsigned char *dst = reinterpret_cast<unsigned char *>(rgbx.data());
+            for (int dy = 0; dy < outH; ++dy) {
+                const unsigned char *row = buf->framebuf + (dy * 2) * stride;
+                unsigned char *outRow = dst + dy * outW * 4;
+                for (int dx = 0; dx < outW; ++dx) {
+                    const unsigned char *p = row + dx * 4;
+                    int d = static_cast<int>(p[0]) - 128;
+                    int c = static_cast<int>(p[1]) - 16;
+                    int e = static_cast<int>(p[2]) - 128;
+                    int yMul = 298 * c;
+                    outRow[dx * 4 + 0] = static_cast<unsigned char>(clampByte((yMul + 409 * e + 128) >> 8));
+                    outRow[dx * 4 + 1] = static_cast<unsigned char>(clampByte((yMul - 100 * d - 208 * e + 128) >> 8));
+                    outRow[dx * 4 + 2] = static_cast<unsigned char>(clampByte((yMul + 516 * d + 128) >> 8));
+                    outRow[dx * 4 + 3] = 0xff;
+                }
+            }
+            self->m_owner->postLocalFrame(rgbx, outW, outH);
+        } else if (buf->frametype == CAMERA_FRAMETYPE_RGB8888) {
+            int w = static_cast<int>(buf->framedesc.rgb8888.width);
+            int h = static_cast<int>(buf->framedesc.rgb8888.height);
+            int stride = static_cast<int>(buf->framedesc.rgb8888.stride);
+            if (w < 2 || h < 2 || stride < w * 4) {
+                return;
+            }
+            self->m_lastPreviewMs = nowMs;
+            const int outW = w / 2;
+            const int outH = h / 2;
+            QByteArray rgbx(outW * outH * 4, 0);
+            unsigned char *dst = reinterpret_cast<unsigned char *>(rgbx.data());
+            for (int dy = 0; dy < outH; ++dy) {
+                const unsigned char *row = buf->framebuf + (dy * 2) * stride;
+                unsigned char *outRow = dst + dy * outW * 4;
+                for (int dx = 0; dx < outW; ++dx) {
+                    const unsigned char *p = row + (dx * 2) * 4;
+                    outRow[dx * 4 + 0] = p[2];
+                    outRow[dx * 4 + 1] = p[1];
+                    outRow[dx * 4 + 2] = p[0];
+                    outRow[dx * 4 + 3] = 0xff;
+                }
+            }
+            self->m_owner->postLocalFrame(rgbx, outW, outH);
         }
-        self->m_owner->postLocalFrame(rgbx, outW, outH);
     }
 
     static void onEncoded(camera_handle_t, camera_buffer_t *buf, void *arg)
@@ -383,6 +451,7 @@ private:
     int m_height;
     double m_fps;
     qint64 m_lastPreviewMs;
+    bool m_loggedVfFmt;
     QMutex m_ringMu;
     QWaitCondition m_ringCv;
     Slot m_slots[kRingCap];
@@ -887,6 +956,7 @@ bool CallVideoPlayer::takeLatestFrame(QByteArray &outRgbx, int &outW, int &outH)
         return false;
     }
     outRgbx = m_latestRgbx;
+    m_latestRgbx.clear();
     outW = m_latestW;
     outH = m_latestH;
     m_framePending = false;
@@ -900,6 +970,7 @@ bool CallVideoPlayer::takeLatestLocalFrame(QByteArray &outRgbx, int &outW, int &
         return false;
     }
     outRgbx = m_localRgbx;
+    m_localRgbx.clear();
     outW = m_localW;
     outH = m_localH;
     m_localPending = false;

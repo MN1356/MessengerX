@@ -16,12 +16,15 @@ class GifAnimator : public QObject
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     Q_PROPERTY(bool hasAnimation READ hasAnimation NOTIFY hasAnimationChanged)
     Q_PROPERTY(bb::cascades::Image frame READ frame NOTIFY frameChanged)
+    Q_PROPERTY(int frameWidth READ frameWidth NOTIFY frameChanged)
+    Q_PROPERTY(int frameHeight READ frameHeight NOTIFY frameChanged)
 
 public:
     explicit GifAnimator(QObject *parent = 0);
     virtual ~GifAnimator();
 
     static void configure(const QString &baseUrl, const QByteArray &token);
+    static void clearCache();
 
     QString source() const;
     void setSource(const QString &src);
@@ -31,6 +34,8 @@ public:
 
     bool hasAnimation() const;
     bb::cascades::Image frame() const;
+    int frameWidth() const;
+    int frameHeight() const;
 
 Q_SIGNALS:
     void sourceChanged();
@@ -41,16 +46,19 @@ Q_SIGNALS:
 private Q_SLOTS:
     void onTick();
     void onFramesFinished();
+    void onMp4Ready(const QString &key);
 
 private:
     void resetAnimation();
     void loadIfNeeded();
-    void startFromFrames(const QList<bb::cascades::Image> &frames, int delayMs);
+    void startFromFrames(const QList<bb::cascades::Image> &frames, int delayMs, int w = 0, int h = 0);
 
     QString m_source;
     bool m_active;
     bool m_hasAnimation;
     QList<bb::cascades::Image> m_frames;
+    int m_frameWidth;
+    int m_frameHeight;
     int m_index;
     int m_delayMs;
     QTimer *m_timer;

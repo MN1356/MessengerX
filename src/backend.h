@@ -31,6 +31,7 @@ class SystemUiButton;
 }
 
 class BpsGeoLocator;
+class BpsProximityMonitor;
 
 class Backend : public QObject
 {
@@ -93,6 +94,7 @@ class Backend : public QObject
     Q_PROPERTY(bool callMuted READ callMuted NOTIFY callChanged)
     Q_PROPERTY(bool callCameraEnabled READ callCameraEnabled NOTIFY callChanged)
     Q_PROPERTY(bool callSpeaker READ callSpeaker NOTIFY callChanged)
+    Q_PROPERTY(bool callProximityNear READ callProximityNear NOTIFY callChanged)
     Q_PROPERTY(QString callDurationText READ callDurationText NOTIFY callChanged)
     Q_PROPERTY(bool callMinimized READ callMinimized WRITE setCallMinimized NOTIFY callChanged)
     Q_PROPERTY(bb::cascades::Image remoteVideoImage READ remoteVideoImage NOTIFY remoteVideoChanged)
@@ -102,6 +104,9 @@ class Backend : public QObject
     Q_PROPERTY(bool lightMode READ lightMode WRITE setLightMode NOTIFY themeChanged)
     Q_PROPERTY(bool compactMode READ compactMode WRITE setCompactMode NOTIFY compactModeChanged)
     Q_PROPERTY(bool showNicknames READ showNicknames WRITE setShowNicknames NOTIFY showNicknamesChanged)
+    Q_PROPERTY(bool appLockEnabled READ appLockEnabled NOTIFY appLockChanged)
+    Q_PROPERTY(bool appLocked READ appLocked NOTIFY appLockChanged)
+    Q_PROPERTY(int appLockAutoSeconds READ appLockAutoSeconds WRITE setAppLockAutoSeconds NOTIFY appLockChanged)
     Q_PROPERTY(int fontSizeLevel READ fontSizeLevel WRITE setFontSizeLevel NOTIFY fontSizeLevelChanged)
     Q_PROPERTY(double chatFontPt READ chatFontPt NOTIFY fontSizeLevelChanged)
     Q_PROPERTY(bool showArchived READ showArchived WRITE setShowArchived NOTIFY archivedChanged)
@@ -122,9 +127,11 @@ class Backend : public QObject
     Q_PROPERTY(bool compressImages READ compressImages WRITE setCompressImages NOTIFY compressImagesChanged)
     Q_PROPERTY(bool activeStatusVisible READ activeStatusVisible WRITE setActiveStatusVisible NOTIFY activeStatusChanged)
     Q_PROPERTY(bool sendReadReceipts READ sendReadReceipts WRITE setSendReadReceipts NOTIFY readReceiptsChanged)
+    Q_PROPERTY(bool vibrateOnRing READ vibrateOnRing WRITE setVibrateOnRing NOTIFY vibrateOnRingChanged)
     Q_PROPERTY(QString cacheSizeText READ cacheSizeText NOTIFY cacheStatsChanged)
     Q_PROPERTY(int cacheFileCount READ cacheFileCount NOTIFY cacheStatsChanged)
     Q_PROPERTY(bb::cascades::DataModel *contactsModel READ contactsModel CONSTANT)
+    Q_PROPERTY(int contactsCount READ contactsCount NOTIFY contactsChanged)
     Q_PROPERTY(bool contactSearching READ contactSearching NOTIFY contactSearchingChanged)
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY languageChanged)
     Q_PROPERTY(QVariantMap i18n READ i18n NOTIFY languageChanged)
@@ -270,6 +277,7 @@ public:
     bool callMuted() const;
     bool callCameraEnabled() const;
     bool callSpeaker() const;
+    bool callProximityNear() const;
     QString callDurationText() const;
     bool callMinimized() const;
     bb::cascades::Image remoteVideoImage() const;
@@ -299,9 +307,11 @@ public:
     bool compressImages() const;
     bool activeStatusVisible() const;
     bool sendReadReceipts() const;
+    bool vibrateOnRing() const;
     QString cacheSizeText() const;
     int cacheFileCount() const;
     bb::cascades::DataModel *contactsModel() const;
+    int contactsCount() const;
     bool contactSearching() const;
     QString language() const;
     QVariantMap i18n() const;
@@ -379,6 +389,7 @@ public:
     Q_INVOKABLE QVariantList messageReactionDetails(const QString &messageId) const;
     Q_INVOKABLE QVariantMap nextAudioMessage(const QString &currentPath) const;
     Q_INVOKABLE QString preparePlayableAudioUri(const QString &filePath);
+    Q_INVOKABLE void preparePlayableAudioAsync(const QString &filePath, const QString &title);
     Q_INVOKABLE void retryFailedMessage(const QString &localId);
     Q_INVOKABLE void sendMedia(const QString &filePath);
     Q_INVOKABLE void sendMediaWithCaption(const QString &filePath, const QString &caption);
@@ -424,11 +435,13 @@ public:
     Q_INVOKABLE void leaveActiveGroup();
     Q_INVOKABLE void setActiveThreadAdmin(const QString &contactId, bool isAdmin);
     Q_INVOKABLE void setCompressImages(bool on);
+    Q_INVOKABLE void setVibrateOnRing(bool on);
     Q_INVOKABLE void setActiveStatusVisible(bool on);
     Q_INVOKABLE void setSendReadReceipts(bool on);
     Q_INVOKABLE void setThreadNickname(const QString &contactId, const QString &nickname);
     Q_INVOKABLE void setThreadQuickEmoji(const QString &emoji);
     Q_INVOKABLE void setPinnedMessage(const QString &messageId, bool pin);
+    Q_INVOKABLE void bumpMessage(const QString &messageId);
     Q_INVOKABLE void setThreadDisappearing(int ttlSeconds);
     Q_INVOKABLE void setActiveThreadRestricted(bool restricted);
     Q_INVOKABLE void refreshCacheStats();
@@ -456,10 +469,20 @@ public:
     Q_INVOKABLE void toggleSpeaker();
     Q_INVOKABLE void switchCallCamera();
     Q_INVOKABLE void setCallMinimized(bool minimized);
+    Q_INVOKABLE void setCallSheetOpen(bool open);
     Q_INVOKABLE void setLightMode(bool on);
     Q_INVOKABLE void toggleLightMode();
     Q_INVOKABLE void setCompactMode(bool on);
     Q_INVOKABLE void setShowNicknames(bool on);
+    bool appLockEnabled() const;
+    bool appLocked() const;
+    int appLockAutoSeconds() const;
+    Q_INVOKABLE void setAppLockAutoSeconds(int seconds);
+    Q_INVOKABLE bool setAppLockPin(const QString &pin);
+    Q_INVOKABLE bool disableAppLock(const QString &currentPin);
+    Q_INVOKABLE bool unlockApp(const QString &pin);
+    Q_INVOKABLE void lockAppNow();
+    Q_INVOKABLE void exportActiveThread();
     Q_INVOKABLE void toggleCompactMode();
     Q_INVOKABLE void setLanguage(const QString &lang);
     Q_INVOKABLE void openUrl(const QString &url);
@@ -516,12 +539,14 @@ Q_SIGNALS:
     void highlightedMessageChanged();
     void callHistoryChanged();
     void savedAccountsChanged();
+    void appLockChanged();
     void giphyChanged();
     void gifResultsChanged();
     void stickerResultsChanged();
     void compressImagesChanged();
     void activeStatusChanged();
     void readReceiptsChanged();
+    void vibrateOnRingChanged();
     void cacheStatsChanged();
     void languageChanged();
     void replyChanged();
@@ -531,12 +556,14 @@ Q_SIGNALS:
     void liveLocationChanged();
     void updateChanged();
     void messagePopupChanged();
+    void contactsChanged();
     void contactSearchingChanged();
     void openThreadRequested(const QString &threadId, const QString &threadName, bool encrypted);
     void toast(const QString &message);
     void loginSucceeded();
     void pinSucceeded();
     void messageSent();
+    void audioPrepared(const QString &rawPath, const QString &title, const QString &playableUri);
 
 private Q_SLOTS:
     void probeHealth();
@@ -548,6 +575,7 @@ private Q_SLOTS:
     void onPinFinished();
     void doRefreshThreads();
     void flushThreadsModelRebuild();
+    void flushDrafts();
     void onThreadsFinished();
     void onMoreThreadsFinished();
     void runGlobalSearch();
@@ -585,6 +613,8 @@ private Q_SLOTS:
     void onHeadlessInvokeFinished();
     void onAppFullscreen();
     void onAppBackgrounded();
+    void onAppAsleep();
+    void onAppAwake();
     void onInvoked(const bb::system::InvokeRequest &req);
     void onChildCardDone(const bb::system::CardDoneMessage &message);
     void onGeoTimeout();
@@ -593,7 +623,10 @@ private Q_SLOTS:
     void onVoiceTick();
     void onRotatePhotoFinished();
     void onRemoteVideoFrameReady();
+    void onRemoteVideoIdle();
+    void flushOutboxQueue();
     void onLocalVideoFrameReady();
+    void onAudioDecoded(const QString &rawPath, const QString &title, const QString &playableUri);
     void onUpdateCheckFinished();
     void onUpdateDownloadFinished();
     void onMessagePopupTimeout();
@@ -610,18 +643,24 @@ private Q_SLOTS:
 public:
     void onGeoFix(double lat, double lon);
     void onGeoError(const QString &err);
+    void onProximityChanged(bool near);
 
 private:
     void applyTheme();
+    void updateCallProximity();
+    void updateCallScreenIdleMode();
     void startDaemon();
     void invokeHeadlessStart();
     void acquireUiForegroundLock();
     void releaseUiForegroundLock();
+    void acquireUiAliveLock();
+    void releaseUiAliveLock();
     bool isHeadlessRunning() const;
     void setBusy(bool b);
     void postMessageNotification(const QString &threadId, const QVariantMap &msg);
     void clearThreadNotification(const QString &threadId);
     void showIncomingCallDialog(const QString &callerName, const QString &callType);
+    void showActiveLockCallDialog(const QString &callerName);
     void dismissIncomingCallDialog();
     void stopCallMedia();
     void tryOpenPendingThread();
@@ -662,6 +701,7 @@ private:
     bb::platform::NotificationDialog *m_callNotifDialog;
     bb::system::SystemUiButton *m_callNotifAcceptBtn;
     bb::system::SystemUiButton *m_callNotifDeclineBtn;
+    bool m_inLockCallDialog;
 
     QString m_callState;
     QString m_callCallerName;
@@ -674,12 +714,27 @@ private:
     bool m_callMuted;
     bool m_callCameraEnabled;
     bool m_callSpeaker;
+    bool m_callProximityNear;
+    bool m_callSheetOpen;
+    BpsProximityMonitor *m_callProximity;
     bool m_callMinimized;
     int m_callSeconds;
     QTimer *m_callDurationTimer;
+    QTimer *m_remoteVideoIdleTimer;
     QTimer *m_typingTimer;
     QTimer *m_peerTypingTimer;
     bool m_typingActive;
+    QString m_lastSendThreadId;
+    QString m_lastSendText;
+    QString m_lastSendReplyTo;
+    QVariantList m_outboxQueue;
+    bool m_outboxFlushing;
+    bool m_appLockEnabled;
+    bool m_appLocked;
+    QString m_appLockPinHash;
+    int m_appLockAutoSeconds;
+    qint64 m_backgroundedAtMs;
+    qint64 m_lastSendMs;
     bool m_lightMode;
     bool m_compactMode;
     bool m_showNicknames;
@@ -694,6 +749,7 @@ private:
     bool m_compressImages;
     bool m_activeStatusVisible;
     bool m_sendReadReceipts;
+    bool m_vibrateOnRing;
     QString m_cacheSizeText;
     int m_cacheFileCount;
     QString m_darkPageBg;
@@ -717,6 +773,7 @@ private:
     QTimer *m_threadsRefreshTimer;
     QTimer *m_threadsRebuildTimer;
     QTimer *m_globalSearchTimer;
+    QTimer *m_draftSaveTimer;
     qulonglong m_sinceSeq;
 
     QString m_daemonExePath;
@@ -778,8 +835,11 @@ private:
     bool m_hasMoreHistory;
     bool m_autoLoginTried;
     bool m_appFullscreen;
+    bool m_appAsleep;
     int m_uiFgLockFd;
+    int m_uiAliveLockFd;
     int m_healthMissCount;
+    bool m_healthInFlight;
     bool m_pendingCallAccept;
     bool m_eventsPrimed;
     bool m_updateChecking;

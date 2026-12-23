@@ -34,6 +34,7 @@ type activeCallState struct {
 	info           CallEvent
 	threadID       int64
 	connectedAt    time.Time
+	accepting      bool
 	pc             *webrtc.PeerConnection
 	keys           *RTCCallKeys
 	e2ee           *callE2EESession
@@ -81,6 +82,45 @@ func (a *activeCallState) closeDone() {
 	p2p.forget(a)
 }
 
+// endActiveCall idempotently tears down active if it is still the current call and emits an "ended" event.
+func (m *Manager) endActiveCall(active *activeCallState, reason string, sendHangup bool) {
+	if active == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.activeCall != active {
+		m.mu.Unlock()
+		return
+	}
+	m.activeCall = nil
+	stream := m.rtcStream
+	sessionID := m.rtcSessionID
+	userID := m.userID
+	pc := active.pc
+	seq := active.seq
+	confName := active.info.ConferenceName
+	srvInfo := active.info.ServerInfoData
+	m.recordCompletedCallLocked(active)
+	ended := active.info
+	ended.State = "ended"
+	ended.Reason = reason
+	m.pushEventLocked(Event{Type: "call", Call: &ended})
+	m.mu.Unlock()
+
+	active.closeDone()
+	if pc != nil {
+		_ = pc.Close()
+	}
+	if sendHangup && stream != nil && confName != "" {
+		selfUserID := ""
+		if userID > 0 {
+			selfUserID = strconv.FormatInt(userID, 10)
+		}
+		payload := EncodeHangupRequest(confName, srvInfo, nextRTCTxID(), sessionID, selfUserID, seq+1, 1)
+		go m.sendRPSignalingPayload(stream, payload, "HangupRequest("+reason+")")
+	}
+}
+
 // AcceptCall accepts the current incoming call by negotiating a WebRTC session with Meta's SFU.
 func (m *Manager) AcceptCall(ctx context.Context) (*CallEvent, error) {
 	m.mu.Lock()
@@ -89,9 +129,19 @@ func (m *Manager) AcceptCall(ctx context.Context) (*CallEvent, error) {
 		m.mu.Unlock()
 		return nil, errors.New("no active incoming call")
 	}
+	if active.accepting || active.info.State == "connected" {
+		m.mu.Unlock()
+		return nil, errors.New("call already accepting or connected")
+	}
+	active.accepting = true
 	info := active.info
 	m.mu.Unlock()
-	return m.negotiateJoin(ctx, active, info, nil, false)
+	res, err := m.negotiateJoin(ctx, active, info, nil, false)
+	if err != nil {
+		m.endActiveCall(active, err.Error(), false)
+		return nil, err
+	}
+	return res, nil
 }
 
 // StartCall initiates an outgoing 1-on-1 voice or video call to threadID via Meta RP signaling.
@@ -177,7 +227,7 @@ func (m *Manager) fetchTurnDiscovery(ctx context.Context) *RTCTurnInfo {
 	if err != nil {
 		return nil
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	reqCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
 	headers := httpCli.BuildHeaders(true, false)
 	headers.Set("Referer", baseURL+"/")
@@ -831,10 +881,36 @@ func (m *Manager) createOfferPeerConnection(turn *RTCTurnInfo, streamID string, 
 			}
 		}
 		ev.Msg("WebRTC ICE state")
+		if state == webrtc.ICEConnectionStateFailed {
+			go m.endActiveCall(active, "ice_failed", true)
+		}
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		m.logger.Info().Str("conn_state", state.String()).Msg("WebRTC connection state")
+		switch state {
+		case webrtc.PeerConnectionStateFailed:
+			go m.endActiveCall(active, "connection_failed", true)
+		case webrtc.PeerConnectionStateClosed:
+			go m.endActiveCall(active, "connection_closed", false)
+		case webrtc.PeerConnectionStateDisconnected:
+			go func() {
+				m.mu.RLock()
+				done := active.done
+				m.mu.RUnlock()
+				timer := time.NewTimer(10 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-done:
+					return
+				case <-timer.C:
+				}
+				cur := pc.ConnectionState()
+				if cur == webrtc.PeerConnectionStateDisconnected || cur == webrtc.PeerConnectionStateFailed {
+					m.endActiveCall(active, "connection_lost", true)
+				}
+			}()
+		}
 	})
 
 	pc.OnICEGatheringStateChange(func(state webrtc.ICEGatheringState) {

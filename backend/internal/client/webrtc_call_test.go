@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/pion/webrtc/v4"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 func TestMatchSDPICEParams(t *testing.T) {
@@ -200,6 +201,137 @@ func TestSummarizeVideoSDP(t *testing.T) {
 	}
 	if strings.Contains(got, "opus/48000") || strings.Contains(got, "rtcp-fb") {
 		t.Fatalf("summarizeVideoSDP included unexpected line: %q", got)
+	}
+}
+
+func TestDuplicateRingAndConferenceStateEnded(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.mu.Lock()
+	mgr.userID = 1001
+	orig := &activeCallState{
+		info: CallEvent{
+			State:          "connected",
+			Direction:      "incoming",
+			CallType:       "voice",
+			CallerID:       "2002",
+			ConferenceName: "ROOM:777",
+		},
+		done: make(chan struct{}),
+	}
+	mgr.activeCall = orig
+	mgr.mu.Unlock()
+
+	mgr.handleRPRingRequest(&RTCMessage{
+		Header: RTCHeader{ConferenceName: "ROOM:777", TransactionID: "tx1"},
+		Ring:   &RTCRingRequest{CallerID: "2002", RingType: 0},
+	})
+	mgr.mu.RLock()
+	stillActive := mgr.activeCall
+	mgr.mu.RUnlock()
+	if stillActive != orig {
+		t.Fatalf("duplicate RingRequest replaced activeCall")
+	}
+	select {
+	case <-orig.done:
+		t.Fatalf("duplicate RingRequest closed activeCall.done")
+	default:
+	}
+
+	mgr.handleRPConferenceStateRequest(&RTCMessage{
+		Header:            RTCHeader{ConferenceName: "ROOM:777"},
+		ConferenceVersion: 5,
+		ParticipantStates: map[string]int32{"2002": 10},
+	})
+	mgr.mu.RLock()
+	afterDrop := mgr.activeCall
+	var lastCall *CallEvent
+	for i := len(mgr.events) - 1; i >= 0; i-- {
+		if mgr.events[i].Type == "call" && mgr.events[i].Call != nil {
+			lastCall = mgr.events[i].Call
+			break
+		}
+	}
+	mgr.mu.RUnlock()
+	if afterDrop != nil {
+		t.Fatalf("expected activeCall cleared on peer state 10")
+	}
+	if lastCall == nil || lastCall.State != "ended" {
+		t.Fatalf("expected ended call event, got %+v", lastCall)
+	}
+
+	disc := &activeCallState{
+		info: CallEvent{
+			State:          "connected",
+			Direction:      "incoming",
+			CallType:       "voice",
+			CallerID:       "2002",
+			ConferenceName: "ROOM:778",
+		},
+		done: make(chan struct{}),
+	}
+	mgr.mu.Lock()
+	mgr.activeCall = disc
+	mgr.mu.Unlock()
+	mgr.handleRPConferenceStateRequest(&RTCMessage{
+		Header:            RTCHeader{ConferenceName: "ROOM:778"},
+		ConferenceVersion: 6,
+		ParticipantStates: map[string]int32{"2002": 1},
+	})
+	mgr.mu.RLock()
+	afterDisc := mgr.activeCall
+	mgr.mu.RUnlock()
+	if afterDisc != nil {
+		t.Fatalf("expected activeCall cleared on peer state 1 (DISCONNECTED)")
+	}
+
+	fbCall := &activeCallState{
+		info: CallEvent{
+			State:          "connected",
+			Direction:      "incoming",
+			CallType:       "voice",
+			CallerID:       "2002",
+			ConferenceName: "ROOM:779",
+			ServerInfoData: "srv1",
+		},
+		done: make(chan struct{}),
+	}
+	mgr.mu.Lock()
+	mgr.activeCall = fbCall
+	mgr.mu.Unlock()
+	mgr.handleWAEvent(&events.FBCallEvent{
+		EventType:      "ended",
+		ServerInfoData: "srv1",
+	})
+	mgr.mu.RLock()
+	afterFB := mgr.activeCall
+	mgr.mu.RUnlock()
+	if afterFB != nil {
+		t.Fatalf("expected activeCall cleared on FBCallEvent ended")
+	}
+
+	ringing := &activeCallState{
+		info: CallEvent{
+			State:          "ringing",
+			Direction:      "incoming",
+			CallType:       "voice",
+			CallerID:       "2002",
+			ConferenceName: "ROOM:780",
+		},
+		done: make(chan struct{}),
+	}
+	mgr.mu.Lock()
+	mgr.activeCall = ringing
+	mgr.mu.Unlock()
+	mgr.handleRPConferenceStateRequest(&RTCMessage{
+		Header:            RTCHeader{ConferenceName: "ROOM:780"},
+		ConferenceVersion: 1,
+		ParticipantStates: map[string]int32{"1001": 1, "2002": 9},
+	})
+	mgr.mu.RLock()
+	afterRing := mgr.activeCall
+	mgr.mu.RUnlock()
+	if afterRing != ringing {
+		t.Fatalf("expected incoming ringing call preserved when selfSt==1")
 	}
 }
 

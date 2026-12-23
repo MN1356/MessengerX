@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QNetworkReply>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <opus/opus.h>
@@ -413,8 +414,14 @@ bool decodeOggOpusToWav(const QString &srcPath, const QString &wavPath)
     bool seenHead = false;
     bool seenTags = false;
     OpusDecoder *dec = 0;
-    QByteArray pcmBytes;
+    quint32 totalPcmBytes = 0;
     QByteArray packet;
+
+    const QString tmpPath = wavPath + ".tmp";
+    QFile outFile(tmpPath);
+    bool outOpen = false;
+    unsigned char hdr[44];
+    std::memset(hdr, 0, sizeof(hdr));
 
     int pos = 0;
     while (pos + 27 <= total) {
@@ -452,13 +459,21 @@ bool decodeOggOpusToWav(const QString &srcPath, const QString &wavPath)
                             }
                             return false;
                         }
+                        if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+                            outFile.write(reinterpret_cast<const char *>(hdr), 44) != 44) {
+                            opus_decoder_destroy(dec);
+                            outFile.close();
+                            QFile::remove(tmpPath);
+                            return false;
+                        }
+                        outOpen = true;
                         seenHead = true;
                     } else {
                         return false;
                     }
                 } else if (!seenTags && packet.startsWith("OpusTags")) {
                     seenTags = true;
-                } else if (dec && !packet.isEmpty()) {
+                } else if (dec && outOpen && !packet.isEmpty()) {
                     seenTags = true;
                     opus_int16 pcmFrame[5760 * 2];
                     const int decoded = opus_decode(
@@ -476,10 +491,17 @@ bool decodeOggOpusToWav(const QString &srcPath, const QString &wavPath)
                             startSample = toSkip;
                         }
                         if (startSample < decoded) {
-                            const int countSamples = (decoded - startSample) * channels;
-                            pcmBytes.append(
+                            const int writeBytes = (decoded - startSample) * channels * static_cast<int>(sizeof(opus_int16));
+                            const qint64 w = outFile.write(
                                 reinterpret_cast<const char *>(pcmFrame + startSample * channels),
-                                countSamples * static_cast<int>(sizeof(opus_int16)));
+                                writeBytes);
+                            if (w != writeBytes) {
+                                opus_decoder_destroy(dec);
+                                outFile.close();
+                                QFile::remove(tmpPath);
+                                return false;
+                            }
+                            totalPcmBytes += static_cast<quint32>(writeBytes);
                         }
                     }
                 }
@@ -493,13 +515,16 @@ bool decodeOggOpusToWav(const QString &srcPath, const QString &wavPath)
         opus_decoder_destroy(dec);
         dec = 0;
     }
-    if (!seenHead || pcmBytes.isEmpty()) {
+    if (!seenHead || !outOpen || totalPcmBytes == 0) {
+        if (outOpen) {
+            outFile.close();
+            QFile::remove(tmpPath);
+        }
         return false;
     }
 
-    unsigned char hdr[44];
     std::memcpy(hdr + 0, "RIFF", 4);
-    writeLe32(hdr + 4, static_cast<quint32>(36 + pcmBytes.size()));
+    writeLe32(hdr + 4, static_cast<quint32>(36 + totalPcmBytes));
     std::memcpy(hdr + 8, "WAVE", 4);
     std::memcpy(hdr + 12, "fmt ", 4);
     writeLe32(hdr + 16, 16);
@@ -510,21 +535,15 @@ bool decodeOggOpusToWav(const QString &srcPath, const QString &wavPath)
     writeLe16(hdr + 32, static_cast<quint16>(channels * 2));
     writeLe16(hdr + 34, 16);
     std::memcpy(hdr + 36, "data", 4);
-    writeLe32(hdr + 40, static_cast<quint32>(pcmBytes.size()));
+    writeLe32(hdr + 40, totalPcmBytes);
 
-    const QString tmpPath = wavPath + ".tmp";
-    QFile outFile(tmpPath);
-    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    const qint64 w1 = outFile.write(reinterpret_cast<const char *>(hdr), 44);
-    const qint64 w2 = outFile.write(pcmBytes);
-    outFile.flush();
-    outFile.close();
-    if (w1 != 44 || w2 != pcmBytes.size()) {
+    if (!outFile.seek(0) || outFile.write(reinterpret_cast<const char *>(hdr), 44) != 44) {
+        outFile.close();
         QFile::remove(tmpPath);
         return false;
     }
+    outFile.flush();
+    outFile.close();
     QFile::remove(wavPath);
     if (!QFile::rename(tmpPath, wavPath)) {
         QFile::remove(tmpPath);
@@ -533,7 +552,82 @@ bool decodeOggOpusToWav(const QString &srcPath, const QString &wavPath)
     return true;
 }
 
+class AudioDecodeWorker : public QThread
+{
+public:
+    AudioDecodeWorker(QObject *owner, const QString &rawPath, const QString &title, const QString &srcPath, const QString &wavPath)
+        : QThread(owner)
+        , m_owner(owner)
+        , m_rawPath(rawPath)
+        , m_title(title)
+        , m_srcPath(srcPath)
+        , m_wavPath(wavPath)
+    {
+    }
+
+protected:
+    virtual void run()
+    {
+        const bool ok = decodeOggOpusToWav(m_srcPath, m_wavPath);
+        const QString uri = QUrl::fromLocalFile(ok ? m_wavPath : m_srcPath).toString();
+        if (m_owner) {
+            QMetaObject::invokeMethod(
+                m_owner,
+                "onAudioDecoded",
+                Qt::QueuedConnection,
+                Q_ARG(QString, m_rawPath),
+                Q_ARG(QString, m_title),
+                Q_ARG(QString, uri));
+        }
+        deleteLater();
+    }
+
+private:
+    QObject *m_owner;
+    QString m_rawPath;
+    QString m_title;
+    QString m_srcPath;
+    QString m_wavPath;
+};
+
 } // namespace
+
+void Backend::onAudioDecoded(const QString &rawPath, const QString &title, const QString &playableUri)
+{
+    emit audioPrepared(rawPath, title, playableUri);
+}
+
+void Backend::preparePlayableAudioAsync(const QString &filePath, const QString &title)
+{
+    QString clean = filePath.trimmed();
+    if (clean.startsWith("file://")) {
+        clean = clean.mid(7);
+    }
+    if (clean.isEmpty()) {
+        return;
+    }
+    QFileInfo fi(clean);
+    if (!fi.exists() || fi.size() <= 0) {
+        return;
+    }
+    QFile f(clean);
+    if (f.open(QIODevice::ReadOnly)) {
+        const QByteArray head = f.read(128);
+        f.close();
+        if (head.startsWith("OggS") && head.contains("OpusHead")) {
+            const QString wavPath = clean + ".pcm.wav";
+            QFileInfo wfi(wavPath);
+            if (wfi.exists() && wfi.size() > 44) {
+                emit audioPrepared(filePath.trimmed(), title, QUrl::fromLocalFile(wavPath).toString());
+                return;
+            }
+            AudioDecodeWorker *worker = new AudioDecodeWorker(this, filePath.trimmed(), title, clean, wavPath);
+            worker->start();
+            return;
+        }
+    }
+    emit audioPrepared(filePath.trimmed(), title, QUrl::fromLocalFile(clean).toString());
+}
 
 QString Backend::preparePlayableAudioUri(const QString &filePath)
 {

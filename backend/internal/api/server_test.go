@@ -548,6 +548,7 @@ func (f *fakeService) SetPinnedMessage(_ context.Context, _ int64, _ string, pin
 	f.mu.Unlock()
 	return nil
 }
+func (f *fakeService) BumpMessage(_ context.Context, _ int64, _ string) error { return nil }
 func (f *fakeService) SetDisappearing(_ context.Context, _ int64, _ int64) error { return nil }
 func (f *fakeService) MarkUnread(_ context.Context, _ int64) error               { return nil }
 func (f *fakeService) RestrictThread(_ context.Context, _ int64, restricted bool) error {
@@ -1159,5 +1160,31 @@ func TestPinAndRestrictFieldAliases(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK || !svc.lastRestricted {
 		t.Fatalf("POST /restrict with restricted=true failed: code=%d restricted=%v", res.StatusCode, svc.lastRestricted)
+	}
+}
+
+func TestRemoveParticipantMalformedJSONReturns400(t *testing.T) {
+	svc := newFakeService()
+	_, _ = svc.Login(context.Background(), "xs", "1", "datr")
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Post(srv.URL+"/threads/42/participants/remove", "application/json", bytes.NewBufferString(`{bad json`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed JSON, got %d", res.StatusCode)
+	}
+
+	// Empty body (io.EOF) remains allowed for leaving a group.
+	res, err = http.Post(srv.URL+"/threads/42/participants/remove", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on empty body leave-group, got %d", res.StatusCode)
 	}
 }

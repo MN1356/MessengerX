@@ -2,7 +2,7 @@ TEMPLATE = app
 TARGET = Messenger10Headless
 CONFIG += qt warn_on release
 CONFIG -= cascades10
-QT += network declarative
+QT += network
 QT -= gui
 
 LIBS += -lbbsystem -lbb -lbbplatform -lbbdata -lbbpim -lunifieddatasourcec

@@ -179,6 +179,36 @@ func (s *callE2EESession) EncryptE2eeKey(
 	return EncodeE2eeKeyData(selfEndpointID, ct.Serialize(), isPreKey), isPreKey, nil
 }
 
+// EncryptE2eeAck encrypts a Signal-level "ack" back to peerEndpointID on the session established by DecryptE2eeKey.
+func (s *callE2EESession) EncryptE2eeAck(ctx context.Context, selfEndpointID, peerEndpointID string) ([]byte, error) {
+	if peerEndpointID == "" {
+		return nil, errors.New("E2eeKey ack missing peer endpoint")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	addr := protocol.NewSignalAddress(peerEndpointID, 1)
+	st := s.store
+	if has, err := st.ContainsSession(ctx, addr); err != nil || !has {
+		if s.txStore != nil {
+			if hasTx, errTx := s.txStore.ContainsSession(ctx, addr); errTx == nil && hasTx {
+				st = s.txStore
+			} else {
+				return nil, errors.New("no signal session for E2eeKey ack")
+			}
+		} else {
+			return nil, errors.New("no signal session for E2eeKey ack")
+		}
+	}
+	builder := session.NewBuilder(st, st, st, st, addr, s.ser)
+	cipher := session.NewCipher(builder, addr)
+	ct, err := cipher.Encrypt(ctx, []byte("ack"))
+	if err != nil {
+		return nil, fmt.Errorf("encrypt E2eeKey ack: %w", err)
+	}
+	return EncodeE2eeKeyData(selfEndpointID, ct.Serialize(), ct.Type() == protocol.PREKEY_TYPE), nil
+}
+
 type callSignalStore struct {
 	ser          *serialize.Serializer
 	identityPair *identity.KeyPair

@@ -15,6 +15,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
@@ -71,7 +72,7 @@ func (m *Manager) React(ctx context.Context, threadID int64, messageID, emoji st
 	connected := m.connected
 	m.mu.Unlock()
 
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 
 	if !connected {
 		return nil
@@ -190,7 +191,7 @@ func (m *Manager) Unsend(ctx context.Context, threadID int64, messageID string) 
 	connected := m.connected
 	m.mu.Unlock()
 
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 
 	if !connected {
 		return nil
@@ -284,7 +285,7 @@ func (m *Manager) EditMessage(ctx context.Context, threadID int64, messageID, ne
 	m.mu.Unlock()
 
 	if !connected {
-		go m.persistCacheSnapshot()
+		m.schedulePersistCacheSnapshot()
 		return nil
 	}
 
@@ -336,7 +337,7 @@ func (m *Manager) EditMessage(ctx context.Context, threadID int64, messageID, ne
 		m.mu.Unlock()
 		return fmt.Errorf("edit message: %w", sendErr)
 	}
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 	return nil
 }
 
@@ -476,7 +477,7 @@ func (m *Manager) SearchContacts(ctx context.Context, query string) ([]ContactVi
 		m.contactsSynced = true
 		if err == nil && resp != nil {
 			m.ingestTableLocked(resp, true)
-			go m.persistCacheSnapshot()
+			m.schedulePersistCacheSnapshot()
 		}
 		m.mu.Unlock()
 	}
@@ -1002,8 +1003,103 @@ func (m *Manager) CreateGroup(ctx context.Context, participantIDs []int64, name 
 		out = Thread{ID: realThreadID, Name: fallback}
 	}
 	m.mu.RUnlock()
-	go m.persistCacheSnapshot()
+	m.schedulePersistCacheSnapshot()
 	return &out, nil
+}
+
+// BumpMessage pushes an existing message back to the bottom of an E2EE chat.
+func (m *Manager) BumpMessage(ctx context.Context, threadID int64, messageID string) error {
+	messageID = strings.TrimSpace(messageID)
+	if threadID <= 0 || messageID == "" {
+		return fmt.Errorf("%w: thread_id and message_id are required", ErrBadInput)
+	}
+	m.mu.Lock()
+	if !m.loggedIn {
+		m.mu.Unlock()
+		return ErrNotLoggedIn
+	}
+	th, ok := m.threads[threadID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrThreadNotFound
+	}
+	if !th.Encrypted {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: bump is only supported in E2EE chats", ErrBadInput)
+	}
+	var targetMsg *Message
+	for _, msg := range m.messages[threadID] {
+		if msg != nil && msg.ID == messageID {
+			targetMsg = msg
+			break
+		}
+	}
+	if targetMsg == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: message not found", ErrBadInput)
+	}
+	if targetMsg.Kind == "unsent" || targetMsg.Kind == "call" {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: cannot bump this message", ErrBadInput)
+	}
+	targetIsSelf := targetMsg.IsSelf
+	targetSenderID := targetMsg.SenderID
+	threadType := th.ThreadType
+	selfID := m.userID
+	selfName := m.userName
+	m.mu.Unlock()
+
+	server := waTypes.MessengerServer
+	if threadType == int64(table.ENCRYPTED_OVER_WA_GROUP) {
+		server = waTypes.GroupServer
+	}
+	chatJID := waTypes.JID{
+		User:   strconv.FormatInt(threadID, 10),
+		Server: server,
+	}
+	key := &waCommon.MessageKey{
+		RemoteJID: proto.String(chatJID.String()),
+		FromMe:    proto.Bool(targetIsSelf),
+		ID:        proto.String(messageID),
+	}
+	if server == waTypes.GroupServer && !targetIsSelf && targetSenderID > 0 {
+		part := waTypes.JID{User: strconv.FormatInt(targetSenderID, 10), Server: waTypes.MessengerServer}.String()
+		key.Participant = proto.String(part)
+	}
+	waMsg := &waArmadilloApplication.Armadillo{
+		Payload: &waArmadilloApplication.Armadillo_Payload{
+			Payload: &waArmadilloApplication.Armadillo_Payload_Content{
+				Content: &waArmadilloApplication.Armadillo_Content{
+					Content: &waArmadilloApplication.Armadillo_Content_BumpExistingMessage_{
+						BumpExistingMessage: &waArmadilloApplication.Armadillo_Content_BumpExistingMessage{
+							Key: key,
+						},
+					},
+				},
+			},
+		},
+	}
+	bumpID := strconv.FormatInt(methods.GenerateEpochID()&^(0x1f<<17), 10)
+	if _, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, nil, whatsmeow.SendRequestExtra{
+		ID: bumpID,
+	}); err != nil {
+		return fmt.Errorf("send bump message: %w", err)
+	}
+	nowMs := time.Now().UnixMilli()
+	bumped := &Message{
+		ID:          bumpID,
+		ThreadID:    threadID,
+		SenderID:    selfID,
+		SenderName:  selfName,
+		IsSelf:      true,
+		Text:        "Bumped a message",
+		TimestampMs: nowMs,
+	}
+	m.mu.Lock()
+	m.upsertMessageLocked(bumped, true)
+	m.mu.Unlock()
+	m.schedulePersistCacheSnapshot()
+	return nil
 }
 
 // SetTyping updates typing presence for a thread.
