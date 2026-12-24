@@ -1017,6 +1017,10 @@ func compressOutgoingImage(media *outgoingMediaData) {
 			dh = 1
 		}
 	}
+	hasAlpha := imageHasAlpha(src)
+	if hasAlpha && dw == sw && dh == sh && strings.EqualFold(media.mimeType, "image/png") {
+		return
+	}
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
 	for y := 0; y < dh; y++ {
 		sy := b.Min.Y + y*sh/dh
@@ -1026,6 +1030,23 @@ func compressOutgoingImage(media *outgoingMediaData) {
 		}
 	}
 	var buf bytes.Buffer
+	if hasAlpha {
+		if err := png.Encode(&buf, dst); err != nil {
+			return
+		}
+		if buf.Len() > 0 && (dw != sw || dh != sh || !strings.EqualFold(media.mimeType, "image/png") || buf.Len() < len(media.data)) {
+			media.data = buf.Bytes()
+			media.mimeType = "image/png"
+			media.width = uint32(dw)
+			media.height = uint32(dh)
+			base := strings.TrimSuffix(media.fileName, filepath.Ext(media.fileName))
+			if base == "" {
+				base = "photo"
+			}
+			media.fileName = base + ".png"
+		}
+		return
+	}
 	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82}); err != nil {
 		return
 	}

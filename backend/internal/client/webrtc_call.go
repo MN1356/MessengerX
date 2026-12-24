@@ -567,6 +567,9 @@ func (m *Manager) negotiateJoin(ctx context.Context, active *activeCallState, in
 	if !outgoing && active.connectedAt.IsZero() {
 		active.connectedAt = time.Now()
 	}
+	if !active.connectedAt.IsZero() {
+		info.ConnectedAt = active.connectedAt.Unix()
+	}
 	active.pc = pc
 	active.audioTrack = audioTrack
 	active.videoTrack = videoTrack

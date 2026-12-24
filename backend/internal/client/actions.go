@@ -161,30 +161,7 @@ func (m *Manager) Unsend(ctx context.Context, threadID int64, messageID string) 
 		m.mu.Unlock()
 		return ErrThreadNotFound
 	}
-	for _, msg := range m.messages[threadID] {
-		if msg != nil && msg.ID == messageID {
-			msg.Text = "Message unsent"
-			msg.Kind = "unsent"
-			msg.CallType = ""
-			msg.CallMissed = false
-			msg.FileName = ""
-			msg.FileSize = 0
-			msg.FileMime = ""
-			msg.FilePath = ""
-			msg.ImagePath = ""
-			msg.LinkURL = ""
-			msg.LinkTitle = ""
-			msg.LinkDesc = ""
-			msg.LinkImagePath = ""
-			msg.ReplyToID = ""
-			msg.ReplyToSender = ""
-			msg.ReplyToText = ""
-			msg.Reactions = nil
-			cp := cloneMessage(msg)
-			m.pushEventLocked(Event{Type: "message", ThreadID: threadID, Message: &cp})
-			break
-		}
-	}
+	m.markMessageUnsentLocked(threadID, messageID, true)
 	isEncrypted := th.Encrypted
 	threadType := th.ThreadType
 	cli := m.cli

@@ -46,6 +46,8 @@ Page {
     property bool showScrollBottomBtn: false
     property string reactionDetailMsgId: ""
     property string pendingVideoMsgId: ""
+    property bool quickLikeHolding: false
+    property int quickLikeLevel: 0
 
     signal backRequested()
 
@@ -56,6 +58,9 @@ Page {
         if (typeof emojiPicker !== "undefined" && emojiPicker && emojiPicker.cleanup) {
             emojiPicker.cleanup();
         }
+        quickLikeTimer.stop();
+        chatPage.quickLikeHolding = false;
+        chatPage.quickLikeLevel = 0;
     }
 
     function scrollToNewestOnSend() {
@@ -454,7 +459,7 @@ Page {
         } else {
             var lines = [];
             for (var j = 0; j < parts.length; ++j) {
-                var who = parts[j].is_self ? "You" : parts[j].sender_name;
+                var who = parts[j].is_self ? backend.i18n.youWord : parts[j].sender_name;
                 lines.push((who.length > 0 ? (who + ": ") : "") + parts[j].text);
             }
             backend.copyText(lines.join("\n"));
@@ -1045,7 +1050,7 @@ Page {
             ]
             ImageView {
                 imageSource: "asset:///icons/ic_info.png"
-                filterColor: Color.create(backend.activeThreadAccentColor)
+                filterColor: backend.activeThreadAccentColor.length > 0 ? Color.create(backend.activeThreadAccentColor) : Color.create("#0084FF")
                 loadEffect: ImageViewLoadEffect.None
                 preferredWidth: ui.du(3.2)
                 preferredHeight: ui.du(3.2)
@@ -1175,7 +1180,7 @@ Page {
             property string highlightedId: backend.highlightedMessageId
             property string accentColor: backend.activeThreadAccentColor
             property variant waveColorSelf: Color.create("#FFFFFF")
-            property variant waveColorActive: Color.create(msgList.accentColor)
+            property variant waveColorActive: msgList.accentColor.length > 0 ? Color.create(msgList.accentColor) : Color.create("#0084FF")
             property variant waveColorIdle: Color.create(backend.primaryText)
             property string playingPath: chatPage.playingAudioPath
             property bool audioIsPlaying: chatPage.voiceIsPlaying
@@ -1284,6 +1289,18 @@ Page {
 
             function openLink(url) {
                 backend.openUrl(url);
+            }
+
+            function openLinkIn(url) {
+                backend.openUrlIn(url);
+            }
+
+            function firstUrlInText(txt) {
+                if (!txt) {
+                    return "";
+                }
+                var m = ("" + txt).match(/https?:\/\/[^\s<>"]+/i);
+                return m ? m[0] : "";
             }
 
             function openFile(path, name, mime) {
@@ -1734,7 +1751,7 @@ Page {
                         }
                         contextActions: [
                             ActionSet {
-                                title: ListItemData.is_self ? "You" : (ListItemData.sender_name || "")
+                                title: ListItemData.is_self ? backend.i18n.youWord : (ListItemData.sender_name || "")
                                 subtitle: ListItemData.timeLabel || ""
                                 actions: [
                                     ActionItem {
@@ -1750,8 +1767,21 @@ Page {
                                         imageSource: "asset:///icons/ic_reply.png"
                                         enabled: backend.connected && ListItemData.id && ListItemData.id.length > 0 && ListItemData.kind != "unsent"
                                         onTriggered: {
-                                            var sName = ListItemData.is_self ? "You" : (ListItemData.sender_name || "");
+                                            var sName = ListItemData.is_self ? backend.i18n.youWord : (ListItemData.sender_name || "");
                                             msgRow.ListItem.view.replyMsg(ListItemData.id, sName, ListItemData.text || "");
+                                        }
+                                    },
+                                    ActionItem {
+                                        title: backend.i18n.openInTitle
+                                        imageSource: "asset:///icons/ic_info.png"
+                                        enabled: ListItemData.kind != "unsent" && ((ListItemData.link_url && ListItemData.link_url.length > 0) || (msgRow.ListItem.view && msgRow.ListItem.view.firstUrlInText(ListItemData.text).length > 0))
+                                        onTriggered: {
+                                            var u = (ListItemData.link_url && ListItemData.link_url.length > 0)
+                                                ? ListItemData.link_url
+                                                : msgRow.ListItem.view.firstUrlInText(ListItemData.text);
+                                            if (u && u.length > 0) {
+                                                msgRow.ListItem.view.openLinkIn(u);
+                                            }
                                         }
                                     },
                                     ActionItem {
@@ -1853,6 +1883,7 @@ Page {
 
                         Container {
                             id: bubbleWrap
+                            property bool noBubbleBg: !!ListItemData.photo_only && !(ListItemData.reply_to_id && ListItemData.reply_to_id.length > 0) && !(ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0)
                             property bool hasTail: !ListItemData.grouped_below && !ListItemData.photo_only
                             maxWidth: msgRow.ListItem.view.bubbleMaxW
                             layout: DockLayout {
@@ -1868,7 +1899,7 @@ Page {
                             ]
 
                             ImageView {
-                                visible: ListItemData.is_self && (!msgRow.ListItem.view || msgRow.ListItem.view.accentColor === "#0084FF")
+                                visible: !bubbleWrap.noBubbleBg && ListItemData.is_self && (!msgRow.ListItem.view || msgRow.ListItem.view.accentColor === "#0084FF")
                                 imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_out_tail_glow.amd" : "asset:///icons/msg_box_glow.amd"
                                 loadEffect: ImageViewLoadEffect.None
                                 horizontalAlignment: HorizontalAlignment.Fill
@@ -1876,7 +1907,7 @@ Page {
                             }
 
                             ImageView {
-                                visible: ListItemData.is_self && msgRow.ListItem.view && msgRow.ListItem.view.accentColor !== "#0084FF"
+                                visible: !bubbleWrap.noBubbleBg && ListItemData.is_self && msgRow.ListItem.view && msgRow.ListItem.view.accentColor !== "#0084FF"
                                 imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_out_tail.amd" : "asset:///icons/msg_box.amd"
                                 filterColor: Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF")
                                 loadEffect: ImageViewLoadEffect.None
@@ -1885,7 +1916,7 @@ Page {
                             }
 
                             ImageView {
-                                visible: !ListItemData.is_self
+                                visible: !bubbleWrap.noBubbleBg && !ListItemData.is_self
                                 imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_in_tail.amd" : "asset:///icons/msg_box.amd"
                                 filterColor: Color.create(backend.incomingBubbleBg)
                                 loadEffect: ImageViewLoadEffect.None
@@ -1894,10 +1925,10 @@ Page {
                             }
 
                             Container {
-                                leftPadding: ListItemData.photo_only ? ui.du(0.45) : ui.du(1.35)
-                                rightPadding: ListItemData.photo_only ? ui.du(0.45) : ui.du(1.35)
-                                topPadding: ListItemData.photo_only ? ui.du(0.45) : ui.du(0.85)
-                                bottomPadding: (ListItemData.photo_only ? ui.du(0.45) : (ListItemData.show_time ? ui.du(0.75) : ui.du(0.85))) + (bubbleWrap.hasTail ? ui.px(16) : 0)
+                                leftPadding: bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : ui.du(1.35))
+                                rightPadding: bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : ui.du(1.35))
+                                topPadding: bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : ui.du(0.85))
+                                bottomPadding: (bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : (ListItemData.show_time ? ui.du(0.75) : ui.du(0.85)))) + (bubbleWrap.hasTail ? ui.px(16) : 0)
                                 layout: StackLayout {
                                     orientation: LayoutOrientation.TopToBottom
                                 }
@@ -2355,6 +2386,20 @@ Page {
                                 Container {
                                     visible: !ListItemData.is_audio && ListItemData.text && ListItemData.text.length > 0 && ListItemData.kind != "call" && ListItemData.kind != "poll"
                                     horizontalAlignment: HorizontalAlignment.Fill
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                if (ListItemData.kind != "unsent") {
+                                                    var u = (ListItemData.link_url && ListItemData.link_url.length > 0)
+                                                        ? ListItemData.link_url
+                                                        : msgRow.ListItem.view.firstUrlInText(ListItemData.text);
+                                                    if (u && u.length > 0) {
+                                                        msgRow.ListItem.view.openLink(u);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
                                     Label {
                                         horizontalAlignment: HorizontalAlignment.Fill
                                         text: ListItemData.text || ""
@@ -2371,7 +2416,7 @@ Page {
                                 }
 
                                 Container {
-                                    visible: (ListItemData.link_title && ListItemData.link_title.length > 0) || (ListItemData.link_url && ListItemData.link_url.length > 0)
+                                    visible: ListItemData.kind != "unsent" && ((ListItemData.link_title && ListItemData.link_title.length > 0) || (ListItemData.link_url && ListItemData.link_url.length > 0))
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     topMargin: ui.du(0.6)
                                     bottomMargin: ui.du(0.3)
@@ -2380,8 +2425,11 @@ Page {
                                     gestureHandlers: [
                                         TapHandler {
                                             onTapped: {
-                                                if (ListItemData.link_url && ListItemData.link_url.length > 0) {
-                                                    msgRow.ListItem.view.openLink(ListItemData.link_url);
+                                                var u = (ListItemData.link_url && ListItemData.link_url.length > 0)
+                                                    ? ListItemData.link_url
+                                                    : msgRow.ListItem.view.firstUrlInText(ListItemData.text);
+                                                if (u && u.length > 0) {
+                                                    msgRow.ListItem.view.openLink(u);
                                                 }
                                             }
                                         }
@@ -2475,7 +2523,7 @@ Page {
                                         text: ListItemData.timeLabel + ((ListItemData.is_self && !ListItemData.send_failed && ListItemData.receipt_status && ListItemData.receipt_status.length > 0) ? (" · " + ListItemData.receipt_status) : "")
                                         textStyle {
                                             fontSize: FontSize.XXSmall
-                                            color: ListItemData.send_failed ? Color.create("#FCA5A5") : (ListItemData.is_self ? Color.create("#D6EAFF") : Color.create(backend.secondaryText))
+                                            color: ListItemData.send_failed ? Color.create("#FCA5A5") : ((ListItemData.is_self && !bubbleWrap.noBubbleBg) ? Color.create("#D6EAFF") : Color.create(backend.secondaryText))
                                         }
                                     }
                                 }
@@ -2650,6 +2698,41 @@ Page {
                             fontWeight: FontWeight.Bold
                             color: Color.create("#0084FF")
                         }
+                    }
+                }
+            }
+
+            // Live growing preview while press-and-holding Quick Reaction (Small -> Medium -> Large)
+            Container {
+                visible: chatPage.quickLikeHolding && chatPage.quickLikeLevel > 0
+                horizontalAlignment: HorizontalAlignment.Right
+                verticalAlignment: VerticalAlignment.Bottom
+                rightPadding: ui.du(1.4)
+                bottomPadding: ui.du(1.4)
+                layout: DockLayout {}
+                ImageView {
+                    visible: !backend.activeThreadHasCustomEmoji
+                    imageSource: "asset:///icons/btn_like_default.png"
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: chatPage.quickLikeLevel >= 3 ? ui.du(13.8) : (chatPage.quickLikeLevel === 2 ? ui.du(10.0) : ui.du(6.8))
+                    preferredHeight: chatPage.quickLikeLevel >= 3 ? ui.du(13.8) : (chatPage.quickLikeLevel === 2 ? ui.du(10.0) : ui.du(6.8))
+                }
+                ImageView {
+                    visible: backend.activeThreadHasCustomEmoji && backend.emojiAssetUrl(backend.activeThreadCustomEmoji).length > 0
+                    imageSource: backend.emojiAssetUrl(backend.activeThreadCustomEmoji)
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: chatPage.quickLikeLevel >= 3 ? ui.du(12.6) : (chatPage.quickLikeLevel === 2 ? ui.du(9.0) : ui.du(6.0))
+                    preferredHeight: chatPage.quickLikeLevel >= 3 ? ui.du(12.6) : (chatPage.quickLikeLevel === 2 ? ui.du(9.0) : ui.du(6.0))
+                }
+                Label {
+                    visible: backend.activeThreadHasCustomEmoji && backend.emojiAssetUrl(backend.activeThreadCustomEmoji).length === 0
+                    text: backend.activeThreadCustomEmoji
+                    textStyle {
+                        base: chatPage.emojiStyle
+                        fontSize: chatPage.quickLikeLevel >= 3 ? FontSize.XXLarge : (chatPage.quickLikeLevel === 2 ? FontSize.XLarge : FontSize.Large)
+                        color: Color.create(backend.primaryText)
                     }
                 }
             }
@@ -3389,22 +3472,45 @@ Page {
                     preferredHeight: ui.du(6.6)
                     layout: DockLayout {
                     }
-                    gestureHandlers: [
-                        TapHandler {
-                            onTapped: {
-                                if (backend.connected) {
-                                    chatPage.sendQuickLike(0);
+                    attachedObjects: [
+                        QTimer {
+                            id: quickLikeTimer
+                            interval: 420
+                            singleShot: false
+                            onTimeout: {
+                                if (!chatPage.quickLikeHolding) {
+                                    quickLikeTimer.stop();
+                                    return;
                                 }
-                            }
-                        },
-                        LongPressHandler {
-                            onLongPressed: {
-                                if (backend.connected) {
-                                    chatPage.sendQuickLike(3);
+                                if (chatPage.quickLikeLevel < 3) {
+                                    chatPage.quickLikeLevel = chatPage.quickLikeLevel + 1;
+                                } else {
+                                    quickLikeTimer.stop();
                                 }
                             }
                         }
                     ]
+                    onTouch: {
+                        if (event.isDown()) {
+                            if (backend.connected) {
+                                chatPage.quickLikeHolding = true;
+                                chatPage.quickLikeLevel = 1;
+                                quickLikeTimer.start();
+                            }
+                        } else if (event.isUp()) {
+                            if (chatPage.quickLikeHolding) {
+                                quickLikeTimer.stop();
+                                var sz = chatPage.quickLikeLevel;
+                                chatPage.quickLikeHolding = false;
+                                chatPage.quickLikeLevel = 0;
+                                chatPage.sendQuickLike(sz);
+                            }
+                        } else if (event.isCancel()) {
+                            quickLikeTimer.stop();
+                            chatPage.quickLikeHolding = false;
+                            chatPage.quickLikeLevel = 0;
+                        }
+                    }
                     ImageView {
                         visible: !backend.activeThreadHasCustomEmoji
                         imageSource: "asset:///icons/btn_like_default.png"

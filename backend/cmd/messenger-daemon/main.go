@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,6 +33,33 @@ func main() {
 	mw := zerolog.MultiLevelWriter(os.Stderr, logs)
 	logger := zerolog.New(mw).With().Timestamp().Logger().Level(zerolog.InfoLevel)
 	installBB10DNSFallback(logger)
+
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		logger.Fatal().Err(err).Msg("Failed to create data directory")
+	}
+	lockPath := filepath.Join(*dataDir, "daemon.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		logger.Fatal().Err(err).Msg("Failed to open daemon lock file")
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			logger.Info().Msg("Another messenger-daemon instance holds daemon.lock, exiting")
+			return
+		}
+		logger.Warn().Err(err).Msg("Failed to acquire daemon.lock, continuing with port check")
+	}
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		if strings.Contains(err.Error(), "address already in use") {
+			logger.Info().Str("addr", *addr).Msg("Another messenger-daemon instance is already listening, exiting")
+			return
+		}
+		logger.Fatal().Err(err).Str("addr", *addr).Msg("Failed to bind HTTP listen address")
+	}
+
 	apiToken, err := loadOrCreateAPIToken(*dataDir)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("Failed to initialize local API auth token")
@@ -84,7 +112,7 @@ func main() {
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info().Str("addr", *addr).Msg("messenger-daemon listening")
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)

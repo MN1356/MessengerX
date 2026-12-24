@@ -1105,6 +1105,17 @@ func TestResolveCallerNameAcrossWAThreadMap(t *testing.T) {
 	if got := mgr.resolveCallerNameLocked(2002); got != "Bob FB" {
 		t.Fatalf("expected reverse mapped contact name %q, got %q", "Bob FB", got)
 	}
+
+	mgr.threads[1002] = &Thread{
+		ID:           1002,
+		Name:         "Bob FB",
+		PeerNickname: "Bobby",
+		AvatarPath:   "/tmp/bob.png",
+	}
+	nick, av := mgr.resolveCallerMetaLocked(2002)
+	if nick != "Bobby" || av != "/tmp/bob.png" {
+		t.Fatalf("expected meta (Bobby, /tmp/bob.png), got (%q, %q)", nick, av)
+	}
 }
 
 func TestLoginDevicePersistsAcrossLogoutAndSessionCtxStaysAlive(t *testing.T) {
@@ -1437,6 +1448,97 @@ func TestCompletedCallEnrichesCallMessageDuration(t *testing.T) {
 	}
 	if len(emitted) < 2 || emitted[len(emitted)-1].Text != msgs2[0].Text {
 		t.Fatalf("expected updated message event with duration, got %+v", emitted)
+	}
+}
+
+func TestMissedCallWithDurationStaysMissedAndLocalDurationWins(t *testing.T) {
+	now := time.Now()
+
+	// 1. Missed video call with ringing duration must stay missed without seconds.
+	mgrMissed := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgrMissed.ingestWACallEvent(&events.FBCallEvent{
+		ID:        "evt-miss-vid",
+		Chat:      waTypes.JID{User: "888", Server: waTypes.MessengerServer},
+		Actor:     waTypes.JID{User: "888", Server: waTypes.MessengerServer},
+		CallType:  "video",
+		EventType: "missed",
+		Duration:  14 * time.Second,
+		Timestamp: now,
+	})
+	mgrMissed.ingestWACallEvent(&events.FBCallEvent{
+		ID:        "evt-cancel-aud",
+		Chat:      waTypes.JID{User: "889", Server: waTypes.MessengerServer},
+		Actor:     waTypes.JID{User: "889", Server: waTypes.MessengerServer},
+		CallType:  "audio",
+		EventType: "canceled",
+		Duration:  9 * time.Second,
+		Timestamp: now,
+	})
+	mgrMissed.mu.RLock()
+	mv := mgrMissed.messages[888]
+	mc := mgrMissed.messages[889]
+	mgrMissed.mu.RUnlock()
+	if len(mv) != 1 || !mv[0].CallMissed || mv[0].Text != "Missed video call" {
+		t.Fatalf("expected Missed video call without duration, got %+v", mv)
+	}
+	if len(mc) != 1 || !mc[0].CallMissed || mc[0].Text != "Missed voice call" {
+		t.Fatalf("expected Missed voice call without duration, got %+v", mc)
+	}
+
+	// 2a. Local duration recorded first overrides inflated server duration (37s -> ~22s).
+	mgr1 := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgr1.mu.Lock()
+	mgr1.recordCompletedCallLocked(&activeCallState{
+		threadID:    901,
+		connectedAt: now.Add(-22 * time.Second),
+		info:        CallEvent{CallType: "video", CallerID: "901"},
+	})
+	mgr1.mu.Unlock()
+	mgr1.ingestWACallEvent(&events.FBCallEvent{
+		ID:        "evt-vid-override-1",
+		Chat:      waTypes.JID{User: "901", Server: waTypes.MessengerServer},
+		Actor:     waTypes.JID{User: "901", Server: waTypes.MessengerServer},
+		CallType:  "video",
+		EventType: "ended",
+		Duration:  37 * time.Second,
+		Timestamp: now,
+	})
+	mgr1.mu.RLock()
+	m1 := mgr1.messages[901]
+	th1 := mgr1.threads[901]
+	mgr1.mu.RUnlock()
+	if len(m1) != 1 || !strings.HasPrefix(m1[0].Text, "Video call (0:2") {
+		t.Fatalf("expected local video call duration (~0:22) to override 0:37, got %+v", m1)
+	}
+	if th1 == nil || th1.Snippet != m1[0].Text {
+		t.Fatalf("expected thread snippet %q to match message text, got %+v", m1[0].Text, th1)
+	}
+
+	// 2b. Inflated server duration arrives first, local end retroactively overrides it.
+	mgr2 := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgr2.ingestWACallEvent(&events.FBCallEvent{
+		ID:        "evt-vid-override-2",
+		Chat:      waTypes.JID{User: "902", Server: waTypes.MessengerServer},
+		Actor:     waTypes.JID{User: "902", Server: waTypes.MessengerServer},
+		CallType:  "video",
+		EventType: "ended",
+		Duration:  37 * time.Second,
+		Timestamp: now,
+	})
+	mgr2.mu.Lock()
+	mgr2.recordCompletedCallLocked(&activeCallState{
+		threadID:    902,
+		connectedAt: now.Add(-22 * time.Second),
+		info:        CallEvent{CallType: "video", CallerID: "902"},
+	})
+	m2 := mgr2.messages[902]
+	th2 := mgr2.threads[902]
+	mgr2.mu.Unlock()
+	if len(m2) != 1 || !strings.HasPrefix(m2[0].Text, "Video call (0:2") {
+		t.Fatalf("expected retroactive local duration (~0:22) to override 0:37, got %+v", m2)
+	}
+	if th2 == nil || th2.Snippet != m2[0].Text {
+		t.Fatalf("expected thread snippet %q to match message text, got %+v", m2[0].Text, th2)
 	}
 }
 
@@ -2423,5 +2525,192 @@ func TestIncomingReplyLightspeedAndE2EE(t *testing.T) {
 	}
 	if lateReply == nil || lateReply.ReplyToSender != "Bob" || lateReply.ReplyToText != "Best dinner ever" {
 		t.Fatalf("expected backfilled original message to resolve reply, got %+v", lateReply)
+	}
+}
+
+func TestCompressOutgoingImagePreservesAlpha(t *testing.T) {
+	// 1. Transparent PNG must stay image/png with alpha preserved (not flattened to JPEG).
+	alphaImg := image.NewNRGBA(image.Rect(0, 0, 2000, 1000))
+	alphaImg.SetNRGBA(0, 0, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+	alphaImg.SetNRGBA(1000, 500, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+	var alphaBuf bytes.Buffer
+	if err := png.Encode(&alphaBuf, alphaImg); err != nil {
+		t.Fatal(err)
+	}
+	alphaMedia := &outgoingMediaData{
+		fileName: "sticker.png",
+		mimeType: "image/png",
+		data:     alphaBuf.Bytes(),
+		isImage:  true,
+		width:    2000,
+		height:   1000,
+	}
+	compressOutgoingImage(alphaMedia)
+	if alphaMedia.mimeType != "image/png" || !strings.HasSuffix(alphaMedia.fileName, ".png") {
+		t.Fatalf("expected transparent image to stay PNG, got mime=%s file=%s", alphaMedia.mimeType, alphaMedia.fileName)
+	}
+	if alphaMedia.width != 1600 || alphaMedia.height != 800 {
+		t.Fatalf("expected resized 1600x800, got %dx%d", alphaMedia.width, alphaMedia.height)
+	}
+	decoded, err := png.Decode(bytes.NewReader(alphaMedia.data))
+	if err != nil {
+		t.Fatalf("failed to decode compressed PNG: %v", err)
+	}
+	_, _, _, a := decoded.At(0, 0).RGBA()
+	if a != 0 {
+		t.Fatalf("expected transparent pixel alpha=0, got %d", a)
+	}
+
+	// 2. Opaque PNG should still compress to JPEG.
+	opaqueImg := image.NewRGBA(image.Rect(0, 0, 2000, 1000))
+	for y := 0; y < 1000; y++ {
+		for x := 0; x < 2000; x++ {
+			opaqueImg.SetRGBA(x, y, color.RGBA{R: 120, G: 180, B: 220, A: 255})
+		}
+	}
+	var opaqueBuf bytes.Buffer
+	if err := png.Encode(&opaqueBuf, opaqueImg); err != nil {
+		t.Fatal(err)
+	}
+	opaqueMedia := &outgoingMediaData{
+		fileName: "photo.png",
+		mimeType: "image/png",
+		data:     opaqueBuf.Bytes(),
+		isImage:  true,
+		width:    2000,
+		height:   1000,
+	}
+	compressOutgoingImage(opaqueMedia)
+	if opaqueMedia.mimeType != "image/jpeg" || !strings.HasSuffix(opaqueMedia.fileName, ".jpg") {
+		t.Fatalf("expected opaque image to compress to JPEG, got mime=%s file=%s", opaqueMedia.mimeType, opaqueMedia.fileName)
+	}
+}
+
+func TestUnsendLinkClearsPreviewAndBlocksLateSync(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.userID = 1001
+	mgr.threads[200] = &Thread{ID: 200, Name: "Peer", Encrypted: true}
+	mgr.upsertMessageLocked(&Message{
+		ID:            "mid.link1",
+		ThreadID:      200,
+		SenderID:      1001,
+		IsSelf:        true,
+		Text:          "https://example.com/article",
+		LinkURL:       "https://example.com/article",
+		LinkTitle:     "Example Article",
+		LinkDesc:      "Article summary",
+		LinkImagePath: "/tmp/thumb.jpg",
+		TimestampMs:   1700000200000,
+	}, false)
+	mgr.mu.Unlock()
+
+	// Remote/self E2EE revoke should mark the target message unsent and wipe all link fields.
+	mgr.ingestWAMessage(&events.FBMessage{
+		Info: waTypes.MessageInfo{
+			MessageSource: waTypes.MessageSource{
+				Chat:   waTypes.JID{User: "200", Server: waTypes.MessengerServer},
+				Sender: waTypes.JID{User: "1001", Server: waTypes.MessengerServer},
+			},
+			ID:        "mid.revoke1",
+			Timestamp: time.UnixMilli(1700000205000),
+		},
+		Message: &waConsumerApplication.ConsumerApplication{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload_ApplicationData{
+					ApplicationData: &waConsumerApplication.ConsumerApplication_ApplicationData{
+						ApplicationContent: &waConsumerApplication.ConsumerApplication_ApplicationData_Revoke{
+							Revoke: &waConsumerApplication.ConsumerApplication_RevokeMessage{
+								Key: &waCommon.MessageKey{
+									ID: proto.String("mid.link1"),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	// Late link preview fetch & duplicate upsert must NOT restore link fields on an unsent message.
+	mgr.applyLinkPreview([]linkPreviewTarget{{threadID: 200, msgID: "mid.link1", rawURL: "https://example.com/article"}}, &linkPreviewData{
+		Title:     "Late Title",
+		Desc:      "Late Desc",
+		ImagePath: "/tmp/late.jpg",
+	})
+	mgr.mu.Lock()
+	mgr.upsertMessageLocked(&Message{
+		ID:        "mid.link1",
+		ThreadID:  200,
+		Text:      "https://example.com/article",
+		LinkURL:   "https://example.com/article",
+		LinkTitle: "Late Sync Title",
+	}, false)
+	got := mgr.messages[200][0]
+	mgr.mu.Unlock()
+
+	if got.Kind != "unsent" || got.Text != "Message unsent" {
+		t.Fatalf("expected unsent message, got kind=%q text=%q", got.Kind, got.Text)
+	}
+	if got.LinkURL != "" || got.LinkTitle != "" || got.LinkDesc != "" || got.LinkImagePath != "" {
+		t.Fatalf("expected all link preview fields cleared, got url=%q title=%q desc=%q img=%q", got.LinkURL, got.LinkTitle, got.LinkDesc, got.LinkImagePath)
+	}
+}
+
+func TestOrphanLSUpsertMessageWithoutRangeIsIngested(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	const tid int64 = 100000919120189
+	const msgID = "mid.orphan.1"
+	nowMs := time.Now().UnixMilli()
+
+	mgr.mu.Lock()
+	mgr.ingestTableLocked(&table.LSTable{
+		LSUpsertMessage: []*table.LSUpsertMessage{
+			{
+				ThreadKey:   tid,
+				MessageId:   msgID,
+				SenderId:    tid,
+				Text:        "hello without range",
+				TimestampMs: nowMs,
+			},
+		},
+	}, false)
+	msgs := mgr.messages[tid]
+	var msgEvents int
+	for _, ev := range mgr.events {
+		if ev.Type == "message" && ev.ThreadID == tid && ev.Message != nil && ev.Message.ID == msgID {
+			msgEvents++
+		}
+	}
+	mgr.mu.Unlock()
+
+	if len(msgs) != 1 || msgs[0].ID != msgID || msgs[0].Text != "hello without range" {
+		t.Fatalf("expected orphan LSUpsertMessage ingested, got %+v", msgs)
+	}
+	if msgEvents != 1 {
+		t.Fatalf("expected 1 message event for orphan upsert, got %d", msgEvents)
+	}
+}
+
+func TestMigrateThreadKeyEmitsThreadMigratedEvent(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	const fbKey int64 = 123456
+	const waKey int64 = 987654321
+
+	mgr.mu.Lock()
+	mgr.threads[fbKey] = &Thread{ID: fbKey, Name: "Test User"}
+	mgr.messages[fbKey] = []*Message{{ID: "m1", ThreadID: fbKey, Text: "hi"}}
+	mgr.migrateThreadKeyLocked(fbKey, waKey)
+	var found bool
+	for _, ev := range mgr.events {
+		if ev.Type == "thread_migrated" && ev.FromThreadID == fbKey && ev.ThreadID == waKey {
+			found = true
+		}
+	}
+	mgr.mu.Unlock()
+
+	if !found {
+		t.Fatalf("expected thread_migrated event from %d to %d", fbKey, waKey)
 	}
 }

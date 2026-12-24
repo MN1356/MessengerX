@@ -1,7 +1,7 @@
 import bb.cascades 1.4
 
 Container {
-    visible: backend.callActive && backend.callMinimized
+    visible: backend.callActive && (backend.callMinimized || !backend.callSheetOpen)
     horizontalAlignment: HorizontalAlignment.Fill
     background: backend.callState == "connected" ? Color.create("#188038") : Color.create("#0B5ED7")
     leftPadding: ui.du(2.0)

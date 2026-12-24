@@ -20,6 +20,9 @@ Page {
     }
 
     function syncAccounts() {
+        if (typeof savedAccountsModel === "undefined" || !savedAccountsModel) {
+            return;
+        }
         savedAccountsModel.clear();
         var list = backend.savedAccounts;
         if (list && list.length > 0) {
@@ -558,7 +561,7 @@ Page {
                                     Label {
                                         visible: ListItemData.id === backend.userId
                                         verticalAlignment: VerticalAlignment.Center
-                                        text: "Active"
+                                        text: backend.i18n.accountActive
                                         textStyle {
                                             fontSize: FontSize.XSmall
                                             color: Color.create(backend.secondaryText)

@@ -1,4 +1,5 @@
 #include "headless_service.h"
+#include "i18n.h"
 
 #include <bb/data/JsonDataAccess>
 #include <bb/platform/Notification>
@@ -32,6 +33,14 @@
 using namespace bb::data;
 
 static const char *kIncomingCallNotifKey = "incoming_call";
+
+static QString trHeadless(const QString &key)
+{
+    QSettings settings;
+    const QVariantMap map = buildI18nMap(settings.value("ui/language", "en").toString());
+    const QString val = map.value(key).toString();
+    return val.isEmpty() ? key : val;
+}
 
 static void clearIncomingCallSystemNotification()
 {
@@ -77,8 +86,10 @@ HeadlessService::HeadlessService(QObject *parent)
     , m_netReconnectTimer(new QTimer(this))
     , m_ringVibrateTimer(new QTimer(this))
     , m_hmemWatchTimer(new QTimer(this))
+    , m_lockCallPollTimer(new QTimer(this))
     , m_eventsReply(0)
     , m_hub(new HubIntegration(this))
+    , m_callAudio(new CallAudioPlayer(this))
     , m_invoke(new bb::system::InvokeManager(this))
     , m_callNotifDialog(0)
     , m_callNotifAcceptBtn(0)
@@ -89,8 +100,15 @@ HeadlessService::HeadlessService(QObject *parent)
     , m_primed(false)
     , m_ringing(false)
     , m_inLockCallDialog(false)
+    , m_lockOverlayActive(false)
+    , m_pendingVideoOpen(false)
+    , m_lockMuted(false)
+    , m_lockSpeaker(false)
+    , m_lockConnectedTs(0)
     , m_healthInFlight(false)
     , m_restartBackoffMs(3000)
+    , m_videoUnlockTicks(0)
+    , m_videoLaunchRetries(0)
     , m_capMiB(30)
     , m_hmemTicks(0)
     , m_hmemRootSeenTicks(0)
@@ -119,6 +137,9 @@ HeadlessService::HeadlessService(QObject *parent)
     m_hmemWatchTimer->setInterval(5000);
     connect(m_hmemWatchTimer, SIGNAL(timeout()), this, SLOT(onHmemWatchTick()));
 
+    m_lockCallPollTimer->setInterval(150);
+    connect(m_lockCallPollTimer, SIGNAL(timeout()), this, SLOT(onLockCallActionPoll()));
+
     connect(m_netConfig, SIGNAL(onlineStateChanged(bool)), this, SLOT(onNetworkChanged()));
 
     connect(m_invoke, SIGNAL(invoked(const bb::system::InvokeRequest &)),
@@ -145,6 +166,13 @@ void HeadlessService::shutdown()
     m_netReconnectTimer->stop();
     m_ringVibrateTimer->stop();
     m_hmemWatchTimer->stop();
+    m_pendingVideoOpen = false;
+    m_videoUnlockTicks = 0;
+    m_videoLaunchRetries = 0;
+    stopLockCallOverlay(QLatin1String("ended"));
+    if (m_callAudio) {
+        m_callAudio->stopPlayback();
+    }
     vibration_request(VIBRATION_INTENSITY_HIGH, 0);
     dismissIncomingCallDialog();
     if (m_eventsReply) {
@@ -313,7 +341,6 @@ void HeadlessService::onDaemonFinished(int exitCode, QProcess::ExitStatus exitSt
     }
     qWarning() << "Daemon exited unexpectedly:" << exitCode << exitStatus;
     m_daemonReady = false;
-    m_primed = false;
     m_restartTimer->start(m_restartBackoffMs);
     m_restartBackoffMs = qMin(m_restartBackoffMs * 2, 60000);
 }
@@ -545,13 +572,17 @@ void HeadlessService::onEventsFinished()
     bool pendingRinging = false;
     QString pendingCallerName;
     QString pendingCallType;
+    QString pendingAvatarPath;
     QString pendingConference;
 
     const QVariantList evts = payload.value("events").toList();
     for (int i = 0; i < evts.size(); ++i) {
         const QVariantMap ev = evts.at(i).toMap();
         const QString type = ev.value("type").toString();
-        if (type == "thread_update" && ev.contains("thread")) {
+        if (type == "resync") {
+            qDebug() << "[Events] resync received seq=" << seq;
+            continue;
+        } else if (type == "thread_update" && ev.contains("thread")) {
             const QVariantMap th = ev.value("thread").toMap();
             const QString tid = QString::number(th.value("id").toLongLong());
             const QString tname = th.value("name").toString().trimmed();
@@ -575,10 +606,13 @@ void HeadlessService::onEventsFinished()
             const QVariantMap c = ev.value("call").toMap();
             const QString st = c.value("state").toString();
             const QString conf = c.value("conference_name").toString();
-            QString caller = c.value("caller_name").toString().trimmed();
+            const QString callerNick = c.value("caller_nickname").toString().trimmed();
+            const bool showNick = QSettings("Nhatu3rn", "Messenger10").value("ui/showNicknames", true).toBool();
+            QString caller = (showNick && !callerNick.isEmpty()) ? callerNick : c.value("caller_name").toString().trimmed();
             if (caller.isEmpty()) {
                 caller = c.value("caller_id").toString().trimmed();
             }
+            const QString callerAvatar = c.value("caller_avatar_path").toString().trimmed();
             QString ctype = c.value("call_type").toString().trimmed();
             if (ctype.isEmpty()) {
                 ctype = "voice";
@@ -591,29 +625,66 @@ void HeadlessService::onEventsFinished()
                 pendingRinging = true;
                 pendingCallerName = caller;
                 pendingCallType = ctype;
+                pendingAvatarPath = callerAvatar;
                 pendingConference = conf;
+                if (m_lockOverlayActive && m_ringingConference == conf) {
+                    bool metaChanged = false;
+                    if (!caller.isEmpty() && caller != m_ringingCallerName) {
+                        m_ringingCallerName = caller;
+                        metaChanged = true;
+                    }
+                    if (!callerAvatar.isEmpty() && callerAvatar != m_ringingAvatarPath) {
+                        m_ringingAvatarPath = callerAvatar;
+                        metaChanged = true;
+                    }
+                    if (metaChanged) {
+                        writeLockCallState(QLatin1String("ringing"), m_ringingCallerName, m_ringingCallType);
+                    }
+                }
             } else if (st == "connected") {
                 m_ringing = false;
                 pendingRinging = false;
                 m_ringVibrateTimer->stop();
                 vibration_request(VIBRATION_INTENSITY_HIGH, 0);
                 clearIncomingCallSystemNotification();
-                if (!m_inLockCallDialog) {
+                if (m_lockOverlayActive) {
+                    if (m_lockConnectedTs <= 0) {
+                        m_lockConnectedTs = QDateTime::currentMSecsSinceEpoch() / 1000;
+                    }
+                    writeLockCallState(QLatin1String("connected"), m_ringingCallerName, m_ringingCallType);
+                } else if (!m_inLockCallDialog) {
                     dismissIncomingCallDialog();
+                }
+                if ((m_lockOverlayActive || m_inLockCallDialog) && !isUiAlive() && m_callAudio && !m_callAudio->isCallAudioRunning()) {
+                    m_callAudio->setMuted(m_lockMuted);
+                    m_callAudio->setAudioRoute(m_lockSpeaker ? CallAudioPlayer::RouteSpeaker : CallAudioPlayer::RouteAuto);
+                    m_callAudio->startPlayback("127.0.0.1", 18080);
+                    qDebug() << "[LockCall] started headless CallAudioPlayer";
                 }
             } else if (st == "dismissed" || st == "ended") {
                 m_ringing = false;
                 pendingRinging = false;
+                m_pendingVideoOpen = false;
+                m_videoUnlockTicks = 0;
+                m_videoLaunchRetries = 0;
+                if (m_callAudio) {
+                    m_callAudio->stopPlayback();
+                }
+                stopLockCallOverlay(st);
                 dismissIncomingCallDialog();
                 clearIncomingCallSystemNotification();
             }
         }
     }
 
-    if (pendingRinging && !isUiForeground()) {
-        const bool isNewRing = (!m_callNotifDialog || m_ringingConference != pendingConference);
+    if (pendingRinging && (!isUiForeground() || !isDeviceUnlocked())) {
+        const bool isNewRing = ((!m_callNotifDialog && !m_lockOverlayActive) || m_ringingConference != pendingConference);
         if (isNewRing) {
-            showIncomingCallDialog(pendingCallerName, pendingCallType);
+            if (pendingCallType != "video" && hasRootLockOverlay()) {
+                launchLockCallOverlay(pendingCallerName, pendingCallType, pendingAvatarPath);
+            } else {
+                showIncomingCallDialog(pendingCallerName, pendingCallType);
+            }
             onRingVibrateTick();
             if (!m_ringVibrateTimer->isActive()) {
                 m_ringVibrateTimer->start();
@@ -627,8 +698,8 @@ void HeadlessService::onEventsFinished()
         callReq.setMimeType("text/plain");
         callReq.setData(QByteArray("call_open"));
 
-        const QString callTitle = pendingCallType == "video" ? QString("Incoming video call") : QString("Incoming voice call");
-        const QString callBody = pendingCallerName.isEmpty() ? QString("Messenger call") : pendingCallerName;
+        const QString callTitle = pendingCallType == "video" ? trHeadless("incomingVideoCall") : trHeadless("incomingVoiceCall");
+        const QString callBody = pendingCallerName.isEmpty() ? trHeadless("messengerCall") : pendingCallerName;
         if (m_hub) {
             m_hub->upsertThreadItem(QLatin1String("call_open"), callTitle, callBody, QDateTime::currentMSecsSinceEpoch(), false);
         }
@@ -769,10 +840,10 @@ void HeadlessService::showIncomingCallDialog(const QString &callerName, const QS
     m_ringingCallType = callType;
     m_inLockCallDialog = false;
     m_callNotifDialog = new bb::platform::NotificationDialog(this);
-    m_callNotifDialog->setTitle(callType == "video"
-        ? QString("Incoming video call \u2014 MessengerX")
-        : QString("Incoming voice call \u2014 MessengerX"));
-    m_callNotifDialog->setBody(callerName.isEmpty() ? QString("Messenger call") : callerName);
+    m_callNotifDialog->setTitle((callType == "video"
+        ? trHeadless("incomingVideoCall")
+        : trHeadless("incomingVoiceCall")) + QString(" \u2014 MessengerX"));
+    m_callNotifDialog->setBody(callerName.isEmpty() ? trHeadless("messengerCall") : callerName);
     m_callNotifDialog->setRepeat(true);
     bb::platform::NotificationGlobalSettings gs;
     bb::platform::NotificationApplicationSettings appNotif;
@@ -786,8 +857,8 @@ void HeadlessService::showIncomingCallDialog(const QString &callerName, const QS
         m_callNotifDialog->setSoundUrl(QUrl::fromLocalFile(ringPath));
     }
 
-    m_callNotifAcceptBtn = new bb::system::SystemUiButton("Answer");
-    m_callNotifDeclineBtn = new bb::system::SystemUiButton("Decline");
+    m_callNotifAcceptBtn = new bb::system::SystemUiButton(trHeadless("answer"));
+    m_callNotifDeclineBtn = new bb::system::SystemUiButton(trHeadless("decline"));
 
     const bool answerOnLock = (callType != "video" && isUiAlive());
     if (answerOnLock) {
@@ -812,17 +883,79 @@ void HeadlessService::showActiveLockCallDialog(const QString &callerName)
     dismissIncomingCallDialog();
     m_inLockCallDialog = true;
     m_callNotifDialog = new bb::platform::NotificationDialog(this);
-    m_callNotifDialog->setTitle(QString("In call \u2014 MessengerX"));
-    m_callNotifDialog->setBody(callerName.isEmpty() ? QString("Messenger call") : callerName);
+    m_callNotifDialog->setTitle(trHeadless("inCallTitle"));
+    m_callNotifDialog->setBody(callerName.isEmpty() ? trHeadless("messengerCall") : callerName);
     m_callNotifDialog->setRepeat(false);
 
     m_callNotifAcceptBtn = 0;
-    m_callNotifDeclineBtn = new bb::system::SystemUiButton("Hang Up");
+    m_callNotifDeclineBtn = new bb::system::SystemUiButton(trHeadless("decline"));
     m_callNotifDialog->appendButton(m_callNotifDeclineBtn);
 
     connect(m_callNotifDialog, SIGNAL(finished(bb::platform::NotificationResult::Type)),
             this, SLOT(onIncomingCallDialogFinished(bb::platform::NotificationResult::Type)));
     m_callNotifDialog->show();
+}
+
+bool HeadlessService::isDeviceUnlocked() const
+{
+    QFile f(QLatin1String("/pps/services/navigator/state"));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray raw = f.readAll();
+    f.close();
+    return raw.contains("isDeviceLocked::notLocked");
+}
+
+void HeadlessService::onLauncherStartFinished(int exitCode, QProcess::ExitStatus exitStatus)
+{
+    Q_UNUSED(exitStatus);
+    QProcess *proc = qobject_cast<QProcess *>(sender());
+    if (!proc) {
+        return;
+    }
+    const QByteArray out = proc->readAll().trimmed();
+    if (exitCode != 0 || !out.isEmpty()) {
+        qDebug() << "[LockCall] navcontrol launchApp finished rc=" << exitCode << "out=" << out;
+    }
+    proc->deleteLater();
+}
+
+void HeadlessService::bringUiToForegroundForVideo()
+{
+    const QString vfPath = QDir::homePath() + "/lockcall_open_video.txt";
+    QFile vf(vfPath);
+    if (vf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        vf.write("1");
+        vf.close();
+    }
+
+    const QString helper = QFile::exists("/base/bin/__root") ? QString("/base/bin/__root")
+                         : (QFile::exists("/base/bin/u_root") ? QString("/base/bin/u_root") : QString());
+    if (helper.isEmpty()) {
+        return;
+    }
+    const QString dname = QFileInfo(QDir::currentPath()).fileName();
+    if (dname.isEmpty()) {
+        return;
+    }
+    QProcess *proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(proc, SIGNAL(finished(int,QProcess::ExitStatus)),
+            this, SLOT(onLauncherStartFinished(int,QProcess::ExitStatus)));
+    QProcessEnvironment env;
+    env.insert("PATH", "/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin:/base/bin");
+    env.insert("HOME", "/root");
+    env.insert("M10_DNAME", dname);
+    proc->setProcessEnvironment(env);
+    proc->start(helper, QStringList());
+    if (proc->waitForStarted(500)) {
+        proc->write("exec 3<>/pps/system/navigator/control && print -u3 \"msg::launchApp\\nid::1\\ndat::$M10_DNAME\" && sleep 1\n");
+        proc->closeWriteChannel();
+        qDebug() << "[LockCall] navcontrol launchApp dname=" << dname;
+    } else {
+        proc->deleteLater();
+    }
 }
 
 void HeadlessService::onIncomingCallDialogFinished(bb::platform::NotificationResult::Type result)
@@ -863,5 +996,261 @@ void HeadlessService::onIncomingCallDialogFinished(bb::platform::NotificationRes
         clearIncomingCallSystemNotification();
         QNetworkReply *reply = postJson("/call/hangup", QVariantMap());
         connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    }
+}
+
+bool HeadlessService::hasRootLockOverlay() const
+{
+    const bool hasRoot = QFile::exists("/base/bin/__root") || QFile::exists("/base/bin/u_root");
+    if (!hasRoot) {
+        return false;
+    }
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString curDir = QDir::currentPath();
+    const QString overlay = firstExistingPath(QStringList()
+        << (appDir + "/m10-lockcall")
+        << (curDir + "/app/native/m10-lockcall"));
+    const QString patcher = firstExistingPath(QStringList()
+        << (appDir + "/m10-install-patcher")
+        << (curDir + "/app/native/m10-install-patcher"));
+    return !overlay.isEmpty() && QFile::exists(overlay) && !patcher.isEmpty() && QFile::exists(patcher);
+}
+
+void HeadlessService::writeLockCallState(const QString &state, const QString &callerName, const QString &callType)
+{
+    const QString path = QDir::homePath() + "/lockcall_state.txt";
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return;
+    }
+    QString out;
+    out += "state=" + state + "\n";
+    out += "caller=" + QString(callerName).replace('\n', ' ') + "\n";
+    out += "call_type=" + callType + "\n";
+    out += "avatar_path=" + QString(m_ringingAvatarPath).replace('\n', ' ') + "\n";
+    out += "lbl_incoming=" + (callType == "video" ? trHeadless("incomingVideoCall") : trHeadless("incomingVoiceCall")) + "\n";
+    out += "lbl_connected=" + trHeadless("inCallTitle") + "\n";
+    out += "lbl_answer=" + trHeadless("answer") + "\n";
+    out += "lbl_decline=" + trHeadless("decline") + "\n";
+    out += "lbl_hangup=" + trHeadless("decline") + "\n";
+    out += "lbl_mute=" + trHeadless("muteMic") + "\n";
+    out += "lbl_unmute=" + trHeadless("unmuteMic") + "\n";
+    out += "lbl_speaker=" + trHeadless("speakerOn") + "\n";
+    out += "lbl_video=" + trHeadless("cameraOn") + "\n";
+    out += "muted=" + QString::number(m_lockMuted ? 1 : 0) + "\n";
+    out += "speaker=" + QString::number(m_lockSpeaker ? 1 : 0) + "\n";
+    out += "connected_ts=" + QString::number(m_lockConnectedTs) + "\n";
+    f.write(out.toUtf8());
+    f.close();
+    f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther);
+}
+
+void HeadlessService::launchLockCallOverlay(const QString &callerName, const QString &callType, const QString &avatarPath)
+{
+    dismissIncomingCallDialog();
+    m_ringingCallerName = callerName;
+    m_ringingCallType = callType;
+    m_ringingAvatarPath = avatarPath;
+    m_lockMuted = false;
+    m_lockSpeaker = false;
+    m_lockConnectedTs = 0;
+    m_lockOverlayActive = true;
+
+    const QString home = QDir::homePath();
+    const QString stateFile = home + "/lockcall_state.txt";
+    const QString actionFile = home + "/lockcall_action.txt";
+    const QString logFile = home + "/lockcall.log";
+    QFile::remove(actionFile);
+    QFile::remove(home + "/lockcall_speaker.txt");
+    writeLockCallState(QLatin1String("ringing"), callerName, callType);
+
+    const QString helper = QFile::exists("/base/bin/__root") ? "/base/bin/__root" : "/base/bin/u_root";
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString curDir = QDir::currentPath();
+    const QString overlay = firstExistingPath(QStringList()
+        << (appDir + "/m10-lockcall")
+        << (curDir + "/app/native/m10-lockcall"));
+    const QString patcher = firstExistingPath(QStringList()
+        << (appDir + "/m10-install-patcher")
+        << (curDir + "/app/native/m10-install-patcher"));
+
+    QProcess proc;
+    QProcessEnvironment env;
+    env.insert("PATH", "/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin:/base/bin");
+    env.insert("HOME", "/root");
+    env.insert("M10_LC_BIN", overlay);
+    env.insert("M10_LC_PATCHER", patcher);
+    env.insert("M10_LC_STATE", stateFile);
+    env.insert("M10_LC_ACTION", actionFile);
+    env.insert("M10_LC_LOG", logFile);
+    env.insert("M10_LC_PPID", QString::number((qulonglong)QCoreApplication::applicationPid()));
+    bool launched = false;
+    proc.setProcessEnvironment(env);
+    proc.start(helper, QStringList());
+    if (proc.waitForStarted(2000)) {
+        proc.write(
+            "cd /\n"
+            "umask 077\n"
+            "D=/var/tmp/m10-lc.$$\n"
+            "rm -rf \"$D\" && mkdir -m 700 \"$D\" || exit 1\n"
+            "H=\"$D/m10-install-patcher\"\n"
+            "B=\"$D/m10-lockcall\"\n"
+            "cp \"$M10_LC_PATCHER\" \"$H\" && chmod 700 \"$H\" && /proc/boot/pathtrust \"!$H\" >/dev/null 2>&1\n"
+            "cp \"$M10_LC_BIN\" \"$B\" && chmod 700 \"$B\" && /proc/boot/pathtrust \"!$B\" >/dev/null 2>&1\n"
+            "\"$H\" \"$B\" \"$M10_LC_STATE\" \"$M10_LC_ACTION\" \"$M10_LC_LOG\" \"$M10_LC_PPID\" </dev/null >/dev/null 2>&1\n"
+            "rm -f \"$H\"\n");
+        proc.closeWriteChannel();
+        if (proc.waitForFinished(3000) && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+            launched = true;
+        }
+    }
+    if (!launched) {
+        m_lockOverlayActive = false;
+        qWarning() << "[LockCall] launch failed -> falling back to NotificationDialog";
+        showIncomingCallDialog(callerName, callType);
+        return;
+    }
+    if (!m_lockCallPollTimer->isActive()) {
+        m_lockCallPollTimer->start();
+    }
+    qDebug() << "[LockCall] launched overlay caller=" << callerName;
+}
+
+void HeadlessService::stopLockCallOverlay(const QString &finalState)
+{
+    m_lockCallPollTimer->stop();
+    if (m_callAudio) {
+        m_callAudio->stopPlayback();
+    }
+    if (m_lockOverlayActive) {
+        m_lockOverlayActive = false;
+        m_lockConnectedTs = 0;
+        writeLockCallState(finalState, m_ringingCallerName, m_ringingCallType);
+    }
+}
+
+void HeadlessService::onLockCallActionPoll()
+{
+    const bool audioRunning = (m_callAudio && m_callAudio->isCallAudioRunning());
+    if (!m_lockOverlayActive && !m_pendingVideoOpen && !audioRunning) {
+        m_lockCallPollTimer->stop();
+        return;
+    }
+    if (m_pendingVideoOpen) {
+        const QString vfPath = QDir::homePath() + "/lockcall_open_video.txt";
+        if (m_videoLaunchRetries > 0 && isUiForeground() && isDeviceUnlocked() && !QFile::exists(vfPath)) {
+            qDebug() << "[LockCall] UI foregrounded & consumed call_video after attempt=" << m_videoLaunchRetries;
+            m_pendingVideoOpen = false;
+            m_videoUnlockTicks = 0;
+            m_videoLaunchRetries = 0;
+            dismissIncomingCallDialog();
+            if (audioRunning && isUiAlive()) {
+                m_callAudio->stopPlayback();
+            }
+            return;
+        }
+        if (isDeviceUnlocked()) {
+            ++m_videoUnlockTicks;
+            if (m_videoUnlockTicks == 3 || m_videoUnlockTicks == 7 || m_videoUnlockTicks == 12) {
+                ++m_videoLaunchRetries;
+                qDebug() << "[LockCall] device unlocked tick=" << m_videoUnlockTicks
+                         << "attempt=" << m_videoLaunchRetries << "-> bringing UI to foreground";
+                dismissIncomingCallDialog();
+                bringUiToForegroundForVideo();
+            } else if (m_videoUnlockTicks >= 20) {
+                qDebug() << "[LockCall] pendingVideoOpen timed out after attempts=" << m_videoLaunchRetries;
+                m_pendingVideoOpen = false;
+                m_videoUnlockTicks = 0;
+                m_videoLaunchRetries = 0;
+                if (audioRunning && isUiAlive()) {
+                    m_callAudio->stopPlayback();
+                }
+            }
+        } else {
+            m_videoUnlockTicks = 0;
+        }
+        return;
+    }
+    if ((isUiForeground() && isDeviceUnlocked()) || (audioRunning && isUiAlive())) {
+        qDebug() << "[LockCall] UI alive/foreground -> releasing headless audio & yielding lock overlay";
+        m_pendingVideoOpen = false;
+        dismissIncomingCallDialog();
+        if (m_callAudio) {
+            m_callAudio->stopPlayback();
+        }
+        stopLockCallOverlay(QLatin1String("ui_foreground"));
+        return;
+    }
+    if (!m_lockOverlayActive) {
+        return;
+    }
+    const QString home = QDir::homePath();
+    const QString actionPath = home + "/lockcall_action.txt";
+    QFile f(actionPath);
+    if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QString act = QString::fromUtf8(f.readAll()).trimmed();
+    f.close();
+    QFile::remove(actionPath);
+    if (act.isEmpty()) {
+        return;
+    }
+    qDebug() << "[LockCall] action=" << act;
+    if (act == "accept") {
+        m_ringing = false;
+        m_ringVibrateTimer->stop();
+        vibration_request(VIBRATION_INTENSITY_HIGH, 0);
+        clearIncomingCallSystemNotification();
+        m_lockConnectedTs = QDateTime::currentMSecsSinceEpoch() / 1000;
+        writeLockCallState(QLatin1String("connected"), m_ringingCallerName, m_ringingCallType);
+        QNetworkReply *reply = postJson("/call/accept", QVariantMap());
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    } else if (act == "decline" || act == "hangup") {
+        m_ringing = false;
+        m_ringVibrateTimer->stop();
+        vibration_request(VIBRATION_INTENSITY_HIGH, 0);
+        clearIncomingCallSystemNotification();
+        stopLockCallOverlay(QLatin1String("ended"));
+        QNetworkReply *reply = postJson("/call/hangup", QVariantMap());
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    } else if (act == "mute") {
+        m_lockMuted = !m_lockMuted;
+        if (m_callAudio && m_callAudio->isCallAudioRunning()) {
+            m_callAudio->setMuted(m_lockMuted);
+        }
+        writeLockCallState(m_lockConnectedTs > 0 ? QLatin1String("connected") : QLatin1String("ringing"),
+                           m_ringingCallerName, m_ringingCallType);
+        QVariantMap body;
+        body.insert("audio_enabled", !m_lockMuted);
+        QNetworkReply *reply = postJson("/call/media", body);
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    } else if (act == "speaker") {
+        m_lockSpeaker = !m_lockSpeaker;
+        if (m_callAudio && m_callAudio->isCallAudioRunning()) {
+            m_callAudio->setAudioRoute(m_lockSpeaker ? CallAudioPlayer::RouteSpeaker : CallAudioPlayer::RouteAuto);
+        }
+        writeLockCallState(m_lockConnectedTs > 0 ? QLatin1String("connected") : QLatin1String("ringing"),
+                           m_ringingCallerName, m_ringingCallType);
+        QFile sf(home + "/lockcall_speaker.txt");
+        if (sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            sf.write(m_lockSpeaker ? "1" : "0");
+            sf.close();
+        }
+    } else if (act == "video") {
+        // Close lock overlay without stopping m_callAudio or m_lockCallPollTimer so audio continues while unlocking.
+        m_lockOverlayActive = false;
+        writeLockCallState(QLatin1String("ui_foreground"), m_ringingCallerName, m_ringingCallType);
+        m_pendingVideoOpen = true;
+        m_videoUnlockTicks = 0;
+        m_videoLaunchRetries = 0;
+        if (isDeviceUnlocked()) {
+            m_pendingVideoOpen = true;
+            m_videoLaunchRetries = 1;
+            m_videoUnlockTicks = 3;
+            bringUiToForegroundForVideo();
+        } else {
+            qDebug() << "[LockCall] waiting for device unlock -> auto-open call_video";
+        }
     }
 }

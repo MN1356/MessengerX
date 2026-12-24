@@ -23,9 +23,14 @@
 #include <bb/platform/NotificationType>
 #include <bb/system/CardDoneMessage>
 #include <bb/system/Clipboard>
+#include <bb/system/InvokeAction>
 #include <bb/system/InvokeManager>
+#include <bb/system/InvokeQueryTargetsReply>
+#include <bb/system/InvokeQueryTargetsRequest>
 #include <bb/system/InvokeRequest>
+#include <bb/system/InvokeTarget>
 #include <bb/system/InvokeTargetReply>
+#include <bb/system/SystemListDialog>
 #include <bb/system/SystemUiButton>
 #include <bps/geolocation.h>
 #include <QCoreApplication>
@@ -139,6 +144,8 @@ Backend::Backend(QObject *parent)
     , m_callMuted(false)
     , m_callCameraEnabled(true)
     , m_callSpeaker(false)
+    , m_callAudioRoute(CallAudioPlayer::RouteAuto)
+    , m_audioRouteDialog(0)
     , m_callProximityNear(false)
     , m_callSheetOpen(false)
     , m_callProximity(0)
@@ -209,6 +216,7 @@ Backend::Backend(QObject *parent)
     , m_healthMissCount(0)
     , m_healthInFlight(false)
     , m_pendingCallAccept(false)
+    , m_pendingCallVideo(false)
     , m_eventsPrimed(false)
     , m_updateChecking(false)
     , m_updateAvailable(false)
@@ -394,6 +402,13 @@ Backend::Backend(QObject *parent)
     acquireUiForegroundLock();
     probeHealth();
     m_healthTimer->start();
+    {
+        const QString vfPath = QDir::homePath() + "/lockcall_open_video.txt";
+        if (QFile::exists(vfPath)) {
+            QFile::remove(vfPath);
+            m_pendingCallVideo = true;
+        }
+    }
     QTimer::singleShot(0, this, SLOT(deferredStartupInit()));
 }
 
@@ -593,26 +608,26 @@ QString Backend::activeThreadStatusText() const
         return m_activeThreadTypingText;
     }
     if (!m_activeThreadCanCall) {
-        return "Group chat";
+        return trKey("groupChatLabel");
     }
     if (m_activeThreadOnline) {
-        return "Active now";
+        return trKey("activeNow");
     }
     if (m_activeThreadLastActiveMs > 0) {
         qint64 diffSec = (QDateTime::currentMSecsSinceEpoch() - m_activeThreadLastActiveMs) / 1000;
         if (diffSec < 60) {
-            return "Active just now";
+            return trKey("activeJustNow");
         }
         if (diffSec < 3600) {
-            return QString("Active %1m ago").arg(diffSec / 60);
+            return trKey("activeMinAgo").arg(diffSec / 60);
         }
         if (diffSec < 86400) {
-            return QString("Active %1h ago").arg(diffSec / 3600);
+            return trKey("activeHourAgo").arg(diffSec / 3600);
         }
         if (diffSec < 7 * 86400) {
-            return QString("Active %1d ago").arg(diffSec / 86400);
+            return trKey("activeDayAgo").arg(diffSec / 86400);
         }
-        return QString("Last seen %1").arg(QDateTime::fromMSecsSinceEpoch(m_activeThreadLastActiveMs).toString("dd/MM"));
+        return trKey("lastSeenFmt").arg(QDateTime::fromMSecsSinceEpoch(m_activeThreadLastActiveMs).toString("dd/MM"));
     }
     return "Messenger";
 }
@@ -849,7 +864,7 @@ QString Backend::activeThreadMediaSummary() const
     if (links > 0) {
         parts << QString("%1 link%2").arg(links).arg(links == 1 ? "" : "s");
     }
-    return parts.isEmpty() ? QString("No shared media yet") : parts.join(" · ");
+    return parts.isEmpty() ? trKey("noSharedMedia") : parts.join(" · ");
 }
 
 void Backend::toggleActiveThreadMuted()
@@ -945,7 +960,7 @@ QVariantList Backend::activeThreadSharedItems(const QString &category) const
             }
             item.insert("link_image_url", linkImg);
             item.insert("category", cat);
-            item.insert("sender_name", msg.value("is_self").toBool() ? QString("You") : msg.value("sender_name").toString());
+            item.insert("sender_name", msg.value("is_self").toBool() ? trKey("youWord") : msg.value("sender_name").toString());
             item.insert("timeLabel", msg.value("timeLabel"));
             out.append(item);
         }
@@ -966,7 +981,7 @@ QVariantList Backend::searchActiveMessages(const QString &query) const
         const QString fileName = msg.value("file_name").toString();
         const QString linkTitle = msg.value("link_title").toString();
         const QString linkUrl = msg.value("link_url").toString();
-        const QString sender = msg.value("is_self").toBool() ? QString("You") : msg.value("sender_name").toString();
+        const QString sender = msg.value("is_self").toBool() ? trKey("youWord") : msg.value("sender_name").toString();
         if (text.contains(q, Qt::CaseInsensitive)
             || fileName.contains(q, Qt::CaseInsensitive)
             || linkTitle.contains(q, Qt::CaseInsensitive)
@@ -1010,6 +1025,7 @@ QString Backend::callType() const { return m_callType; }
 bool Backend::callMuted() const { return m_callMuted; }
 bool Backend::callCameraEnabled() const { return m_callCameraEnabled; }
 bool Backend::callSpeaker() const { return m_callSpeaker; }
+QString Backend::callAudioRoute() const { return CallAudioPlayer::effectiveRouteName(m_callAudioRoute); }
 bool Backend::callProximityNear() const { return m_callProximityNear; }
 bool Backend::callMinimized() const { return m_callMinimized; }
 bb::cascades::Image Backend::remoteVideoImage() const { return m_remoteVideoImage; }
@@ -1388,7 +1404,7 @@ void Backend::finishGiphySearch(QNetworkReply *reply, bool isSticker)
             || reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 400) {
             errField = trKey("giphyNoKeyHint");
         } else {
-            errField = err.isEmpty() ? QString("Search failed") : err;
+            errField = err.isEmpty() ? trKey("searchFailed") : err;
         }
         if (isSticker) {
             emit stickerResultsChanged();
@@ -4326,7 +4342,7 @@ QVariantList Backend::messageReactionDetails(const QString &messageId) const
         const bool isSelf = (!m_userId.isEmpty() && uid == m_userId);
         QString name;
         if (isSelf) {
-            name = m_userName.isEmpty() ? QString("You") : m_userName;
+            name = m_userName.isEmpty() ? trKey("youWord") : m_userName;
         } else {
             for (int pi = 0; pi < m_activeThreadParticipants.size(); ++pi) {
                 const QVariantMap pm = m_activeThreadParticipants.at(pi).toMap();
@@ -4525,7 +4541,7 @@ void Backend::onSendFinished()
     if (m_hub && !m_activeThreadId.isEmpty()) {
         const QString preview = sentMsg.value("text").toString().trimmed();
         const qint64 ts = sentMsg.value("timestamp_ms").toLongLong();
-        m_hub->noteOutgoing(m_activeThreadId, preview.isEmpty() ? QString("Sent a message") : preview, ts);
+        m_hub->noteOutgoing(m_activeThreadId, preview.isEmpty() ? trKey("sentAMessage") : preview, ts);
     }
     if (pendingId.isEmpty()) {
         emit messageSent();
@@ -5218,6 +5234,7 @@ void Backend::onEventsFinished()
     }
 
     bool threadsDirty = false;
+    bool messagesDirty = false;
     QVariantList evts = payload.value("events").toList();
     for (int i = 0; i < evts.size(); ++i) {
         QVariantMap ev = evts.at(i).toMap();
@@ -5230,6 +5247,25 @@ void Backend::onEventsFinished()
         } else if (type == "thread_update" && ev.contains("thread")) {
             upsertThreadMap(ev.value("thread").toMap(), true);
             threadsDirty = true;
+        } else if (type == "thread_migrated") {
+            const QString fromTid = QString::number(ev.value("from_thread_id").toLongLong());
+            const QString toTid = QString::number(ev.value("thread_id").toLongLong());
+            if (!fromTid.isEmpty() && !toTid.isEmpty() && fromTid != toTid) {
+                for (int k = m_allThreads.size() - 1; k >= 0; --k) {
+                    if (m_allThreads.at(k).toMap().value("id").toString() == fromTid) {
+                        m_allThreads.removeAt(k);
+                        threadsDirty = true;
+                    }
+                }
+                if (m_hub) {
+                    m_hub->removeThreadItem(fromTid);
+                }
+                if (m_activeThreadId == fromTid) {
+                    m_activeThreadId = toTid;
+                    needReloadActiveThread = true;
+                }
+                needRefreshThreads = true;
+            }
         } else if (type == "thread_deleted") {
             const QString tid = QString::number(ev.value("thread_id").toLongLong());
             if (!tid.isEmpty()) {
@@ -5257,7 +5293,7 @@ void Backend::onEventsFinished()
                     }
                 }
                 m_messageIds.remove(mid);
-                rebuildMessagesModel();
+                messagesDirty = true;
             }
         } else if (type == "message" && ev.contains("message")) {
             QVariantMap msg = ev.value("message").toMap();
@@ -5268,7 +5304,9 @@ void Backend::onEventsFinished()
                     m_peerTypingTimer->stop();
                     emit activeThreadChanged();
                 }
-                appendOrPrependMessage(msg, true);
+                if (insertOrUpdateRawMessage(msg)) {
+                    messagesDirty = true;
+                }
             }
             const bool shouldNotify = !msg.value("is_self").toBool()
                 && (wasPrimed || !headlessActive)
@@ -5288,7 +5326,7 @@ void Backend::onEventsFinished()
                     const QString sender = tp.value("sender_name").toString().trimmed();
                     const QString next = (!m_activeThreadCanCall && !sender.isEmpty())
                         ? (sender + " is typing...")
-                        : QString("Typing...");
+                        : trKey("typingNow");
                     if (m_activeThreadTypingText != next) {
                         m_activeThreadTypingText = next;
                         emit activeThreadChanged();
@@ -5313,11 +5351,17 @@ void Backend::onEventsFinished()
                     m_callMinimized = false;
                 }
                 m_callState = st;
-                m_callCallerName = c.value("caller_name").toString();
+                const QString callerNick = c.value("caller_nickname").toString().trimmed();
+                m_callCallerName = (m_showNicknames && !callerNick.isEmpty()) ? callerNick : c.value("caller_name").toString();
                 if (m_callCallerName.isEmpty()) {
                     m_callCallerName = c.value("caller_id").toString();
                 }
-                m_callCallerAvatarUrl = findThreadById(c.value("caller_id").toString()).value("avatar_url").toString();
+                const QString evAvPath = c.value("caller_avatar_path").toString().trimmed();
+                if (!evAvPath.isEmpty() && QFile::exists(evAvPath)) {
+                    m_callCallerAvatarUrl = QUrl::fromLocalFile(evAvPath).toString();
+                } else {
+                    m_callCallerAvatarUrl = findThreadById(c.value("caller_id").toString()).value("avatar_url").toString();
+                }
                 if (m_callCallerAvatarUrl.isEmpty() && !m_callCallerName.isEmpty()) {
                     for (int t = 0; t < m_allThreads.size(); ++t) {
                         QVariantMap th = m_allThreads.at(t).toMap();
@@ -5358,9 +5402,13 @@ void Backend::onEventsFinished()
                     m_callType = "video";
                     callUpgraded = true;
                 }
+                const qint64 connTs = c.value("connected_at").toLongLong();
+                const int syncedSec = (connTs > 0)
+                    ? qMax(0, static_cast<int>((QDateTime::currentMSecsSinceEpoch() / 1000) - connTs))
+                    : 0;
                 if (m_callState != "connected") {
                     m_callState = "connected";
-                    m_callSeconds = 0;
+                    m_callSeconds = syncedSec;
                     m_callDurationTimer->start();
                     emit callChanged();
                     updateCallProximity();
@@ -5371,7 +5419,27 @@ void Backend::onEventsFinished()
                     if (m_callType == "video" && !m_callVideo->isRunning()) {
                         m_callVideo->startVideo("127.0.0.1", 18080);
                     }
+                    if (m_pendingCallVideo) {
+                        m_pendingCallVideo = false;
+                        setCallMinimized(false);
+                        if (m_callType != "video") {
+                            upgradeToVideoCall();
+                        } else if (!m_callCameraEnabled) {
+                            toggleCamera();
+                        }
+                    }
+                } else if (m_pendingCallVideo) {
+                    m_pendingCallVideo = false;
+                    setCallMinimized(false);
+                    if (m_callType != "video") {
+                        upgradeToVideoCall();
+                    } else if (!m_callCameraEnabled) {
+                        toggleCamera();
+                    }
                 } else if (callUpgraded) {
+                    if (connTs > 0 && qAbs(syncedSec - m_callSeconds) > 2) {
+                        m_callSeconds = syncedSec;
+                    }
                     emit callChanged();
                     updateCallProximity();
                     updateCallScreenIdleMode();
@@ -5384,6 +5452,9 @@ void Backend::onEventsFinished()
                         QNetworkReply *mediaReply = postJson("/call/media", body);
                         connect(mediaReply, SIGNAL(finished()), mediaReply, SLOT(deleteLater()));
                     }
+                } else if (connTs > 0 && qAbs(syncedSec - m_callSeconds) > 2) {
+                    m_callSeconds = syncedSec;
+                    emit callChanged();
                 }
             } else if (st == "dismissed" || st == "ended") {
                 dismissIncomingCallDialog();
@@ -5394,8 +5465,12 @@ void Backend::onEventsFinished()
                 m_callMuted = false;
                 m_callCameraEnabled = true;
                 m_callSpeaker = false;
+                m_callAudioRoute = CallAudioPlayer::RouteAuto;
+                m_lastCallAudioRoute.clear();
                 m_callAudio->setMuted(false);
-                m_callAudio->setSpeaker(false);
+                m_callAudio->setAudioRoute(CallAudioPlayer::RouteAuto);
+                m_pendingCallVideo = false;
+                QFile::remove(QDir::homePath() + "/lockcall_open_video.txt");
                 m_callState.clear();
                 m_callCallerName.clear();
                 m_callCallerAvatarUrl.clear();
@@ -5431,6 +5506,9 @@ void Backend::onEventsFinished()
 
     if (threadsDirty) {
         scheduleThreadsModelRebuild();
+    }
+    if (messagesDirty && !needReloadActiveThread) {
+        rebuildMessagesModel();
     }
     if (needRefreshThreads) {
         refreshThreads();
@@ -6184,8 +6262,11 @@ QVariantMap Backend::normalizeMessage(const QVariantMap &raw) const
     if (!imgPath.isEmpty()) {
         readImageDimensions(imgPath, &imgW, &imgH);
     }
-    const QString textVal = raw.value("text").toString();
+    QString textVal = raw.value("text").toString();
     QString kindVal = raw.value("kind").toString();
+    if (kindVal == "unsent") {
+        textVal = trKey("messageUnsent");
+    }
     if (kindVal.isEmpty() && isPollAdminText(textVal)) {
         kindVal = QString("system");
     }
@@ -6358,10 +6439,137 @@ void Backend::openUrl(const QString &url)
         emit toast(trKey("toastInvalidLink"));
         return;
     }
+    QSettings settings;
+    const QString savedTarget = settings.value("ui/defaultUrlTarget").toString().trimmed();
+    if (savedTarget.isEmpty()) {
+        openUrlIn(target.toString());
+        return;
+    }
     bb::system::InvokeRequest req;
-    req.setTarget("sys.browser");
+    req.setTarget(savedTarget);
     req.setAction("bb.action.OPEN");
     req.setUri(target);
+    qDebug() << "[OpenUrl] invoking default target:" << savedTarget << target.toString();
+    m_invoke->invoke(req);
+}
+
+void Backend::openUrlIn(const QString &url)
+{
+    QString trimmed = url.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    QUrl target = QUrl::fromUserInput(trimmed);
+    if (!target.isValid() || (target.scheme() != "http" && target.scheme() != "https")) {
+        emit toast(trKey("toastInvalidLink"));
+        return;
+    }
+    m_pendingOpenUrl = target;
+    m_pendingOpenTargets.clear();
+    bb::system::InvokeQueryTargetsRequest qreq;
+    qreq.setAction("bb.action.OPEN");
+    qreq.setUri(target);
+    qreq.setTargetTypes(bb::system::InvokeTarget::Application | bb::system::InvokeTarget::Card);
+    bb::system::InvokeQueryTargetsReply *reply = m_invoke->queryTargets(qreq);
+    if (!reply) {
+        bb::system::InvokeRequest req;
+        req.setTarget("sys.browser");
+        req.setAction("bb.action.OPEN");
+        req.setUri(target);
+        m_invoke->invoke(req);
+        return;
+    }
+    connect(reply, SIGNAL(finished()), this, SLOT(onOpenUrlQueryFinished()));
+}
+
+void Backend::onOpenUrlQueryFinished()
+{
+    bb::system::InvokeQueryTargetsReply *reply = qobject_cast<bb::system::InvokeQueryTargetsReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+    if (!m_pendingOpenUrl.isValid()) {
+        return;
+    }
+    QStringList targetIds;
+    QStringList targetLabels;
+    QSet<QString> seen;
+    const QList<bb::system::InvokeAction> actions = reply->actions();
+    for (int i = 0; i < actions.size(); ++i) {
+        const QList<bb::system::InvokeTarget> targets = actions.at(i).targets();
+        for (int j = 0; j < targets.size(); ++j) {
+            const bb::system::InvokeTarget &t = targets.at(j);
+            const QString id = t.name().trimmed();
+            if (id.isEmpty() || seen.contains(id) || id.startsWith("com.NhatLee.MessengerX")) {
+                continue;
+            }
+            seen.insert(id);
+            QString label = t.label().trimmed();
+            if (label.isEmpty()) {
+                label = id;
+            }
+            targetIds.append(id);
+            targetLabels.append(label);
+        }
+    }
+    if (targetIds.isEmpty()) {
+        bb::system::InvokeRequest req;
+        req.setTarget("sys.browser");
+        req.setAction("bb.action.OPEN");
+        req.setUri(m_pendingOpenUrl);
+        qDebug() << "[OpenUrl] queryTargets empty -> fallback sys.browser:" << m_pendingOpenUrl.toString();
+        m_invoke->invoke(req);
+        return;
+    }
+    m_pendingOpenTargets = targetIds;
+    QSettings settings;
+    const QString savedTarget = settings.value("ui/defaultUrlTarget").toString().trimmed();
+    bb::system::SystemListDialog *dlg = new bb::system::SystemListDialog(trKey("openAlways"), trKey("cancel"), this);
+    dlg->setTitle(trKey("openInTitle"));
+    dlg->customButton()->setLabel(trKey("openOnce"));
+    int selectedIdx = 0;
+    for (int i = 0; i < targetIds.size(); ++i) {
+        if (!savedTarget.isEmpty() && targetIds.at(i) == savedTarget) {
+            selectedIdx = i;
+            break;
+        }
+    }
+    for (int i = 0; i < targetLabels.size(); ++i) {
+        dlg->appendItem(targetLabels.at(i), true, i == selectedIdx);
+    }
+    connect(dlg, SIGNAL(finished(bb::system::SystemUiResult::Type)),
+            this, SLOT(onOpenUrlDialogFinished(bb::system::SystemUiResult::Type)));
+    dlg->show();
+}
+
+void Backend::onOpenUrlDialogFinished(bb::system::SystemUiResult::Type result)
+{
+    bb::system::SystemListDialog *dlg = qobject_cast<bb::system::SystemListDialog *>(sender());
+    if (!dlg) {
+        return;
+    }
+    const QList<int> sel = dlg->selectedIndices();
+    dlg->deleteLater();
+    if (result != bb::system::SystemUiResult::ConfirmButtonSelection &&
+        result != bb::system::SystemUiResult::CustomButtonSelection) {
+        return;
+    }
+    int idx = sel.isEmpty() ? 0 : sel.first();
+    if (idx < 0 || idx >= m_pendingOpenTargets.size() || !m_pendingOpenUrl.isValid()) {
+        return;
+    }
+    const QString chosen = m_pendingOpenTargets.at(idx);
+    if (result == bb::system::SystemUiResult::ConfirmButtonSelection) {
+        QSettings settings;
+        settings.setValue("ui/defaultUrlTarget", chosen);
+        settings.sync();
+    }
+    bb::system::InvokeRequest req;
+    req.setTarget(chosen);
+    req.setAction("bb.action.OPEN");
+    req.setUri(m_pendingOpenUrl);
+    qDebug() << "[OpenUrl] invoking chosen target:" << chosen << m_pendingOpenUrl.toString();
     m_invoke->invoke(req);
 }
 
@@ -6831,6 +7039,22 @@ void Backend::onAppFullscreen()
     }
     updateCallProximity();
     updateCallScreenIdleMode();
+    {
+        const QString vfPath = QDir::homePath() + "/lockcall_open_video.txt";
+        if (QFile::exists(vfPath)) {
+            QFile::remove(vfPath);
+            setCallMinimized(false);
+            if (m_callState == "connected") {
+                if (m_callType != "video") {
+                    upgradeToVideoCall();
+                } else if (!m_callCameraEnabled) {
+                    toggleCamera();
+                }
+            } else {
+                m_pendingCallVideo = true;
+            }
+        }
+    }
     if (!m_activeThreadId.isEmpty()) {
         clearThreadNotification(m_activeThreadId);
     }
@@ -6849,11 +7073,40 @@ void Backend::onAppBackgrounded()
 void Backend::onAppAsleep()
 {
     m_appAsleep = true;
+    releaseUiForegroundLock();
+}
+
+static bool isDeviceUnlockedPps()
+{
+    QFile f(QLatin1String("/pps/services/navigator/state"));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray raw = f.readAll();
+    f.close();
+    return raw.contains("isDeviceLocked::notLocked");
 }
 
 void Backend::onAppAwake()
 {
     m_appAsleep = false;
+    if (m_appFullscreen && isDeviceUnlockedPps()) {
+        acquireUiForegroundLock();
+        const QString vfPath = QDir::homePath() + "/lockcall_open_video.txt";
+        if (QFile::exists(vfPath)) {
+            QFile::remove(vfPath);
+            setCallMinimized(false);
+            if (m_callState == "connected") {
+                if (m_callType != "video") {
+                    upgradeToVideoCall();
+                } else if (!m_callCameraEnabled) {
+                    toggleCamera();
+                }
+            } else {
+                m_pendingCallVideo = true;
+            }
+        }
+    }
     updateCallScreenIdleMode();
 }
 
@@ -7122,6 +7375,21 @@ void Backend::onInvoked(const bb::system::InvokeRequest &req)
             dismissIncomingCallDialog();
             if (m_callMinimized) {
                 setCallMinimized(false);
+            }
+            return;
+        }
+        if (tid == QLatin1String("call_video")) {
+            QFile::remove(QDir::homePath() + "/lockcall_open_video.txt");
+            dismissIncomingCallDialog();
+            setCallMinimized(false);
+            if (m_callState == "connected") {
+                if (m_callType != "video") {
+                    upgradeToVideoCall();
+                } else if (!m_callCameraEnabled) {
+                    toggleCamera();
+                }
+            } else {
+                m_pendingCallVideo = true;
             }
             return;
         }

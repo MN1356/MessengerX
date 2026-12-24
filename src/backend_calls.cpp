@@ -1,6 +1,8 @@
 #include "backend.h"
 
 #include <bb/AbstractBpsEventHandler>
+#include <bb/cascades/Application>
+#include <bb/cascades/Window>
 #include <bb/ImageData>
 #include <bb/PixelFormat>
 #include <bb/platform/Notification>
@@ -11,8 +13,12 @@
 #include <bb/platform/NotificationPolicy>
 #include <bb/platform/NotificationType>
 #include <bb/system/InvokeRequest>
+#include <bb/system/SystemListDialog>
 #include <bb/system/SystemUiButton>
+#include <bps/bps.h>
+#include <bps/screen_input_guard.h>
 #include <bps/sensor.h>
+#include <errno.h>
 #include <QDateTime>
 #include <QDebug>
 #include <QFile>
@@ -22,12 +28,21 @@
 
 #include <cstring>
 
+static void setCallKeepAwake(bool on)
+{
+    bb::cascades::Application *app = bb::cascades::Application::instance();
+    if (app && app->mainWindow()) {
+        app->mainWindow()->setScreenIdleMode(on ? bb::cascades::ScreenIdleMode::KeepAwake
+                                                : bb::cascades::ScreenIdleMode::Normal);
+    }
+}
+
 class BpsProximityMonitor : public QObject, public bb::AbstractBpsEventHandler
 {
 public:
     explicit BpsProximityMonitor(Backend *owner)
-        : QObject(owner), m_owner(owner), m_active(false), m_lastNear(false),
-          m_minProx(999.0f), m_maxProxSeen(0.0f), m_minNorm(999.0f), m_maxNorm(0.0f), m_loggedInit(false) {}
+        : QObject(owner), m_owner(owner), m_active(false),
+          m_sensorNear(false), m_guardNear(false), m_lastNear(false) {}
 
     virtual ~BpsProximityMonitor() {
         stop();
@@ -37,21 +52,24 @@ public:
         if (m_active) {
             return true;
         }
-        if (!sensor_is_supported(SENSOR_TYPE_PROXIMITY)) {
-            return false;
-        }
-        sensor_set_skip_duplicates(SENSOR_TYPE_PROXIMITY, true);
-        if (sensor_request_events(SENSOR_TYPE_PROXIMITY) != BPS_SUCCESS) {
-            return false;
-        }
+        setCallKeepAwake(true);
         subscribe(sensor_get_domain());
+        if (sensor_request_events(SENSOR_TYPE_PROXIMITY) != BPS_SUCCESS) {
+            qWarning() << "[CallProximity] sensor_request_events failed errno=" << errno;
+        }
+        if (sensor_set_background(SENSOR_TYPE_PROXIMITY, true) != BPS_SUCCESS) {
+            qWarning() << "[CallProximity] sensor_set_background failed errno=" << errno;
+        }
+        subscribe(screen_input_guard_get_domain());
+        if (screen_input_guard_request_events(0) != BPS_SUCCESS ||
+            screen_input_guard_enable() != BPS_SUCCESS) {
+            qWarning() << "[CallProximity] screen_input_guard enable failed errno=" << errno;
+        }
+        m_sensorNear = false;
+        m_guardNear = false;
         m_lastNear = false;
-        m_minProx = 999.0f;
-        m_maxProxSeen = 0.0f;
-        m_minNorm = 999.0f;
-        m_maxNorm = 0.0f;
-        m_loggedInit = false;
         m_active = true;
+        qDebug() << "[CallProximity] started (sensor + screen_input_guard)";
         return true;
     }
 
@@ -59,73 +77,64 @@ public:
         if (!m_active) {
             return;
         }
-        if (m_loggedInit) {
-            qDebug() << "[CallProximity] stop minProx=" << m_minProx << "maxProx=" << m_maxProxSeen
-                     << "minNorm=" << m_minNorm << "maxNorm=" << m_maxNorm;
-        }
-        unsubscribe(sensor_get_domain());
+        screen_input_guard_disable();
+        screen_input_guard_stop_events(0);
+        unsubscribe(screen_input_guard_get_domain());
         sensor_stop_events(SENSOR_TYPE_PROXIMITY);
+        unsubscribe(sensor_get_domain());
+        setCallKeepAwake(false);
+        m_sensorNear = false;
+        m_guardNear = false;
         m_lastNear = false;
-        m_maxProxSeen = 0.0f;
-        m_loggedInit = false;
         m_active = false;
+        qDebug() << "[CallProximity] stopped";
     }
 
     virtual void event(bps_event_t *event) {
         if (!m_active || !event || !m_owner) {
             return;
         }
+        if (bps_event_get_domain(event) == screen_input_guard_get_domain()) {
+            if (bps_event_get_code(event) == SCREEN_INPUT_GUARD_EVENT_STATUS) {
+                const bool guardNear = (screen_input_guard_event_get_status(event) == SCREEN_INPUT_GUARD_STATUS_ACTIVATED);
+                if (guardNear != m_guardNear) {
+                    m_guardNear = guardNear;
+                    qDebug() << "[CallProximity] screen_input_guard near=" << m_guardNear;
+                }
+                const bool combined = m_sensorNear || m_guardNear;
+                m_lastNear = combined;
+                m_owner->onProximityChanged(combined);
+            }
+            return;
+        }
         if (bps_event_get_domain(event) != sensor_get_domain() ||
             bps_event_get_code(event) != SENSOR_PROXIMITY_READING) {
             return;
         }
-        const float norm = sensor_event_get_proximity_normalized(event);
-        const float prox = sensor_event_get_proximity(event);
-        if (!m_loggedInit) {
-            m_loggedInit = true;
-            qDebug() << "[CallProximity] init prox=" << prox << "norm=" << norm;
+        // HyperBerry / BB10 BPS: 0.0 is close, >= 1.0 (e.g. 25.5 on Passport) is far.
+        const float reading = sensor_event_get_proximity(event);
+        const bool close = (reading == reading) && (reading < 0.5f);
+        if (close != m_sensorNear) {
+            m_sensorNear = close;
+            qDebug() << "[CallProximity] sensor reading=" << reading << "close=" << close;
         }
-        if (prox == prox) {
-            if (prox < m_minProx) m_minProx = prox;
-            if (prox > m_maxProxSeen) m_maxProxSeen = prox;
-        }
-        if (norm == norm) {
-            if (norm < m_minNorm) m_minNorm = norm;
-            if (norm > m_maxNorm) m_maxNorm = norm;
-        }
-        // Measured on BB10: flat=prox 1.2 (norm 0.95), in-hand=prox 2.7 (norm 0.89), close hand=prox 8.8 (norm 0.65).
-        bool next = m_lastNear;
-        if (norm == norm) {
-            if (!m_lastNear && norm <= 0.40f) {
-                next = true;
-            } else if (m_lastNear && norm >= 0.55f) {
-                next = false;
-            }
-        } else if (prox == prox) {
-            next = (prox >= 15.0f);
-        }
-        if (next != m_lastNear) {
-            m_lastNear = next;
-            qDebug() << "[CallProximity] state near=" << next << "prox=" << prox << "norm=" << norm;
-        }
-        m_owner->onProximityChanged(m_lastNear);
+        const bool combined = m_sensorNear || m_guardNear;
+        m_lastNear = combined;
+        m_owner->onProximityChanged(combined);
     }
 
 private:
     Backend *m_owner;
     bool m_active;
+    bool m_sensorNear;
+    bool m_guardNear;
     bool m_lastNear;
-    float m_minProx;
-    float m_maxProxSeen;
-    float m_minNorm;
-    float m_maxNorm;
-    bool m_loggedInit;
 };
 
 void Backend::updateCallProximity()
 {
     const bool need = !m_shuttingDown && m_appFullscreen && m_callSheetOpen &&
-                      !m_callMinimized && !m_callSpeaker && m_callType != "video" &&
+                      !m_callMinimized && callAudioRoute() == "handset" && m_callType != "video" &&
                       m_callState == "connected";
     if (need) {
         if (!m_callProximity) {
@@ -146,7 +155,7 @@ void Backend::updateCallProximity()
 void Backend::onProximityChanged(bool near)
 {
     const bool allow = !m_shuttingDown && m_appFullscreen && m_callSheetOpen &&
-                       !m_callMinimized && !m_callSpeaker && m_callType != "video" &&
+                       !m_callMinimized && callAudioRoute() == "handset" && m_callType != "video" &&
                        m_callState == "connected";
     const bool next = allow ? near : false;
     if (m_callProximityNear != next) {
@@ -161,6 +170,7 @@ void Backend::setCallSheetOpen(bool open)
     if (m_callSheetOpen != open) {
         m_callSheetOpen = open;
         updateCallProximity();
+        emit callChanged();
     }
 }
 
@@ -173,11 +183,14 @@ void Backend::startCall(const QString &callType)
     m_callMuted = false;
     m_callCameraEnabled = true;
     m_callSpeaker = false;
+    m_callAudioRoute = CallAudioPlayer::RouteAuto;
+    m_lastCallAudioRoute = callAudioRoute();
     m_callMinimized = false;
     m_callSeconds = 0;
     m_callDurationTimer->stop();
     m_callAudio->setMuted(false);
-    m_callAudio->setSpeaker(false);
+    m_callAudio->setAudioRoute(CallAudioPlayer::RouteAuto);
+    QFile::remove(QDir::homePath() + "/lockcall_speaker.txt");
     m_callState = "calling";
     m_callCallerName = m_activeThreadName;
     m_callCallerAvatarUrl = m_activeThreadAvatarUrl;
@@ -236,11 +249,14 @@ void Backend::acceptCall()
     m_callMuted = false;
     m_callCameraEnabled = true;
     m_callSpeaker = false;
+    m_callAudioRoute = CallAudioPlayer::RouteAuto;
+    m_lastCallAudioRoute = callAudioRoute();
     m_callMinimized = false;
     m_callSeconds = 0;
     m_callDurationTimer->stop();
     m_callAudio->setMuted(false);
-    m_callAudio->setSpeaker(false);
+    m_callAudio->setAudioRoute(CallAudioPlayer::RouteAuto);
+    QFile::remove(QDir::homePath() + "/lockcall_speaker.txt");
     m_callAudio->stopPlayback();
     m_callState = "connecting";
     emit callChanged();
@@ -314,9 +330,14 @@ void Backend::hangupCall()
     m_callMuted = false;
     m_callCameraEnabled = true;
     m_callSpeaker = false;
+    m_callAudioRoute = CallAudioPlayer::RouteAuto;
+    m_lastCallAudioRoute.clear();
     m_callMinimized = false;
     m_callAudio->setMuted(false);
-    m_callAudio->setSpeaker(false);
+    m_callAudio->setAudioRoute(CallAudioPlayer::RouteAuto);
+    QFile::remove(QDir::homePath() + "/lockcall_speaker.txt");
+    QFile::remove(QDir::homePath() + "/lockcall_open_video.txt");
+    m_pendingCallVideo = false;
     m_callState.clear();
     m_callCallerName.clear();
     m_callCallerAvatarUrl.clear();
@@ -333,6 +354,8 @@ void Backend::setCallMinimized(bool minimized)
         m_callMinimized = minimized;
         updateCallProximity();
         emit callChanged();
+    } else if (!minimized && !m_callSheetOpen && callActive()) {
+        emit callChanged();
     }
 }
 
@@ -340,12 +363,48 @@ void Backend::onCallTick()
 {
     if (m_callState == "connected") {
         ++m_callSeconds;
+        if (m_callAudio && m_callAudio->isCallAudioRunning()) {
+            const QString sfPath = QDir::homePath() + "/lockcall_speaker.txt";
+            QFile sf(sfPath);
+            if (sf.exists() && sf.open(QIODevice::ReadOnly)) {
+                const bool wantSpk = (QString::fromUtf8(sf.readAll()).trimmed() == "1");
+                sf.close();
+                QFile::remove(sfPath);
+                if (wantSpk != m_callSpeaker) {
+                    setCallAudioRoute(wantSpk ? QLatin1String("speaker") : QLatin1String("auto"));
+                }
+            }
+        }
+        if (m_appFullscreen) {
+            const QString vfPath = QDir::homePath() + "/lockcall_open_video.txt";
+            if (QFile::exists(vfPath)) {
+                QFile::remove(vfPath);
+                setCallMinimized(false);
+                if (m_callType != "video") {
+                    upgradeToVideoCall();
+                } else if (!m_callCameraEnabled) {
+                    toggleCamera();
+                }
+            }
+        }
+        const QString curRoute = callAudioRoute();
+        if (curRoute != m_lastCallAudioRoute) {
+            m_lastCallAudioRoute = curRoute;
+            m_callSpeaker = (curRoute == QLatin1String("speaker"));
+            updateCallProximity();
+        }
         emit callChanged();
     }
 }
 
 void Backend::stopCallMedia()
 {
+    if (m_audioRouteDialog) {
+        m_audioRouteDialog->cancel();
+        m_audioRouteDialog->deleteLater();
+        m_audioRouteDialog = 0;
+    }
+    m_audioRouteChoices.clear();
     updateCallProximity();
     if (m_remoteVideoIdleTimer) {
         m_remoteVideoIdleTimer->stop();
@@ -491,12 +550,82 @@ void Backend::upgradeToVideoCall()
     connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
 }
 
-void Backend::toggleSpeaker()
+void Backend::setCallAudioRoute(const QString &route)
 {
-    m_callSpeaker = !m_callSpeaker;
-    m_callAudio->setSpeaker(m_callSpeaker);
+    const QString r = route.trimmed().toLower();
+    int target = CallAudioPlayer::RouteAuto;
+    if (r == QLatin1String("bluetooth")) {
+        target = CallAudioPlayer::RouteBluetooth;
+    } else if (r == QLatin1String("headset")) {
+        target = CallAudioPlayer::RouteHeadset;
+    } else if (r == QLatin1String("speaker")) {
+        target = CallAudioPlayer::RouteSpeaker;
+    } else if (r == QLatin1String("handset")) {
+        target = CallAudioPlayer::RouteHandset;
+    }
+    m_callAudioRoute = target;
+    m_callAudio->setAudioRoute(m_callAudioRoute);
+    const QString eff = callAudioRoute();
+    m_lastCallAudioRoute = eff;
+    m_callSpeaker = (eff == QLatin1String("speaker"));
     updateCallProximity();
     emit callChanged();
+}
+
+void Backend::toggleSpeaker()
+{
+    QFile::remove(QDir::homePath() + "/lockcall_speaker.txt");
+    const QStringList routes = CallAudioPlayer::availableRoutes();
+    const QString activeRoute = callAudioRoute();
+    if (routes.size() <= 2) {
+        setCallAudioRoute(activeRoute == QLatin1String("speaker") ? QLatin1String("handset") : QLatin1String("speaker"));
+        return;
+    }
+    if (m_audioRouteDialog) {
+        m_audioRouteDialog->cancel();
+        m_audioRouteDialog->deleteLater();
+        m_audioRouteDialog = 0;
+    }
+    m_audioRouteChoices = routes;
+    bb::system::SystemListDialog *dlg = new bb::system::SystemListDialog(this);
+    dlg->setTitle(trKey("audioOutput"));
+    dlg->confirmButton()->setLabel(trKey("ok"));
+    dlg->cancelButton()->setLabel(trKey("cancel"));
+    for (int i = 0; i < routes.size(); ++i) {
+        const QString r = routes.at(i);
+        QString label = trKey("earpiece");
+        if (r == QLatin1String("bluetooth")) {
+            label = trKey("bluetoothAudio");
+        } else if (r == QLatin1String("headset")) {
+            label = trKey("wiredHeadset");
+        } else if (r == QLatin1String("speaker")) {
+            label = trKey("speakerOn");
+        }
+        dlg->appendItem(label, true, r == activeRoute);
+    }
+    connect(dlg, SIGNAL(finished(bb::system::SystemUiResult::Type)),
+            this, SLOT(onAudioRouteDialogFinished(bb::system::SystemUiResult::Type)));
+    m_audioRouteDialog = dlg;
+    dlg->show();
+}
+
+void Backend::onAudioRouteDialogFinished(bb::system::SystemUiResult::Type result)
+{
+    bb::system::SystemListDialog *dlg = m_audioRouteDialog;
+    m_audioRouteDialog = 0;
+    if (dlg) {
+        if (result == bb::system::SystemUiResult::ConfirmButtonSelection) {
+            const QList<int> sel = dlg->selectedIndices();
+            if (!sel.isEmpty()) {
+                const int idx = sel.first();
+                if (idx >= 0 && idx < m_audioRouteChoices.size()) {
+                    setCallAudioRoute(m_audioRouteChoices.at(idx));
+                }
+            }
+        }
+        dlg->deleteLater();
+    }
+    m_audioRouteChoices.clear();
 }
 
 void Backend::onHangupCallFinished()
@@ -540,10 +669,10 @@ void Backend::showIncomingCallDialog(const QString &callerName, const QString &c
 {
     dismissIncomingCallDialog();
     m_callNotifDialog = new bb::platform::NotificationDialog(this);
-    m_callNotifDialog->setTitle(callType == "video"
-        ? QString("Incoming video call \u2014 MessengerX")
-        : QString("Incoming voice call \u2014 MessengerX"));
-    m_callNotifDialog->setBody(callerName.trimmed().isEmpty() ? QString("Messenger call") : callerName.trimmed());
+    m_callNotifDialog->setTitle((callType == "video"
+        ? trKey("incomingVideoCall")
+        : trKey("incomingVoiceCall")) + QString(" \u2014 MessengerX"));
+    m_callNotifDialog->setBody(callerName.trimmed().isEmpty() ? trKey("messengerCall") : callerName.trimmed());
     m_callNotifDialog->setRepeat(true);
 
     bb::platform::NotificationGlobalSettings gs;
@@ -558,8 +687,8 @@ void Backend::showIncomingCallDialog(const QString &callerName, const QString &c
         m_callNotifDialog->setSoundUrl(QUrl::fromLocalFile(ringPath));
     }
 
-    m_callNotifAcceptBtn = new bb::system::SystemUiButton("Answer");
-    m_callNotifDeclineBtn = new bb::system::SystemUiButton("Decline");
+    m_callNotifAcceptBtn = new bb::system::SystemUiButton(trKey("answer"));
+    m_callNotifDeclineBtn = new bb::system::SystemUiButton(trKey("decline"));
 
     if (callType == "video") {
         bb::system::InvokeRequest acceptReq;
@@ -583,8 +712,8 @@ void Backend::showIncomingCallDialog(const QString &callerName, const QString &c
     openReq.setMimeType("text/plain");
     openReq.setData(QByteArray("call_open"));
 
-    const QString callTitle = callType == "video" ? QString("Incoming video call") : QString("Incoming voice call");
-    const QString callBody = callerName.trimmed().isEmpty() ? QString("Messenger call") : callerName.trimmed();
+    const QString callTitle = callType == "video" ? trKey("incomingVideoCall") : trKey("incomingVoiceCall");
+    const QString callBody = callerName.trimmed().isEmpty() ? trKey("messengerCall") : callerName.trimmed();
     if (m_hub) {
         m_hub->upsertThreadItem(QLatin1String("call_open"), callTitle, callBody, QDateTime::currentMSecsSinceEpoch(), false);
     }
@@ -606,12 +735,12 @@ void Backend::showActiveLockCallDialog(const QString &callerName)
     dismissIncomingCallDialog();
     m_inLockCallDialog = true;
     m_callNotifDialog = new bb::platform::NotificationDialog(this);
-    m_callNotifDialog->setTitle(QString("In call \u2014 MessengerX"));
-    m_callNotifDialog->setBody(callerName.trimmed().isEmpty() ? QString("Messenger call") : callerName.trimmed());
+    m_callNotifDialog->setTitle(trKey("inCallTitle"));
+    m_callNotifDialog->setBody(callerName.trimmed().isEmpty() ? trKey("messengerCall") : callerName.trimmed());
     m_callNotifDialog->setRepeat(false);
 
     m_callNotifAcceptBtn = 0;
-    m_callNotifDeclineBtn = new bb::system::SystemUiButton("Hang Up");
+    m_callNotifDeclineBtn = new bb::system::SystemUiButton(trKey("decline"));
     m_callNotifDialog->appendButton(m_callNotifDeclineBtn);
 
     connect(m_callNotifDialog, SIGNAL(finished(bb::platform::NotificationResult::Type)),

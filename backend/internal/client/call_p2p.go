@@ -226,6 +226,7 @@ func (m *Manager) handleLateAnswer(a *activeCallState, msg *RTCMessage) bool {
 		if a.connectedAt.IsZero() {
 			a.connectedAt = time.Now()
 		}
+		a.info.ConnectedAt = a.connectedAt.Unix()
 		ev := a.info
 		m.pushEventLocked(Event{Type: "call", Call: &ev})
 	}

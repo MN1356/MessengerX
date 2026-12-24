@@ -223,16 +223,47 @@ void closePcm(snd_pcm_t **pcm, unsigned int *amHandle, bool isCapture)
     }
 }
 
-audio_manager_device_t pickPreferredCallOutput(bool speaker)
+static bool isBtScoConnected()
 {
-    if (speaker) {
-        return AUDIO_DEVICE_SPEAKER;
-    }
     bool conn = false;
-    if (audio_manager_is_device_connected(AUDIO_DEVICE_BT_SCO, &conn) == 0 && conn) {
-        return AUDIO_DEVICE_BT_SCO;
+    return (audio_manager_is_device_connected(AUDIO_DEVICE_BT_SCO, &conn) == 0 && conn);
+}
+
+static bool isWiredHeadsetConnected()
+{
+    bool conn = false;
+    if (audio_manager_is_device_connected(AUDIO_DEVICE_HEADSET, &conn) == 0 && conn) {
+        return true;
     }
     conn = false;
+    return (audio_manager_is_device_connected(AUDIO_DEVICE_HEADPHONE, &conn) == 0 && conn);
+}
+
+audio_manager_device_t pickPreferredCallOutput(int audioRoute)
+{
+    if (audioRoute == CallAudioPlayer::RouteSpeaker) {
+        return AUDIO_DEVICE_SPEAKER;
+    }
+    if (audioRoute == CallAudioPlayer::RouteHandset) {
+        return AUDIO_DEVICE_HANDSET;
+    }
+    if (audioRoute == CallAudioPlayer::RouteBluetooth && isBtScoConnected()) {
+        return AUDIO_DEVICE_BT_SCO;
+    }
+    if (audioRoute == CallAudioPlayer::RouteHeadset) {
+        bool conn = false;
+        if (audio_manager_is_device_connected(AUDIO_DEVICE_HEADSET, &conn) == 0 && conn) {
+            return AUDIO_DEVICE_HEADSET;
+        }
+        conn = false;
+        if (audio_manager_is_device_connected(AUDIO_DEVICE_HEADPHONE, &conn) == 0 && conn) {
+            return AUDIO_DEVICE_HEADPHONE;
+        }
+    }
+    if (isBtScoConnected()) {
+        return AUDIO_DEVICE_BT_SCO;
+    }
+    bool conn = false;
     if (audio_manager_is_device_connected(AUDIO_DEVICE_HEADSET, &conn) == 0 && conn) {
         return AUDIO_DEVICE_HEADSET;
     }
@@ -256,7 +287,7 @@ audio_manager_device_t pickPreferredCallInput(audio_manager_device_t outDev)
 
 bool openPcmDevice(
     bool capture,
-    bool speaker,
+    int audioRoute,
     int desiredRate,
     int fragsMax,
     snd_pcm_t **pcmOut,
@@ -269,9 +300,11 @@ bool openPcmDevice(
     const char *dir = capture ? "capture" : "playback";
     const int mode = (capture ? SND_PCM_OPEN_CAPTURE : SND_PCM_OPEN_PLAYBACK) | SND_PCM_OPEN_NONBLOCK;
     const int channel = capture ? SND_PCM_CHANNEL_CAPTURE : SND_PCM_CHANNEL_PLAYBACK;
+    const audio_manager_device_t prefOut = pickPreferredCallOutput(audioRoute);
+    const bool isSpeaker = (prefOut == AUDIO_DEVICE_SPEAKER);
     const audio_manager_audio_type_t primaryType = isRingtone
         ? AUDIO_TYPE_RINGTONE
-        : (speaker ? AUDIO_TYPE_VIDEO_CHAT : AUDIO_TYPE_VOICE);
+        : (isSpeaker ? AUDIO_TYPE_VIDEO_CHAT : AUDIO_TYPE_VOICE);
     audio_manager_audio_type_t actualType = primaryType;
 
     snd_pcm_t *pcm = 0;
@@ -289,7 +322,6 @@ bool openPcmDevice(
     }
 
     if (am) {
-        const audio_manager_device_t prefOut = pickPreferredCallOutput(speaker);
         const audio_manager_device_t prefIn = pickPreferredCallInput(prefOut);
         if (!capture) {
             int rrc = audio_manager_set_handle_type(am, actualType, prefOut, prefIn);
@@ -371,17 +403,17 @@ bool openPcmDevice(
 }
 
 bool openCaptureAndPlayback(
-    bool speaker,
+    int audioRoute,
     snd_pcm_t **capPcm, unsigned int *capAm, int *capRate, int *capVoices, int *capFrag,
     snd_pcm_t **playPcm, unsigned int *playAm, int *playRate, int *playVoices, int *playFrag)
 {
-    if (!openPcmDevice(true, speaker, kCaptureNativeRate, 8, capPcm, capAm, capRate, capVoices, capFrag)) {
-        if (!openPcmDevice(true, speaker, kOpusRate, 8, capPcm, capAm, capRate, capVoices, capFrag)) {
+    if (!openPcmDevice(true, audioRoute, kCaptureNativeRate, 8, capPcm, capAm, capRate, capVoices, capFrag)) {
+        if (!openPcmDevice(true, audioRoute, kOpusRate, 8, capPcm, capAm, capRate, capVoices, capFrag)) {
             return false;
         }
     }
-    if (!openPcmDevice(false, speaker, kCaptureNativeRate, 12, playPcm, playAm, playRate, playVoices, playFrag)) {
-        if (!openPcmDevice(false, speaker, kOpusRate, 12, playPcm, playAm, playRate, playVoices, playFrag)) {
+    if (!openPcmDevice(false, audioRoute, kCaptureNativeRate, 12, playPcm, playAm, playRate, playVoices, playFrag)) {
+        if (!openPcmDevice(false, audioRoute, kOpusRate, 12, playPcm, playAm, playRate, playVoices, playFrag)) {
             closePcm(capPcm, capAm, true);
             return false;
         }
@@ -684,7 +716,7 @@ CallAudioPlayer::CallAudioPlayer(QObject *parent)
     , m_rxEof(false)
     , m_stop(false)
     , m_muted(false)
-    , m_speaker(false)
+    , m_audioRoute(RouteAuto)
     , m_reopenRequested(false)
     , m_mode(ModeIdle)
 {
@@ -702,10 +734,44 @@ void CallAudioPlayer::setMuted(bool muted)
 
 void CallAudioPlayer::setSpeaker(bool speaker)
 {
-    if (m_speaker != speaker) {
-        m_speaker = speaker;
+    setAudioRoute(speaker ? RouteSpeaker : RouteAuto);
+}
+
+void CallAudioPlayer::setAudioRoute(int route)
+{
+    if (m_audioRoute != route) {
+        m_audioRoute = route;
         m_reopenRequested = true;
     }
+}
+
+QStringList CallAudioPlayer::availableRoutes()
+{
+    QStringList list;
+    if (isBtScoConnected()) {
+        list.append(QLatin1String("bluetooth"));
+    }
+    if (isWiredHeadsetConnected()) {
+        list.append(QLatin1String("headset"));
+    }
+    list.append(QLatin1String("speaker"));
+    list.append(QLatin1String("handset"));
+    return list;
+}
+
+QString CallAudioPlayer::effectiveRouteName(int requestedRoute)
+{
+    const audio_manager_device_t dev = pickPreferredCallOutput(requestedRoute);
+    if (dev == AUDIO_DEVICE_BT_SCO) {
+        return QLatin1String("bluetooth");
+    }
+    if (dev == AUDIO_DEVICE_HEADSET || dev == AUDIO_DEVICE_HEADPHONE) {
+        return QLatin1String("headset");
+    }
+    if (dev == AUDIO_DEVICE_SPEAKER) {
+        return QLatin1String("speaker");
+    }
+    return QLatin1String("handset");
 }
 
 bool CallAudioPlayer::isCallAudioRunning() const
@@ -808,7 +874,7 @@ void CallAudioPlayer::rxLoop()
 void CallAudioPlayer::toneLoop()
 {
     const bool incoming = (m_mode == ModeRingtone);
-    bool useSpeaker = incoming ? true : m_speaker;
+    int audioRoute = incoming ? static_cast<int>(RouteSpeaker) : m_audioRoute;
 
     bool allowVibrate = false;
     if (incoming) {
@@ -849,7 +915,7 @@ void CallAudioPlayer::toneLoop()
     int rate = kOpusRate;
     int voices = 1;
     int fragBytes = kFrameBytes;
-    if (!openPcmDevice(false, useSpeaker, kCaptureNativeRate, 4, &pcm, &am, &rate, &voices, &fragBytes, incoming)) {
+    if (!openPcmDevice(false, audioRoute, kCaptureNativeRate, 4, &pcm, &am, &rate, &voices, &fragBytes, incoming)) {
         qWarning() << "[CallAudio] toneLoop openPcmDevice failed";
         return;
     }
@@ -885,9 +951,9 @@ void CallAudioPlayer::toneLoop()
     while (!m_stop && !fatal) {
         if (!incoming && m_reopenRequested) {
             m_reopenRequested = false;
-            useSpeaker = m_speaker;
+            audioRoute = m_audioRoute;
             closePcm(&pcm, &am, false);
-            if (!openPcmDevice(false, useSpeaker, kCaptureNativeRate, 4, &pcm, &am, &rate, &voices, &fragBytes, incoming)) {
+            if (!openPcmDevice(false, audioRoute, kCaptureNativeRate, 4, &pcm, &am, &rate, &voices, &fragBytes, incoming)) {
                 break;
             }
             if (rate <= 0) {
@@ -1111,7 +1177,8 @@ void CallAudioPlayer::run()
             goto cleanup_reader;
         }
 
-        bool useSpeaker = m_speaker;
+        int audioRoute = m_audioRoute;
+        bool useSpeaker = (pickPreferredCallOutput(audioRoute) == AUDIO_DEVICE_SPEAKER);
         opus_decoder_ctl(dec, OPUS_SET_GAIN(0));
         opus_encoder_ctl(enc, OPUS_SET_BITRATE(28000));
         opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
@@ -1138,7 +1205,7 @@ void CallAudioPlayer::run()
         int playFrag = kFrameBytes;
 
         if (!openCaptureAndPlayback(
-                useSpeaker, &capPcm, &capAm, &capRate, &capVoices, &capFrag,
+                audioRoute, &capPcm, &capAm, &capRate, &capVoices, &capFrag,
                 &playPcm, &playAm, &playRate, &playVoices, &playFrag)) {
             dsp.close();
             opus_decoder_destroy(dec);
@@ -1189,7 +1256,7 @@ void CallAudioPlayer::run()
         unsigned int pcmDropCount = 0;
         int maxPlayPeak = 0;
         int maxCapPeak = 0;
-        audio_manager_device_t activeOutDev = pickPreferredCallOutput(useSpeaker);
+        audio_manager_device_t activeOutDev = pickPreferredCallOutput(audioRoute);
         int routePollCounter = 0;
 
         while (!m_stop && !m_rxEof) {
@@ -1197,7 +1264,7 @@ void CallAudioPlayer::run()
 
             if (!m_reopenRequested && ++routePollCounter >= 150) {
                 routePollCounter = 0;
-                const audio_manager_device_t nextOut = pickPreferredCallOutput(useSpeaker);
+                const audio_manager_device_t nextOut = pickPreferredCallOutput(audioRoute);
                 if (nextOut != activeOutDev) {
                     qDebug() << "[CallAudio] audio route changed -> reopening PCM"
                              << audio_manager_get_device_name(activeOutDev) << "->"
@@ -1209,8 +1276,9 @@ void CallAudioPlayer::run()
 
             if (m_reopenRequested) {
                 m_reopenRequested = false;
-                useSpeaker = m_speaker;
-                activeOutDev = pickPreferredCallOutput(useSpeaker);
+                audioRoute = m_audioRoute;
+                activeOutDev = pickPreferredCallOutput(audioRoute);
+                useSpeaker = (activeOutDev == AUDIO_DEVICE_SPEAKER);
                 routePollCounter = 0;
                 closePcm(&capPcm, &capAm, true);
                 closePcm(&playPcm, &playAm, false);
@@ -1234,7 +1302,7 @@ void CallAudioPlayer::run()
                 dsp.reset(useSpeaker);
                 opus_decoder_ctl(dec, OPUS_SET_GAIN(0));
                 if (!openCaptureAndPlayback(
-                        useSpeaker, &capPcm, &capAm, &capRate, &capVoices, &capFrag,
+                        audioRoute, &capPcm, &capAm, &capRate, &capVoices, &capFrag,
                         &playPcm, &playAm, &playRate, &playVoices, &playFrag)) {
                     break;
                 }

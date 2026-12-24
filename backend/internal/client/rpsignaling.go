@@ -23,14 +23,17 @@ type CallEvent struct {
 	State          string       `json:"state"`
 	Direction      string       `json:"direction,omitempty"`
 	CallType       string       `json:"call_type"`
-	CallerID       string       `json:"caller_id,omitempty"`
-	CallerName     string       `json:"caller_name,omitempty"`
-	ConferenceName string       `json:"conference_name,omitempty"`
+	CallerID         string       `json:"caller_id,omitempty"`
+	CallerName       string       `json:"caller_name,omitempty"`
+	CallerNickname   string       `json:"caller_nickname,omitempty"`
+	CallerAvatarPath string       `json:"caller_avatar_path,omitempty"`
+	ConferenceName   string       `json:"conference_name,omitempty"`
 	ServerInfoData string       `json:"server_info_data,omitempty"`
 	TransactionID  string       `json:"transaction_id,omitempty"`
 	Reason         string       `json:"reason,omitempty"`
-	E2eeRequired   bool         `json:"e2ee_required"`
-	Turn           *RTCTurnInfo `json:"turn,omitempty"`
+	E2eeRequired     bool         `json:"e2ee_required"`
+	ConnectedAt      int64        `json:"connected_at,omitempty"`
+	Turn             *RTCTurnInfo `json:"turn,omitempty"`
 }
 
 var rtcSessionCounter atomic.Uint64
@@ -79,14 +82,15 @@ func (m *Manager) connectRPSignaling() {
 				return err
 			}
 			m.mu.Lock()
-			if m.rtcSock == s {
+			streamSet := (m.rtcSock == s)
+			if streamSet {
 				m.rtcStream = stream
 				if m.activeCall == nil {
 					m.rtcSessionID = newRTCSessionID()
 				}
 			}
 			m.mu.Unlock()
-			m.logger.Info().Msg("RP signaling stream established")
+			m.logger.Info().Bool("rtc_stream_set", streamSet).Msg("RP signaling stream established")
 			return nil
 		},
 		Origin:         origin,
@@ -260,6 +264,7 @@ func (m *Manager) handleRPConferenceStateRequest(msg *RTCMessage) {
 					if active.connectedAt.IsZero() {
 						active.connectedAt = time.Now()
 					}
+					active.info.ConnectedAt = active.connectedAt.Unix()
 				} else if (peerSt == 6 || peerSt == 7) && active.info.State == "calling" {
 					nextState = "ringing_out"
 				}
@@ -329,14 +334,6 @@ func (m *Manager) handleRPServerMediaUpdateRequest(msg *RTCMessage) {
 			}
 			selfUserID := strconv.FormatInt(userID, 10)
 			e2eeMsgs = m.buildPeerE2eeKeyPayloadsLocked(context.Background(), active, confName, srvInfo, sessID, selfUserID, msg.PeerE2eeBundles)
-		}
-		if len(msg.PeerE2eeBundles) > 0 && active.info.Direction == "outgoing" && active.info.State != "connected" {
-			active.info.State = "connected"
-			if active.connectedAt.IsZero() {
-				active.connectedAt = time.Now()
-			}
-			evCopy := active.info
-			m.pushEventLocked(Event{Type: "call", Call: &evCopy})
 		}
 	}
 	m.mu.Unlock()
@@ -484,6 +481,7 @@ func (m *Manager) handleRPDataMessageRequest(msg *RTCMessage) {
 							if m.activeCall.connectedAt.IsZero() {
 								m.activeCall.connectedAt = time.Now()
 							}
+							m.activeCall.info.ConnectedAt = m.activeCall.connectedAt.Unix()
 							evCopy := m.activeCall.info
 							m.pushEventLocked(Event{Type: "call", Call: &evCopy})
 						}
@@ -577,6 +575,56 @@ func (m *Manager) resolveCallerNameLocked(cid int64) string {
 	return ""
 }
 
+func (m *Manager) resolveCallerMetaLocked(cid int64) (nickname, avatarPath string) {
+	if cid <= 0 {
+		return "", ""
+	}
+	seen := make(map[int64]bool, 4)
+	var keys []int64
+	addKey := func(k int64) {
+		if k > 0 && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	addKey(cid)
+	if mapped := m.mapThreadKeyLocked(cid); mapped != 0 {
+		addKey(mapped)
+	}
+	for k, v := range m.waThreadMap {
+		if v == cid {
+			addKey(k)
+		}
+	}
+	for _, k := range keys {
+		if th := m.threads[k]; th != nil {
+			if nickname == "" {
+				if n := strings.TrimSpace(m.resolvePeerNicknameLocked(th)); n != "" {
+					nickname = n
+				} else if n := strings.TrimSpace(th.PeerNickname); n != "" {
+					nickname = n
+				}
+			}
+			if avatarPath == "" && th.AvatarPath != "" && !strings.Contains(th.AvatarPath, "grp_mock_") {
+				avatarPath = th.AvatarPath
+			}
+		}
+		if nickname == "" {
+			if nicks := m.threadNicknames[k]; len(nicks) > 0 {
+				if n := strings.TrimSpace(nicks[cid]); n != "" {
+					nickname = n
+				} else if n := strings.TrimSpace(nicks[k]); n != "" {
+					nickname = n
+				}
+			}
+		}
+		if nickname != "" && avatarPath != "" {
+			break
+		}
+	}
+	return nickname, avatarPath
+}
+
 func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 	callType := "voice"
 	if msg.Ring.RingType == 1 || msg.Ring.RingType == 3 {
@@ -586,6 +634,7 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 	m.mu.Lock()
 	callerID, _ := strconv.ParseInt(msg.Ring.CallerID, 10, 64)
 	callerName := m.resolveCallerNameLocked(callerID)
+	callerNickname, callerAvatarPath := m.resolveCallerMetaLocked(callerID)
 	cli := m.cli
 	confName := msg.Header.ConferenceName
 	sessionID := m.rtcSessionID
@@ -595,16 +644,18 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 	}
 	stream := m.rtcStream
 	callEvt := CallEvent{
-		State:          "ringing",
-		Direction:      "incoming",
-		CallType:       callType,
-		CallerID:       msg.Ring.CallerID,
-		CallerName:     callerName,
-		ConferenceName: confName,
-		ServerInfoData: msg.Header.ServerInfoData,
-		TransactionID:  msg.Header.TransactionID,
-		E2eeRequired:   msg.Ring.E2eeRequired,
-		Turn:           msg.Ring.Turn,
+		State:            "ringing",
+		Direction:        "incoming",
+		CallType:         callType,
+		CallerID:         msg.Ring.CallerID,
+		CallerName:       callerName,
+		CallerNickname:   callerNickname,
+		CallerAvatarPath: callerAvatarPath,
+		ConferenceName:   confName,
+		ServerInfoData:   msg.Header.ServerInfoData,
+		TransactionID:    msg.Header.TransactionID,
+		E2eeRequired:     msg.Ring.E2eeRequired,
+		Turn:             msg.Ring.Turn,
 	}
 	var oldPC interface{ Close() error }
 	if m.activeCall != nil && m.activeCall.info.ConferenceName == confName && confName != "" {
@@ -648,13 +699,28 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 			m.mu.Lock()
 			m.ingestTableLocked(resp, false)
 			name := m.resolveCallerNameLocked(id)
-			if name != "" && m.activeCall != nil && m.activeCall.info.ConferenceName == conference {
-				m.activeCall.info.CallerName = name
-				updatedEvt := m.activeCall.info
-				m.pushEventLocked(Event{
-					Type: "call",
-					Call: &updatedEvt,
-				})
+			nick, avPath := m.resolveCallerMetaLocked(id)
+			if (name != "" || nick != "" || avPath != "") && m.activeCall != nil && m.activeCall.info.ConferenceName == conference {
+				changed := false
+				if name != "" && name != m.activeCall.info.CallerName {
+					m.activeCall.info.CallerName = name
+					changed = true
+				}
+				if nick != "" && nick != m.activeCall.info.CallerNickname {
+					m.activeCall.info.CallerNickname = nick
+					changed = true
+				}
+				if avPath != "" && avPath != m.activeCall.info.CallerAvatarPath {
+					m.activeCall.info.CallerAvatarPath = avPath
+					changed = true
+				}
+				if changed {
+					updatedEvt := m.activeCall.info
+					m.pushEventLocked(Event{
+						Type: "call",
+						Call: &updatedEvt,
+					})
+				}
 			}
 			m.mu.Unlock()
 		}(callerID, confName)
@@ -667,7 +733,9 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 		Int32("ring_type", msg.Ring.RingType).
 		Str("conference", msg.Header.ConferenceName).
 		Int32("e2ee_mode", msg.Ring.E2eeMode).
-		Bool("e2ee_required", msg.Ring.E2eeRequired)
+		Bool("e2ee_required", msg.Ring.E2eeRequired).
+		Bool("has_stream", stream != nil).
+		Str("session_id", sessionID)
 	if msg.Ring.Turn != nil {
 		ev = ev.Str("turn_ipv4", msg.Ring.Turn.IPv4).Int32("turn_udp_port", msg.Ring.Turn.UDPPort)
 	}
@@ -676,6 +744,8 @@ func (m *Manager) handleRPRingRequest(msg *RTCMessage) {
 	if stream != nil {
 		ack := EncodeRingResponse(msg.Header, sessionID, selfUserID)
 		go m.sendRPSignalingPayload(stream, ack, "RingResponse")
+	} else {
+		m.logger.Warn().Str("msg", "RingResponse").Msg("RP signaling: stream nil, cannot send")
 	}
 }
 
@@ -712,11 +782,15 @@ func (m *Manager) handleRPDismissRequest(msg *RTCMessage) {
 		Str("conference", msg.Header.ConferenceName).
 		Int32("reason", msg.Dismiss.Reason).
 		Str("reason_text", msg.Dismiss.ReasonText).
+		Bool("has_stream", stream != nil).
+		Str("session_id", sessionID).
 		Msg("RP signaling: DismissRequest")
 
 	if stream != nil {
 		ack := EncodeDismissAck(msg.Header, sessionID)
 		go m.sendRPSignalingPayload(stream, ack, "DismissAck")
+	} else {
+		m.logger.Warn().Str("msg", "DismissAck").Msg("RP signaling: stream nil, cannot send")
 	}
 }
 

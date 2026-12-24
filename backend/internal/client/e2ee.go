@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -322,47 +321,19 @@ func (m *Manager) handleWAEvent(rawEvt any) {
 		m.e2eeResetTried = false
 		m.presenceSubscribed = make(map[int64]bool)
 		e2ee := m.e2eeCli
-		var recentThreads []*Thread
-		for _, th := range m.threads {
-			if th.ThreadType == 0 || table.ThreadType(th.ThreadType).IsOneToOne() {
-				cp := *th
-				recentThreads = append(recentThreads, &cp)
-			}
-		}
+		visible := m.presenceVisible
 		m.mu.Unlock()
-		sort.Slice(recentThreads, func(i, j int) bool {
-			return recentThreads[i].LastActivityMs > recentThreads[j].LastActivityMs
-		})
-		if len(recentThreads) > 24 {
-			recentThreads = recentThreads[:24]
-		}
-		m.logger.Info().Bool("visible", m.presenceVisible).Int("targets", len(recentThreads)).Msg("E2EE socket connected, syncing presence")
+		m.logger.Info().Bool("visible", visible).Msg("E2EE socket connected, syncing presence")
 		if e2ee != nil {
-			m.mu.RLock()
-			visible := m.presenceVisible
-			m.mu.RUnlock()
-			go func(targets []*Thread, vis bool) {
+			go func(vis bool) {
 				pres := waTypes.PresenceAvailable
 				if !vis {
 					pres = waTypes.PresenceUnavailable
 				}
 				if err := e2ee.SendPresence(context.Background(), pres); err != nil {
 					m.logger.Warn().Err(err).Msg("Failed to send E2EE presence")
-					return
 				}
-				for i, th := range targets {
-					m.mu.RLock()
-					ok := !m.authBlocked && m.loggedIn && m.e2eeConnected
-					m.mu.RUnlock()
-					if !ok {
-						return
-					}
-					if i > 0 && presenceSubscribeDelay > 0 {
-						time.Sleep(presenceSubscribeDelay)
-					}
-					m.subscribePresenceForThread(th.ID)
-				}
-			}(recentThreads, visible)
+			}(visible)
 		}
 		m.publishStatusLockedOut()
 	case *events.OfflineSyncCompleted:
@@ -525,12 +496,15 @@ func (m *Manager) handleWAEvent(rawEvt any) {
 			}
 		case *events.KeepAliveTimeout:
 			m.logger.Warn().Int("error_count", evt.ErrorCount).Time("last_success", evt.LastSuccess).Msg("E2EE keepalive timeout")
-			if evt.ErrorCount >= 2 {
+			stalled := evt.ErrorCount >= 2 || (evt.ErrorCount >= 1 && !evt.LastSuccess.IsZero() && time.Since(evt.LastSuccess) >= 45*time.Second)
+			if stalled {
 				m.logger.Warn().Int("error_count", evt.ErrorCount).Msg("E2EE keepalive stalled, forcing reconnect")
 				go m.ReconnectE2EE()
 			}
 		case *events.KeepAliveRestored:
 			m.logger.Info().Msg("E2EE keepalive restored")
+		case *events.Message, *events.HistorySync, *events.OfflineSyncPreview:
+			m.logger.Info().Type("event_type", rawEvt).Msg("[MSG_TRACE] E2EE unhandled event")
 		default:
 			m.logger.Info().Type("event_type", rawEvt).Msg("WA call probe: unhandled E2EE event")
 		}
@@ -582,8 +556,9 @@ func (m *Manager) ingestWACallEvent(evt *events.FBCallEvent) {
 	if !isEnded {
 		return
 	}
-	if evt.Duration > 0 {
-		isMissed = false
+	durMs := int64(0)
+	if !isMissed && evt.Duration > 0 {
+		durMs = evt.Duration.Milliseconds()
 	}
 
 	threadID, err := strconv.ParseInt(evt.Chat.User, 10, 64)
@@ -612,7 +587,7 @@ func (m *Manager) ingestWACallEvent(evt *events.FBCallEvent) {
 	if isVideo {
 		callType = "video"
 	}
-	summary := formatCallSummary(isVideo, isMissed, false, evt.Duration.Milliseconds())
+	summary := formatCallSummary(isVideo, isMissed, false, durMs)
 	tt := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
 	if evt.Chat.Server == waTypes.GroupServer {
 		tt = table.ENCRYPTED_OVER_WA_GROUP
@@ -622,7 +597,7 @@ func (m *Manager) ingestWACallEvent(evt *events.FBCallEvent) {
 	isSelf := senderID != 0 && senderID == m.userID
 	senderName := m.resolveSenderNameLocked(senderID, isSelf, "")
 	m.upsertThreadLocked(threadID, "", summary, ts, 0, false, tt, m.contactAvatars[threadID], false)
-	m.upsertMessageLocked(&Message{
+	callMsg := &Message{
 		ID:          msgID,
 		ThreadID:    threadID,
 		SenderID:    senderID,
@@ -633,7 +608,11 @@ func (m *Manager) ingestWACallEvent(evt *events.FBCallEvent) {
 		CallMissed:  isMissed,
 		TimestampMs: ts,
 		IsSelf:      isSelf,
-	}, true)
+	}
+	m.upsertMessageLocked(callMsg, true)
+	if callMsg.Text != summary {
+		m.refreshThreadSnippetFromMsgLocked(callMsg, true)
+	}
 	m.mu.Unlock()
 	m.schedulePersistCacheSnapshot()
 }
@@ -644,6 +623,7 @@ func (m *Manager) handleUndecryptableWAMessage(evt *events.UndecryptableMessage)
 	}
 	rawThreadID, err := strconv.ParseInt(evt.Info.Chat.User, 10, 64)
 	if err != nil || rawThreadID <= 0 {
+		m.logger.Warn().Stringer("chat", evt.Info.Chat).Str("msg_id", evt.Info.ID).Msg("[MSG_TRACE] E2EE undecryptable skipped: invalid chat")
 		return
 	}
 	senderID, _ := strconv.ParseInt(evt.Info.Sender.User, 10, 64)
@@ -685,7 +665,16 @@ func (m *Manager) handleUndecryptableWAMessage(evt *events.UndecryptableMessage)
 			shouldRecover = true
 		}
 	}
+	hasHistoryDev := (m.historyDevice != nil && m.historyDevice.ID != "")
 	m.mu.Unlock()
+	m.logger.Info().
+		Int64("raw_tid", rawThreadID).
+		Int64("tid", threadID).
+		Str("msg_id", evt.Info.ID).
+		Bool("inserted", inserted).
+		Bool("should_recover", shouldRecover).
+		Bool("has_history_dev", hasHistoryDev).
+		Msg("[MSG_TRACE] E2EE undecryptable handled")
 
 	if inserted {
 		m.schedulePersistCacheSnapshot()
@@ -706,6 +695,7 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	}
 	rawThreadID, err := strconv.ParseInt(evt.Info.Chat.User, 10, 64)
 	if err != nil || rawThreadID <= 0 {
+		m.logger.Warn().Stringer("chat", evt.Info.Chat).Str("msg_id", evt.Info.ID).Msg("[MSG_TRACE] E2EE skipped: invalid chat")
 		return
 	}
 	m.mu.RLock()
@@ -714,6 +704,18 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	senderID, _ := strconv.ParseInt(evt.Info.Sender.User, 10, 64)
 
 	if ca, ok := evt.Message.(*waConsumerApplication.ConsumerApplication); ok {
+		if appData := ca.GetPayload().GetApplicationData(); appData != nil && appData.GetRevoke() != nil {
+			targetID := appData.GetRevoke().GetKey().GetID()
+			if targetID != "" {
+				m.mu.Lock()
+				changed := m.markMessageUnsentLocked(threadID, targetID, true)
+				m.mu.Unlock()
+				if changed {
+					m.schedulePersistCacheSnapshot()
+				}
+			}
+			return
+		}
 		if content := ca.GetPayload().GetContent(); content != nil {
 			if reaction := content.GetReactionMessage(); reaction != nil {
 				targetID := reaction.GetKey().GetID()
@@ -763,6 +765,15 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 
 	wa := m.extractWAContent(context.Background(), cli, e2ee, evt, nil, msgID)
 	if wa.isEmpty() {
+		m.logger.Warn().
+			Int64("raw_tid", rawThreadID).
+			Int64("tid", threadID).
+			Str("msg_id", msgID).
+			Int64("sender_id", senderID).
+			Type("msg_type", evt.Message).
+			Bool("is_from_me", evt.Info.IsFromMe).
+			Int64("ts_ms", ts).
+			Msg("[MSG_TRACE] E2EE dropped empty content")
 		return
 	}
 
@@ -803,6 +814,18 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	m.upsertThreadLocked(threadID, "", snippet, ts, 0, false, tt, m.contactAvatars[threadID], false)
 	m.upsertMessageLocked(msg, true)
 	m.mu.Unlock()
+	m.logger.Info().
+		Int64("raw_tid", rawThreadID).
+		Int64("tid", threadID).
+		Str("msg_id", msgID).
+		Int64("sender_id", senderID).
+		Str("kind", msg.Kind).
+		Int64("ts_ms", ts).
+		Int("text_len", len(msg.Text)).
+		Bool("has_img", msg.ImagePath != "").
+		Bool("has_file", msg.FilePath != "").
+		Bool("has_link", msg.LinkURL != "").
+		Msg("[MSG_TRACE] E2EE ingested")
 	m.schedulePersistCacheSnapshot()
 }
 
@@ -1327,6 +1350,25 @@ func appendCallDuration(text string, durationMs int64) string {
 	return trimmed + " (" + dur + ")"
 }
 
+func replaceCallDuration(text string, durationMs int64) string {
+	dur := formatCallDuration(durationMs)
+	if dur == "" {
+		return text
+	}
+	trimmed := strings.TrimSpace(text)
+	if hasCallDuration(trimmed) {
+		if open := strings.LastIndex(trimmed, " ("); open > 0 && strings.HasSuffix(trimmed, ")") {
+			trimmed = strings.TrimSpace(trimmed[:open])
+		} else if open := strings.LastIndex(trimmed, "("); open >= 0 && strings.HasSuffix(trimmed, ")") {
+			trimmed = strings.TrimSpace(trimmed[:open])
+		}
+	}
+	if trimmed == "" {
+		return "(" + dur + ")"
+	}
+	return trimmed + " (" + dur + ")"
+}
+
 func (m *Manager) callThreadKeysLocked(threadID int64) []int64 {
 	if threadID <= 0 {
 		return nil
@@ -1384,14 +1426,14 @@ func (m *Manager) recordCompletedCallLocked(active *activeCallState) {
 		}
 		for i := len(list) - 1; i >= start; i-- {
 			msg := list[i]
-			if msg == nil || msg.Kind != "call" || msg.CallMissed || hasCallDuration(msg.Text) {
+			if msg == nil || msg.Kind != "call" || msg.CallMissed {
 				continue
 			}
 			diffMs := now.UnixMilli() - msg.TimestampMs
 			if diffMs < -60000 || diffMs > 60000 {
 				continue
 			}
-			updated := appendCallDuration(msg.Text, durMs)
+			updated := replaceCallDuration(msg.Text, durMs)
 			if updated != msg.Text {
 				msg.Text = updated
 				m.refreshThreadSnippetFromMsgLocked(msg, true)
@@ -1404,7 +1446,7 @@ func (m *Manager) recordCompletedCallLocked(active *activeCallState) {
 }
 
 func (m *Manager) enrichCallMessageDurationLocked(msg *Message) {
-	if msg == nil || msg.Kind != "call" || msg.CallMissed || hasCallDuration(msg.Text) || len(m.recentCallDurations) == 0 {
+	if msg == nil || msg.Kind != "call" || msg.CallMissed || len(m.recentCallDurations) == 0 {
 		return
 	}
 	rec, ok := m.recentCallDurations[msg.ThreadID]
@@ -1421,7 +1463,7 @@ func (m *Manager) enrichCallMessageDurationLocked(msg *Message) {
 			return
 		}
 	}
-	msg.Text = appendCallDuration(msg.Text, rec.durationMs)
+	msg.Text = replaceCallDuration(msg.Text, rec.durationMs)
 }
 
 func decodeArmadilloCall(ext *waArmadilloXMA.ExtendedContentMessage) (kind, callType string, missed bool, summary string) {

@@ -10,6 +10,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QTextCodec>
+#include <QTimer>
 #include <QtDeclarative>
 #include <cstdio>
 
@@ -107,6 +108,7 @@ Q_DECL_EXPORT int main(int argc, char **argv)
     QmlDocument::defaultDeclarativeEngine()->rootContext()->setContextProperty("backend", &backend);
     QmlDocument::defaultDeclarativeEngine()->rootContext()->setContextProperty("memoryPatch", &memoryPatch);
     qmlRegisterType<GifAnimator>("Messenger", 1, 0, "GifAnimator");
+    qmlRegisterType<QTimer>("Messenger", 1, 0, "QTimer");
 
     QmlDocument *document = QmlDocument::create("asset:///main.qml").parent(&app);
     if (!loaded(document, "main.qml")) {

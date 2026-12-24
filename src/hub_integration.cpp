@@ -462,6 +462,9 @@ bool HubIntegration::submitInboxItem(const QString &threadId, const ThreadItemSt
     if (rc == UDS_SUCCESS) {
         return true;
     }
+    if (!allowAdd) {
+        return false;
+    }
 
     qWarning() << "[Hub] submitInboxItem failed rc=" << rc << "tid=" << threadId << "- reconnecting";
     dropConnection();
@@ -628,16 +631,13 @@ void HubIntegration::removeThreadItem(const QString &threadId)
     if (threadId.isEmpty()) {
         return;
     }
+    const bool tracked = (threadId == QLatin1String("call_open")) || m_items.contains(threadId) || ensureState(threadId);
+    if (!tracked) {
+        return;
+    }
     if (init()) {
         const QByteArray idUtf8 = threadId.toUtf8();
-        int rc = uds_item_removed(m_udsHandle, ACCOUNT_ID, const_cast<char *>(idUtf8.constData()));
-        if (rc != UDS_SUCCESS) {
-            dropConnection();
-            m_initAttempted = false;
-            if (initInternal(false)) {
-                uds_item_removed(m_udsHandle, ACCOUNT_ID, const_cast<char *>(idUtf8.constData()));
-            }
-        }
+        uds_item_removed(m_udsHandle, ACCOUNT_ID, const_cast<char *>(idUtf8.constData()));
     }
     forgetState(threadId);
     if (!anyUnread()) {

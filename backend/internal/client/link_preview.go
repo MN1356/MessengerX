@@ -251,6 +251,9 @@ func (m *Manager) applyLinkPreview(targets []linkPreviewTarget, data *linkPrevie
 			if existing.ID != t.msgID {
 				continue
 			}
+			if existing.Kind == "unsent" {
+				break
+			}
 			changed := false
 			if existing.LinkTitle == "" && data.Title != "" {
 				existing.LinkTitle = data.Title
@@ -398,7 +401,7 @@ func (m *Manager) enrichThreadLinkPreviews(threadID int64) {
 	list := m.messages[threadID]
 	for i := len(list) - 1; i >= 0 && len(pending) < linkPreviewBatchLimit; i-- {
 		msg := list[i]
-		if msg == nil || msg.LinkURL == "" {
+		if msg == nil || msg.Kind == "unsent" || msg.LinkURL == "" {
 			continue
 		}
 		if msg.LinkTitle == "" || msg.LinkDesc == "" || msg.LinkImagePath == "" {

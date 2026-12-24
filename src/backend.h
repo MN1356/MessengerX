@@ -10,6 +10,7 @@
 #include <bb/cascades/DataModel>
 #include <bb/cascades/Image>
 #include <bb/platform/NotificationResult>
+#include <bb/system/SystemUiResult>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QObject>
@@ -26,6 +27,7 @@ namespace system {
 class CardDoneMessage;
 class InvokeManager;
 class InvokeRequest;
+class SystemListDialog;
 class SystemUiButton;
 }
 }
@@ -94,9 +96,11 @@ class Backend : public QObject
     Q_PROPERTY(bool callMuted READ callMuted NOTIFY callChanged)
     Q_PROPERTY(bool callCameraEnabled READ callCameraEnabled NOTIFY callChanged)
     Q_PROPERTY(bool callSpeaker READ callSpeaker NOTIFY callChanged)
+    Q_PROPERTY(QString callAudioRoute READ callAudioRoute NOTIFY callChanged)
     Q_PROPERTY(bool callProximityNear READ callProximityNear NOTIFY callChanged)
     Q_PROPERTY(QString callDurationText READ callDurationText NOTIFY callChanged)
     Q_PROPERTY(bool callMinimized READ callMinimized WRITE setCallMinimized NOTIFY callChanged)
+    Q_PROPERTY(bool callSheetOpen READ callSheetOpen NOTIFY callChanged)
     Q_PROPERTY(bb::cascades::Image remoteVideoImage READ remoteVideoImage NOTIFY remoteVideoChanged)
     Q_PROPERTY(bool hasRemoteVideo READ hasRemoteVideo NOTIFY remoteVideoChanged)
     Q_PROPERTY(bb::cascades::Image localVideoImage READ localVideoImage NOTIFY localVideoChanged)
@@ -277,9 +281,11 @@ public:
     bool callMuted() const;
     bool callCameraEnabled() const;
     bool callSpeaker() const;
+    QString callAudioRoute() const;
     bool callProximityNear() const;
     QString callDurationText() const;
     bool callMinimized() const;
+    bool callSheetOpen() const { return m_callSheetOpen; }
     bb::cascades::Image remoteVideoImage() const;
     bool hasRemoteVideo() const;
     bb::cascades::Image localVideoImage() const;
@@ -467,6 +473,7 @@ public:
     Q_INVOKABLE void toggleCamera();
     Q_INVOKABLE void upgradeToVideoCall();
     Q_INVOKABLE void toggleSpeaker();
+    Q_INVOKABLE void setCallAudioRoute(const QString &route);
     Q_INVOKABLE void switchCallCamera();
     Q_INVOKABLE void setCallMinimized(bool minimized);
     Q_INVOKABLE void setCallSheetOpen(bool open);
@@ -486,6 +493,7 @@ public:
     Q_INVOKABLE void toggleCompactMode();
     Q_INVOKABLE void setLanguage(const QString &lang);
     Q_INVOKABLE void openUrl(const QString &url);
+    Q_INVOKABLE void openUrlIn(const QString &url);
     Q_INVOKABLE void openFile(const QString &path, const QString &fileName, const QString &mimeType);
     Q_INVOKABLE void saveImage(const QString &path);
     Q_INVOKABLE void copyText(const QString &text);
@@ -611,6 +619,9 @@ private Q_SLOTS:
     void onDaemonError(QProcess::ProcessError err);
     void onDaemonFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void onHeadlessInvokeFinished();
+    void onOpenUrlQueryFinished();
+    void onOpenUrlDialogFinished(bb::system::SystemUiResult::Type result);
+    void onAudioRouteDialogFinished(bb::system::SystemUiResult::Type result);
     void onAppFullscreen();
     void onAppBackgrounded();
     void onAppAsleep();
@@ -698,6 +709,8 @@ private:
     CallVideoPlayer *m_callVideo;
     HubIntegration *m_hub;
     bb::system::InvokeManager *m_invoke;
+    QUrl m_pendingOpenUrl;
+    QStringList m_pendingOpenTargets;
     bb::platform::NotificationDialog *m_callNotifDialog;
     bb::system::SystemUiButton *m_callNotifAcceptBtn;
     bb::system::SystemUiButton *m_callNotifDeclineBtn;
@@ -714,6 +727,10 @@ private:
     bool m_callMuted;
     bool m_callCameraEnabled;
     bool m_callSpeaker;
+    int m_callAudioRoute;
+    QString m_lastCallAudioRoute;
+    bb::system::SystemListDialog *m_audioRouteDialog;
+    QStringList m_audioRouteChoices;
     bool m_callProximityNear;
     bool m_callSheetOpen;
     BpsProximityMonitor *m_callProximity;
@@ -841,6 +858,7 @@ private:
     int m_healthMissCount;
     bool m_healthInFlight;
     bool m_pendingCallAccept;
+    bool m_pendingCallVideo;
     bool m_eventsPrimed;
     bool m_updateChecking;
     bool m_updateAvailable;

@@ -69,6 +69,7 @@ TabbedPane {
     onCreationCompleted: {
         backend.toast.connect(rootPage.showToast);
         backend.callChanged.connect(rootPage.syncCallSheet);
+        rootPage.syncCallSheet();
         backend.appLockChanged.connect(rootPage.syncAppLockSheet);
         backend.loginSucceeded.connect(rootPage.onLoginSucceeded);
         backend.openThreadRequested.connect(rootPage.openThreadFromNotification);
@@ -458,49 +459,6 @@ TabbedPane {
             background: Color.create(backend.pageBg)
             layout: StackLayout {
                 orientation: LayoutOrientation.TopToBottom
-            }
-
-            Container {
-                visible: backend.callActive && !rootPage.callSheetOpen
-                horizontalAlignment: HorizontalAlignment.Fill
-                background: Color.create("#16A34A")
-                leftPadding: ui.du(2.0)
-                rightPadding: ui.du(2.0)
-                topPadding: ui.du(1.1)
-                bottomPadding: ui.du(1.1)
-                layout: StackLayout {
-                    orientation: LayoutOrientation.LeftToRight
-                }
-                gestureHandlers: [
-                    TapHandler {
-                        onTapped: {
-                            if (backend.callMinimized) {
-                                backend.setCallMinimized(false);
-                            }
-                            rootPage.syncCallSheet();
-                        }
-                    }
-                ]
-                ImageView {
-                    imageSource: "asset:///icons/ic_call.png"
-                    filterColor: Color.White
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(3.2)
-                    preferredHeight: ui.du(3.2)
-                    rightMargin: ui.du(1.2)
-                    verticalAlignment: VerticalAlignment.Center
-                }
-                Label {
-                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
-                    verticalAlignment: VerticalAlignment.Center
-                    text: (backend.callCallerName && backend.callCallerName.length > 0 ? backend.callCallerName : "Call") + " \u2014 " + (backend.callState === "ringing" ? "Incoming call" : "Tap to return")
-                    textStyle {
-                        fontSize: FontSize.Small
-                        fontWeight: FontWeight.Bold
-                        color: Color.White
-                    }
-                }
             }
 
             Container {

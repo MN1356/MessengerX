@@ -111,7 +111,11 @@ Sheet {
                     }
                 ]
                 onViewableAreaChanging: {
-                    imageViewerSheet.zoomScale = xScale;
+                    if (typeof xScale !== "undefined") {
+                        imageViewerSheet.zoomScale = xScale;
+                    } else if (typeof scale !== "undefined") {
+                        imageViewerSheet.zoomScale = scale;
+                    }
                 }
                 onTouch: {
                     if (event.isDown()) {

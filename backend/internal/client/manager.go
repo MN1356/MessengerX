@@ -215,10 +215,11 @@ type TypingEvent struct {
 
 // Event represents an incremental update delivered via long-poll.
 type Event struct {
-	Seq      uint64       `json:"seq"`
-	Type     string       `json:"type"`
-	ThreadID int64        `json:"thread_id,omitempty"`
-	Thread   *Thread      `json:"thread,omitempty"`
+	Seq          uint64               `json:"seq"`
+	Type         string               `json:"type"`
+	ThreadID     int64                `json:"thread_id,omitempty"`
+	FromThreadID int64                `json:"from_thread_id,omitempty"`
+	Thread       *Thread              `json:"thread,omitempty"`
 	Message  *Message     `json:"message,omitempty"`
 	Typing   *TypingEvent `json:"typing,omitempty"`
 	Status   *Status              `json:"status,omitempty"`
@@ -582,7 +583,7 @@ func (m *Manager) schedulePersistCacheSnapshot() {
 	if m.persistTimer != nil {
 		m.persistTimer.Stop()
 	}
-	m.persistTimer = time.AfterFunc(2*time.Second, m.persistCacheSnapshot)
+	m.persistTimer = time.AfterFunc(6*time.Second, m.persistCacheSnapshot)
 }
 
 func (m *Manager) persistCacheSnapshot() {
@@ -2933,6 +2934,19 @@ func (m *Manager) eventsSince(sinceSeq uint64) ([]Event, uint64, bool) {
 func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *table.LSTable:
+		hasChanges := len(evt.LSInsertMessage) > 0 ||
+			len(evt.LSUpsertMessage) > 0 ||
+			len(evt.LSDeleteThenInsertThread) > 0 ||
+			len(evt.LSUpdateThreadSnippet) > 0 ||
+			len(evt.LSUpsertReaction) > 0 ||
+			len(evt.LSDeleteReaction) > 0 ||
+			len(evt.LSEditMessage) > 0 ||
+			len(evt.LSSetPinnedMessage) > 0 ||
+			len(evt.LSClearPinnedMessages) > 0 ||
+			len(evt.LSDeleteMessage) > 0 ||
+			len(evt.LSDeleteThread) > 0 ||
+			len(evt.LSMarkThreadRead) > 0 ||
+			len(evt.LSMarkThreadReadV2) > 0
 		m.mu.Lock()
 		cli := m.cli
 		m.ingestTableLocked(evt, false)
@@ -2940,7 +2954,9 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 		if cli != nil {
 			cli.PostHandlePublishResponse(evt)
 		}
-		m.schedulePersistCacheSnapshot()
+		if hasChanges {
+			m.schedulePersistCacheSnapshot()
+		}
 	case *messagix.ConnectedEvent:
 		m.mu.Lock()
 		m.connected = true
@@ -3206,7 +3222,7 @@ func (m *Manager) ingestTaskTable(tbl *table.LSTable) {
 }
 
 var (
-	backfillInitialDelay = 4 * time.Second
+	backfillInitialDelay = 10 * time.Second
 	backfillStepDelay    = 1500 * time.Millisecond
 )
 
@@ -3549,6 +3565,11 @@ func (m *Manager) migrateThreadKeyLocked(fbKey, waKey int64) {
 		delete(m.messages, fbKey)
 	}
 	delete(m.msgSeen, fbKey)
+	m.pushEventLocked(Event{Type: "thread_migrated", ThreadID: waKey, FromThreadID: fbKey})
+	if th, ok := m.threads[waKey]; ok && th != nil {
+		cp := *th
+		m.pushEventLocked(Event{Type: "thread_update", ThreadID: waKey, Thread: &cp})
+	}
 }
 
 func uniqueNonEmpty(vals ...string) []string {
@@ -4319,14 +4340,46 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 		m.signalHistoryWaitersLocked(key)
 	}
 
+	if !isInitial && (len(tbl.LSInsertMessage) > 0 || len(tbl.LSUpsertMessage) > 0 || len(tbl.LSDeleteThenInsertThread) > 0 || len(tbl.LSUpdateThreadSnippet) > 0) {
+		m.logger.Info().
+			Int("ls_insert", len(tbl.LSInsertMessage)).
+			Int("ls_upsert", len(tbl.LSUpsertMessage)).
+			Int("ls_ranges", len(tbl.LSInsertNewMessageRange)).
+			Int("ls_threads", len(tbl.LSDeleteThenInsertThread)).
+			Int("ls_snippets", len(tbl.LSUpdateThreadSnippet)).
+			Msg("[MSG_TRACE] LS table")
+	}
 	upserts, inserts := tbl.WrapMessages()
+	wrappedUpsertIDs := make(map[string]struct{}, len(tbl.LSUpsertMessage))
 	for _, um := range upserts {
 		for _, wm := range um.Messages {
+			if wm != nil && wm.MessageId != "" {
+				wrappedUpsertIDs[wm.MessageId] = struct{}{}
+			}
 			m.ingestWrappedMessageLocked(wm, isInitial)
 		}
 	}
 	for _, wm := range inserts {
+		if wm != nil && wm.MessageId != "" {
+			wrappedUpsertIDs[wm.MessageId] = struct{}{}
+		}
 		m.ingestWrappedMessageLocked(wm, isInitial)
+	}
+	for _, raw := range tbl.LSUpsertMessage {
+		if raw == nil || raw.MessageId == "" {
+			continue
+		}
+		if _, done := wrappedUpsertIDs[raw.MessageId]; done {
+			continue
+		}
+		wrappedUpsertIDs[raw.MessageId] = struct{}{}
+		if !isInitial {
+			m.logger.Warn().
+				Int64("raw_tid", raw.ThreadKey).
+				Str("msg_id", raw.MessageId).
+				Msg("[MSG_TRACE] LS orphan upsert")
+		}
+		m.ingestWrappedMessageLocked(&table.WrappedMessage{LSInsertMessage: raw.ToInsert(), IsUpsert: true}, isInitial)
 	}
 	for _, cta := range tbl.LSApplyAdminMessageCTAV2 {
 		m.applyAdminPollCTALocked(cta, isInitial)
@@ -4758,6 +4811,9 @@ func extractMetaAIRichText(xmaDataclass string) string {
 
 func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial bool) {
 	if wm == nil || wm.LSInsertMessage == nil || wm.ThreadKey <= 0 || wm.MessageId == "" {
+		if !isInitial {
+			m.logger.Warn().Bool("nil_wm", wm == nil).Msg("[MSG_TRACE] LS skipped: invalid message")
+		}
 		return
 	}
 	threadID := m.mapThreadKeyLocked(wm.ThreadKey)
@@ -5027,7 +5083,19 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 	}
 
 	if wm.IsUnsent {
-		text = "[unsent]"
+		text = "Message unsent"
+		kind = "unsent"
+		callType = ""
+		callMissed = false
+		fileName = ""
+		fileSize = 0
+		fileMime = ""
+		cachedFile = ""
+		cachedImg = ""
+		xmaURL = ""
+		xmaTitle = ""
+		xmaDesc = ""
+		cachedXMA = ""
 	} else if text == "" {
 		switch {
 		case kind == "call":
@@ -5115,6 +5183,20 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 		IsSelf:          wm.SenderId == m.userID,
 	}
 	m.upsertMessageLocked(msg, !isInitial)
+	if !isInitial {
+		m.logger.Info().
+			Int64("raw_tid", wm.ThreadKey).
+			Int64("tid", threadID).
+			Str("msg_id", wm.MessageId).
+			Int64("sender_id", wm.SenderId).
+			Str("kind", msg.Kind).
+			Int64("ts_ms", wm.TimestampMs).
+			Int("text_len", len(msg.Text)).
+			Int("blobs", len(wm.BlobAttachments)).
+			Int("atts", len(wm.Attachments)).
+			Int("xmas", len(wm.XMAAttachments)).
+			Msg("[MSG_TRACE] LS ingested")
+	}
 	m.signalHistoryWaitersLocked(threadID)
 	if needPollFetch {
 		go m.fetchPollDetails(wm.ThreadKey, threadID, wm.PollID)
@@ -5363,6 +5445,65 @@ func (m *Manager) refreshThreadSnippetFromMsgLocked(msg *Message, publish bool) 
 	}
 }
 
+func clearMessageForUnsent(msg *Message) {
+	if msg == nil {
+		return
+	}
+	msg.Text = "Message unsent"
+	msg.Kind = "unsent"
+	msg.CallType = ""
+	msg.CallMissed = false
+	msg.FileName = ""
+	msg.FileSize = 0
+	msg.FileMime = ""
+	msg.FilePath = ""
+	msg.ImagePath = ""
+	msg.LinkURL = ""
+	msg.LinkTitle = ""
+	msg.LinkDesc = ""
+	msg.LinkImagePath = ""
+	msg.ReplyToID = ""
+	msg.ReplyToSender = ""
+	msg.ReplyToText = ""
+	msg.Reactions = nil
+}
+
+func (m *Manager) markMessageUnsentLocked(threadID int64, messageID string, publish bool) bool {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return false
+	}
+	apply := func(tid int64, msgs []*Message) bool {
+		for _, msg := range msgs {
+			if msg == nil || msg.ID != messageID {
+				continue
+			}
+			clearMessageForUnsent(msg)
+			m.refreshThreadSnippetFromMsgLocked(msg, publish)
+			if publish {
+				cp := cloneMessage(msg)
+				m.pushEventLocked(Event{Type: "message", ThreadID: tid, Message: &cp})
+			}
+			return true
+		}
+		return false
+	}
+	if threadID > 0 {
+		if apply(threadID, m.messages[threadID]) {
+			return true
+		}
+	}
+	for tid, msgs := range m.messages {
+		if tid == threadID {
+			continue
+		}
+		if apply(tid, msgs) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) applyMessageEditLocked(threadID int64, messageID, newText string, publish bool) bool {
 	if messageID == "" || newText == "" {
 		return false
@@ -5453,6 +5594,20 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 		for _, existing := range m.messages[msg.ThreadID] {
 			if existing.ID != msg.ID {
 				continue
+			}
+			if msg.Kind == "unsent" {
+				if existing.Kind != "unsent" || existing.LinkURL != "" || existing.LinkTitle != "" || existing.ImagePath != "" || existing.FilePath != "" {
+					clearMessageForUnsent(existing)
+					m.refreshThreadSnippetFromMsgLocked(existing, publish)
+					if publish {
+						cp := cloneMessage(existing)
+						m.pushEventLocked(Event{Type: "message", ThreadID: msg.ThreadID, Message: &cp})
+					}
+				}
+				return
+			}
+			if existing.Kind == "unsent" {
+				return
 			}
 			changed := false
 			if existing.Kind == "call" && !existing.CallMissed && !hasCallDuration(existing.Text) && hasCallDuration(msg.Text) {
@@ -5581,6 +5736,17 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 					m.pushEventLocked(Event{Type: "message", ThreadID: msg.ThreadID, Message: &cp})
 				}
 			}
+			if publish {
+				m.logger.Info().
+					Int64("tid", msg.ThreadID).
+					Str("msg_id", msg.ID).
+					Str("existing_kind", existing.Kind).
+					Str("new_kind", msg.Kind).
+					Bool("changed", changed).
+					Int("existing_text_len", len(existing.Text)).
+					Int("new_text_len", len(msg.Text)).
+					Msg("[MSG_TRACE] upsert dup")
+			}
 			break
 		}
 		return
@@ -5600,6 +5766,13 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 			delete(seen, d.ID)
 		}
 		list = list[len(list)-maxMessagesPerChat:]
+		if publish {
+			m.logger.Info().
+				Int64("tid", msg.ThreadID).
+				Int("evicted", len(dropped)).
+				Int("kept", len(list)).
+				Msg("[MSG_TRACE] upsert evicted")
+		}
 	}
 	m.messages[msg.ThreadID] = list
 
@@ -5617,6 +5790,14 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 	if publish {
 		cp := cloneMessage(msg)
 		m.pushEventLocked(Event{Type: "message", ThreadID: msg.ThreadID, Message: &cp})
+		m.logger.Info().
+			Int64("tid", msg.ThreadID).
+			Str("msg_id", msg.ID).
+			Str("kind", msg.Kind).
+			Int64("ts_ms", msg.TimestampMs).
+			Int("list_len", len(list)).
+			Uint64("seq", m.seq).
+			Msg("[MSG_TRACE] upsert new")
 		if msg.LinkURL != "" && (msg.LinkTitle == "" || msg.LinkDesc == "" || msg.LinkImagePath == "") {
 			go m.scheduleLinkPreview(msg.ThreadID, msg.ID, msg.LinkURL)
 		}

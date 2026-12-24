@@ -252,7 +252,7 @@ func (m *Manager) RotateImage90(rawPath string) (string, error) {
 	dir := m.mediaDir()
 	_ = os.MkdirAll(dir, 0o700)
 	ext := ".jpg"
-	if strings.EqualFold(format, "png") {
+	if strings.EqualFold(format, "png") || imageHasAlpha(src) {
 		ext = ".png"
 	}
 	outPath := filepath.Join(dir, fmt.Sprintf("rot_%s_%d%s", gifPathKey(clean), time.Now().UnixMilli(), ext))

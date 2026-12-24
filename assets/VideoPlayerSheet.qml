@@ -179,7 +179,7 @@ Sheet {
                     }
 
                     Label {
-                        text: "Speed"
+                        text: backend.i18n.videoSpeed
                         bottomMargin: ui.du(0.6)
                         textStyle {
                             fontSize: FontSize.XSmall
@@ -280,7 +280,7 @@ Sheet {
                     }
 
                     Label {
-                        text: "Aspect Ratio"
+                        text: backend.i18n.videoAspectRatio
                         bottomMargin: ui.du(0.6)
                         textStyle {
                             fontSize: FontSize.XSmall
@@ -304,7 +304,7 @@ Sheet {
                                 TapHandler { onTapped: { videoPlayerSheet.applyScaleMode(0); } }
                             ]
                             Label {
-                                text: "Fit"
+                                text: backend.i18n.videoFit
                                 horizontalAlignment: HorizontalAlignment.Center
                                 verticalAlignment: VerticalAlignment.Center
                                 textStyle { fontSize: FontSize.XSmall; color: Color.White }
@@ -321,7 +321,7 @@ Sheet {
                                 TapHandler { onTapped: { videoPlayerSheet.applyScaleMode(1); } }
                             ]
                             Label {
-                                text: "Fill"
+                                text: backend.i18n.videoFill
                                 horizontalAlignment: HorizontalAlignment.Center
                                 verticalAlignment: VerticalAlignment.Center
                                 textStyle { fontSize: FontSize.XSmall; color: Color.White }
@@ -337,7 +337,7 @@ Sheet {
                                 TapHandler { onTapped: { videoPlayerSheet.applyScaleMode(2); } }
                             ]
                             Label {
-                                text: "Stretch"
+                                text: backend.i18n.videoStretch
                                 horizontalAlignment: HorizontalAlignment.Center
                                 verticalAlignment: VerticalAlignment.Center
                                 textStyle { fontSize: FontSize.XSmall; color: Color.White }

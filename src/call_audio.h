@@ -5,6 +5,7 @@
 #include <QMutex>
 #include <QQueue>
 #include <QString>
+#include <QStringList>
 #include <QThread>
 
 class CallAudioPlayer : public QThread
@@ -19,8 +20,20 @@ public:
     void stopPlayback();
     bool isCallAudioRunning() const;
 
+    enum AudioRoute {
+        RouteAuto = 0,
+        RouteHandset = 1,
+        RouteSpeaker = 2,
+        RouteHeadset = 3,
+        RouteBluetooth = 4
+    };
+
     void setMuted(bool muted);
     void setSpeaker(bool speaker);
+    void setAudioRoute(int route);
+
+    static QStringList availableRoutes();
+    static QString effectiveRouteName(int requestedRoute);
 
 protected:
     void run();
@@ -57,7 +70,7 @@ private:
     volatile bool m_rxEof;
     volatile bool m_stop;
     volatile bool m_muted;
-    volatile bool m_speaker;
+    volatile int m_audioRoute;
     volatile bool m_reopenRequested;
     volatile int m_mode;
 };
