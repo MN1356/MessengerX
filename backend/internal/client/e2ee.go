@@ -1243,6 +1243,22 @@ func (m *Manager) extractWAContent(
 			if res.linkURL == "" && res.text != "" {
 				res.linkURL = extractFirstHTTPURL(res.text)
 			}
+			if res.linkURL == "" && (res.linkTitle != "" || ext.GetTargetID() != "") {
+				var firstAction, firstNative string
+				if ctas := ext.GetCtas(); len(ctas) > 0 {
+					firstAction = ctas[0].GetActionURL()
+					firstNative = ctas[0].GetNativeURL()
+				}
+				m.logger.Info().
+					Str("msg_id", msgID).
+					Str("target_type", ext.GetTargetType().String()).
+					Str("target_id", ext.GetTargetID()).
+					Str("title", res.linkTitle).
+					Int("cta_count", len(ext.GetCtas())).
+					Str("cta_action", firstAction).
+					Str("cta_native", firstNative).
+					Msg("E2EE XMA share preview missing HTTP link URL")
+			}
 			for _, rawPreview := range ext.GetPreviews() {
 				imgT, err := armadilloutil.Unmarshal(&waMediaTransport.ImageTransport{}, rawPreview, 2)
 				if err != nil {
@@ -1363,12 +1379,50 @@ func unwrapFBRedirectURL(raw string) string {
 	if err != nil {
 		return raw
 	}
-	if strings.HasSuffix(strings.ToLower(parsed.Hostname()), "facebook.com") && parsed.Path == "/l.php" {
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	if strings.HasSuffix(host, "facebook.com") && parsed.Path == "/l.php" {
 		if target := parsed.Query().Get("u"); target != "" {
 			return target
 		}
 	}
+	if scheme == "fb" || scheme == "fb-messenger" {
+		q := parsed.Query()
+		for _, key := range []string{"href", "u", "url"} {
+			if target := strings.TrimSpace(q.Get(key)); target != "" && isValidHTTPURL(target) {
+				return target
+			}
+		}
+		if id := strings.Trim(parsed.Path, "/"); isNumericID(id) {
+			switch host {
+			case "video", "watch":
+				return "https://www.facebook.com/watch/?v=" + id
+			case "reel", "reels":
+				return "https://www.facebook.com/reel/" + id
+			case "event":
+				return "https://www.facebook.com/events/" + id
+			case "group":
+				return "https://www.facebook.com/groups/" + id
+			case "profile", "page":
+				return "https://www.facebook.com/profile.php?id=" + id
+			case "photo":
+				return "https://www.facebook.com/photo/?fbid=" + id
+			}
+		}
+	}
 	return raw
+}
+
+func isNumericID(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidHTTPURL(raw string) bool {
@@ -1681,6 +1735,20 @@ func extractExtURL(ext *waArmadilloXMA.ExtendedContentMessage) string {
 			return u
 		}
 	}
+	if tid := strings.TrimSpace(ext.GetTargetID()); isNumericID(tid) {
+		switch ext.GetTargetType() {
+		case waArmadilloXMA.ExtendedContentMessage_FB_FEED_VIDEO_SHARE:
+			return "https://www.facebook.com/watch/?v=" + tid
+		case waArmadilloXMA.ExtendedContentMessage_FB_SHORT:
+			return "https://www.facebook.com/reel/" + tid
+		case waArmadilloXMA.ExtendedContentMessage_FB_EVENT:
+			return "https://www.facebook.com/events/" + tid
+		case waArmadilloXMA.ExtendedContentMessage_FB_FEED_SHARE,
+			waArmadilloXMA.ExtendedContentMessage_FB_GROUP_POST,
+			waArmadilloXMA.ExtendedContentMessage_FB_FEED_POST_PRIVATE_REPLY:
+			return "https://www.facebook.com/" + tid
+		}
+	}
 	return ""
 }
 
@@ -1689,14 +1757,36 @@ func extractWrappedXMAURL(xma *table.WrappedXMA) string {
 		return ""
 	}
 	var ctaAction, ctaNative, ctaBlob string
+	var ctaTargetID int64
 	if xma.CTA != nil {
 		ctaAction = xma.CTA.ActionUrl
 		ctaNative = xma.CTA.NativeUrl
 		ctaBlob = xma.CTA.ActionContentBlob
+		ctaTargetID = xma.CTA.TargetId
 	}
-	for _, candidate := range []string{xma.ActionUrl, ctaAction, ctaNative, ctaBlob, xma.XmaDataclass, xma.HeaderSubtitleText, xma.SubtitleText} {
+	for _, candidate := range []string{xma.ActionUrl, ctaAction, ctaNative, ctaBlob, xma.XmaDataclass, xma.HeaderSubtitleText, xma.SubtitleText, xma.HeaderTitle} {
 		if u := extractURLFromBlob(candidate); u != "" {
 			return u
+		}
+	}
+	tid := xma.TargetId
+	if tid <= 0 {
+		tid = ctaTargetID
+	}
+	if tid > 0 {
+		idStr := strconv.FormatInt(tid, 10)
+		kind := strings.ToUpper(xma.LoggingGenericXMAContentType + " " + xma.XMATypeOne + " " + xma.XMATypeTwo)
+		switch {
+		case strings.Contains(kind, "VIDEO"):
+			return "https://www.facebook.com/watch/?v=" + idStr
+		case strings.Contains(kind, "REEL") || strings.Contains(kind, "SHORT"):
+			return "https://www.facebook.com/reel/" + idStr
+		case strings.Contains(kind, "EVENT"):
+			return "https://www.facebook.com/events/" + idStr
+		case strings.Contains(kind, "GROUP"):
+			return "https://www.facebook.com/groups/" + idStr
+		case strings.Contains(kind, "POST") || strings.Contains(kind, "SHARE") || strings.Contains(kind, "FEED"):
+			return "https://www.facebook.com/" + idStr
 		}
 	}
 	return ""

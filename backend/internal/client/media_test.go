@@ -3568,4 +3568,124 @@ func TestExtractFacebookShareLinkURLs(t *testing.T) {
 	if got := extractExtURL(ext); got != ref {
 		t.Fatalf("expected ContentRef URL %q, got %q", ref, got)
 	}
+
+	// Android fb://facewebmodal deep link with URL-encoded href.
+	if got := unwrapFBRedirectURL("fb://facewebmodal/f?href=https%3A%2F%2Fm.facebook.com%2Fshare%2Fp%2F123%2F"); got != "https://m.facebook.com/share/p/123/" {
+		t.Fatalf("expected unwrapped facewebmodal URL, got %q", got)
+	}
+
+	// Android fb://reel/<id> deep link.
+	if got := unwrapFBRedirectURL("fb://reel/987654321"); got != "https://www.facebook.com/reel/987654321" {
+		t.Fatalf("expected reel URL, got %q", got)
+	}
+
+	// E2EE Armadillo ExtendedContentMessage with TargetType + TargetID only.
+	reelID := "123456"
+	reelType := waArmadilloXMA.ExtendedContentMessage_FB_SHORT
+	extReel := &waArmadilloXMA.ExtendedContentMessage{
+		TargetType: &reelType,
+		TargetID:   &reelID,
+	}
+	if got := extractExtURL(extReel); got != "https://www.facebook.com/reel/123456" {
+		t.Fatalf("expected reel fallback URL, got %q", got)
+	}
+
+	// LightSpeed XMA with TargetId + LoggingGenericXMAContentType only.
+	xmaFeed := &table.WrappedXMA{
+		LSInsertXmaAttachment: &table.LSInsertXmaAttachment{
+			TitleText:                    "FB Android Post",
+			TargetId:                     555666,
+			LoggingGenericXMAContentType: "FB_FEED_SHARE",
+		},
+	}
+	if got := extractWrappedXMAURL(xmaFeed); got != "https://www.facebook.com/555666" {
+		t.Fatalf("expected feed fallback URL, got %q", got)
+	}
+}
+
+func TestOrphanLSUpsertMessagePreservesAttachments(t *testing.T) {
+	tbl := &table.LSTable{
+		LSUpsertMessage: []*table.LSUpsertMessage{
+			{
+				ThreadKey:   999888,
+				MessageId:   "mid.$comm_photo_1",
+				TimestampMs: 1700000000000,
+				SenderId:    42,
+			},
+		},
+		LSInsertBlobAttachment: []*table.LSInsertBlobAttachment{
+			{
+				ThreadKey:          999888,
+				MessageId:          "mid.$comm_photo_1",
+				AttachmentFbid:     "att_1",
+				PreviewUrl:         "https://scontent.example.com/photo.jpg",
+				PreviewUrlMimeType: "image/jpeg",
+			},
+		},
+	}
+	upserts, inserts := tbl.WrapMessages()
+	if len(upserts) != 0 {
+		t.Fatalf("expected no range-less upsert buckets, got %d", len(upserts))
+	}
+	if len(inserts) != 1 {
+		t.Fatalf("expected orphan LSUpsertMessage in inserts, got %d", len(inserts))
+	}
+	if len(inserts[0].BlobAttachments) != 1 {
+		t.Fatalf("expected orphan LSUpsertMessage to keep BlobAttachments, got %d", len(inserts[0].BlobAttachments))
+	}
+}
+
+func TestHistoryScrollDoesNotEvictOrSkipGap(t *testing.T) {
+	mgr := newTestManager(t)
+	tid := int64(9128669357257632)
+	mgr.mu.Lock()
+	mgr.threads[tid] = &Thread{ID: tid, ThreadType: 18, Name: "Community"}
+	mgr.ranges[tid] = &msgRange{MinTimestampMs: 1000, MinMessageID: "m-1", HasMoreBefore: true}
+	for i := 1; i <= maxMessagesPerChat; i++ {
+		mgr.upsertMessageLocked(&Message{
+			ID:          fmt.Sprintf("m-%d", i),
+			ThreadID:    tid,
+			TimestampMs: int64(i * 1000),
+			Text:        "msg",
+		}, false)
+	}
+	// Evicting via a newer realtime message must advance range.MinTimestampMs to the oldest kept message.
+	mgr.upsertMessageLocked(&Message{
+		ID:          "m-501",
+		ThreadID:    tid,
+		TimestampMs: 501000,
+		Text:        "new",
+	}, false)
+	if len(mgr.messages[tid]) != maxMessagesPerChat {
+		mgr.mu.Unlock()
+		t.Fatalf("expected %d kept messages, got %d", maxMessagesPerChat, len(mgr.messages[tid]))
+	}
+	if mgr.ranges[tid].MinTimestampMs != 2000 || mgr.ranges[tid].MinMessageID != "m-2" || !mgr.ranges[tid].HasMoreBefore {
+		got := *mgr.ranges[tid]
+		mgr.mu.Unlock()
+		t.Fatalf("expected range cursor aligned to m-2@2000 with HasMoreBefore=true, got %+v", got)
+	}
+	// Raising historyCap allows older fetched messages to be kept instead of immediately evicted.
+	mgr.historyCap[tid] = maxMessagesPerChat + 50
+	mgr.upsertMessageLocked(&Message{
+		ID:          "m-0",
+		ThreadID:    tid,
+		TimestampMs: 500,
+		Text:        "older fetched",
+	}, false)
+	if len(mgr.messages[tid]) != maxMessagesPerChat+1 || mgr.messages[tid][0].ID != "m-0" {
+		mgr.mu.Unlock()
+		t.Fatalf("expected older fetched message to be kept at index 0, len=%d first=%+v", len(mgr.messages[tid]), mgr.messages[tid][0])
+	}
+	// A newer partial range must not overwrite HasMoreBefore=true.
+	mgr.ingestTableLocked(&table.LSTable{
+		LSInsertNewMessageRange: []*table.LSInsertNewMessageRange{
+			{ThreadKey: tid, MinTimestampMs: 400000, MinMessageId: "m-400", HasMoreBefore: false},
+		},
+	}, false)
+	hasMore := mgr.ranges[tid].HasMoreBefore
+	mgr.mu.Unlock()
+	if !hasMore {
+		t.Fatal("expected newer partial range not to clobber HasMoreBefore")
+	}
 }

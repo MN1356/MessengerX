@@ -6987,7 +6987,9 @@ void Backend::openUrl(const QString &url)
     }
     QSettings settings;
     const QString savedTarget = settings.value("ui/defaultUrlTarget").toString().trimmed();
-    if (savedTarget.isEmpty()) {
+    const QString host = target.host().toLower();
+    const bool isYouTube = host.contains("youtube.com") || host == "youtu.be" || host.endsWith(".youtu.be");
+    if (savedTarget.isEmpty() || (savedTarget.contains("bbtube", Qt::CaseInsensitive) && !isYouTube)) {
         openUrlIn(target.toString());
         return;
     }

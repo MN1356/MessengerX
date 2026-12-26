@@ -48,10 +48,11 @@ var (
 )
 
 const (
-	maxBufferedEvents  = 512
-	maxMessagesPerChat = 500
-	connectWaitTimeout = 15 * time.Second
-	fetchMessagesWait  = 8 * time.Second
+	maxBufferedEvents         = 512
+	maxMessagesPerChat        = 500
+	maxHistoryMessagesPerChat = 2500
+	connectWaitTimeout        = 15 * time.Second
+	fetchMessagesWait         = 8 * time.Second
 	// MetaAIMessengerID is Meta AI's official Messenger Lightspeed user/thread ID.
 	MetaAIMessengerID int64 = 156025504001094
 )
@@ -311,6 +312,7 @@ type Manager struct {
 	contactFetchTried     map[int64]bool
 	communityMembersTried map[int64]bool
 	communityFoldersTried map[int64]bool
+	historyCap            map[int64]int
 	contactOnline         map[int64]bool
 	contactLastActive  map[int64]int64
 	presenceSubscribed map[int64]bool
@@ -384,6 +386,7 @@ func NewManager(st *store.Store, logger zerolog.Logger, logs *logbuf.RingWriter)
 		contactFetchTried:     make(map[int64]bool),
 		communityMembersTried: make(map[int64]bool),
 		communityFoldersTried: make(map[int64]bool),
+		historyCap:            make(map[int64]int),
 		contactOnline:         make(map[int64]bool),
 		contactLastActive:  make(map[int64]int64),
 		presenceSubscribed: make(map[int64]bool),
@@ -968,6 +971,7 @@ func (m *Manager) loginWithSession(
 		m.messages = make(map[int64][]*Message)
 		m.msgSeen = make(map[int64]map[string]struct{})
 		m.ranges = make(map[int64]*msgRange)
+		m.historyCap = make(map[int64]int)
 		m.waThreadMap = make(map[int64]int64)
 		m.hybridKeyAttempted = make(map[int64]bool)
 		m.historyTried = make(map[int64]bool)
@@ -1143,6 +1147,7 @@ func (m *Manager) Logout() error {
 	m.messages = make(map[int64][]*Message)
 	m.msgSeen = make(map[int64]map[string]struct{})
 	m.ranges = make(map[int64]*msgRange)
+	m.historyCap = make(map[int64]int)
 	m.waThreadMap = make(map[int64]int64)
 	m.hybridKeyAttempted = make(map[int64]bool)
 	m.historyTried = make(map[int64]bool)
@@ -1679,14 +1684,14 @@ func (m *Manager) Messages(ctx context.Context, threadID int64) ([]Message, bool
 
 // LoadHistory fetches an older page of messages for threadID from Meta.
 func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, bool, error) {
-	m.mu.RLock()
+	m.mu.Lock()
 	if !m.loggedIn || m.cli == nil {
-		m.mu.RUnlock()
+		m.mu.Unlock()
 		return nil, false, ErrNotLoggedIn
 	}
 	th := m.threads[threadID]
 	if th != nil && th.Encrypted {
-		m.mu.RUnlock()
+		m.mu.Unlock()
 		return m.loadEncryptedHistory(ctx, threadID, th, false)
 	}
 	cli := m.cli
@@ -1705,8 +1710,21 @@ func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, b
 	} else {
 		refTS = time.Now().UnixMilli()
 	}
+	if m.historyCap == nil {
+		m.historyCap = make(map[int64]int)
+	}
+	nextCap := len(m.messages[threadID]) + 200
+	if nextCap < maxMessagesPerChat+200 {
+		nextCap = maxMessagesPerChat + 200
+	}
+	if nextCap > maxHistoryMessagesPerChat {
+		nextCap = maxHistoryMessagesPerChat
+	}
+	if nextCap > m.historyCap[threadID] {
+		m.historyCap[threadID] = nextCap
+	}
 	m.historyTried[threadID] = true
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	if !connected {
 		return m.copyMessages(threadID), false, ErrNotConnected
@@ -4028,8 +4046,23 @@ func (m *Manager) asyncDownloadThreadAvatar(threadID int64, urls []string, fligh
 	}
 
 	var localPath string
-	for _, rawURL := range urls {
-		localPath = m.downloadCircleAvatar(context.Background(), rawURL, "avatar-circ-"+rawURL)
+	backoffs := []time.Duration{0, 1500 * time.Millisecond, 4 * time.Second}
+	for attempt, wait := range backoffs {
+		if attempt > 0 {
+			time.Sleep(wait)
+		}
+		m.mu.RLock()
+		loggedIn := m.loggedIn
+		m.mu.RUnlock()
+		if !loggedIn {
+			return
+		}
+		for _, rawURL := range urls {
+			localPath = m.downloadCircleAvatar(context.Background(), rawURL, "avatar-circ-"+rawURL)
+			if localPath != "" {
+				break
+			}
+		}
 		if localPath != "" {
 			break
 		}
@@ -4697,8 +4730,10 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 		if r.MinTimestampMs == 0 || (rng.MinTimestampMs > 0 && rng.MinTimestampMs < r.MinTimestampMs) {
 			r.MinTimestampMs = rng.MinTimestampMs
 			r.MinMessageID = rng.MinMessageId
+			r.HasMoreBefore = rng.HasMoreBefore
+		} else if rng.MinTimestampMs == r.MinTimestampMs {
+			r.HasMoreBefore = rng.HasMoreBefore
 		}
-		r.HasMoreBefore = rng.HasMoreBefore
 		m.signalHistoryWaitersLocked(key)
 	}
 	for _, rng := range tbl.LSUpdateExistingMessageRange {
@@ -5459,10 +5494,29 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 		xmaURL = extractFirstHTTPURL(text)
 	}
 	if xmaURL == "" && xmaTitle != "" && kind != "call" {
+		var ctaAction, ctaNative, actionURL, xmaType1, contentType string
+		var targetID int64
+		if len(wm.XMAAttachments) > 0 && wm.XMAAttachments[0] != nil {
+			x0 := wm.XMAAttachments[0]
+			actionURL = x0.ActionUrl
+			targetID = x0.TargetId
+			xmaType1 = x0.XMATypeOne
+			contentType = x0.LoggingGenericXMAContentType
+			if x0.CTA != nil {
+				ctaAction = x0.CTA.ActionUrl
+				ctaNative = x0.CTA.NativeUrl
+			}
+		}
 		m.logger.Info().
 			Int64("thread_id", threadID).
 			Str("msg_id", wm.MessageId).
 			Str("xma_title", xmaTitle).
+			Str("action_url", actionURL).
+			Str("cta_action", ctaAction).
+			Str("cta_native", ctaNative).
+			Int64("target_id", targetID).
+			Str("xma_type1", xmaType1).
+			Str("content_type", contentType).
 			Msg("XMA share preview missing HTTP link URL")
 	}
 
@@ -5733,7 +5787,7 @@ func (m *Manager) refreshUnencryptedLatest(threadID int64) {
 		m.logger.Debug().Err(err).Int64("thread_id", threadID).Msg("refreshUnencryptedLatest failed")
 		return
 	}
-	if tbl != nil && (len(tbl.LSInsertMessage) > 0 || len(tbl.LSUpsertMessage) > 0 || len(tbl.LSDeleteThenInsertMessage) > 0) {
+	if tbl != nil && (len(tbl.LSInsertMessage) > 0 || len(tbl.LSUpsertMessage) > 0 || len(tbl.LSDeleteThenInsertMessage) > 0 || len(tbl.LSInsertNewMessageRange) > 0 || len(tbl.LSUpdateExistingMessageRange) > 0) {
 		m.mu.Lock()
 		if !m.loggedIn || m.cli != cli || m.sessionGen != gen {
 			m.mu.Unlock()
@@ -6293,12 +6347,23 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 		}
 		return list[i].ID < list[j].ID
 	})
-	if len(list) > maxMessagesPerChat {
-		dropped := list[:len(list)-maxMessagesPerChat]
+	capLen := maxMessagesPerChat
+	if m.historyCap != nil && m.historyCap[msg.ThreadID] > capLen {
+		capLen = m.historyCap[msg.ThreadID]
+	}
+	if len(list) > capLen {
+		dropped := list[:len(list)-capLen]
 		for _, d := range dropped {
 			delete(seen, d.ID)
 		}
-		list = list[len(list)-maxMessagesPerChat:]
+		list = list[len(list)-capLen:]
+		if r := m.ranges[msg.ThreadID]; r != nil && len(list) > 0 && list[0] != nil {
+			if r.MinTimestampMs == 0 || r.MinTimestampMs < list[0].TimestampMs {
+				r.MinTimestampMs = list[0].TimestampMs
+				r.MinMessageID = list[0].ID
+				r.HasMoreBefore = true
+			}
+		}
 		if publish {
 			m.logger.Info().
 				Int64("tid", msg.ThreadID).

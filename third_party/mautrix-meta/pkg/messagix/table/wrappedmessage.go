@@ -66,6 +66,7 @@ func (table *LSTable) WrapMessages() (upsert map[int64]*UpsertMessages, insert [
 		}
 	}
 
+	var orphanUpserts []*WrappedMessage
 	for _, msg := range table.LSUpsertMessage {
 		if messageMap[msg.MessageId] != nil {
 			continue
@@ -73,11 +74,7 @@ func (table *LSTable) WrapMessages() (upsert map[int64]*UpsertMessages, insert [
 		wrapped := &WrappedMessage{LSInsertMessage: msg.ToInsert(), IsUpsert: true}
 		chatUpsert, ok := upsert[msg.ThreadKey]
 		if !ok {
-			badGlobalLog.Warn().
-				Int64("thread_id", msg.ThreadKey).
-				Str("message_id", msg.MessageId).
-				Msg("Got upsert message for thread without corresponding message range")
-			//upsert[msg.ThreadKey] = &UpsertMessages{Messages: []*WrappedMessage{wrapped}}
+			orphanUpserts = append(orphanUpserts, wrapped)
 		} else {
 			chatUpsert.Messages = append(chatUpsert.Messages, wrapped)
 		}
@@ -96,11 +93,12 @@ func (table *LSTable) WrapMessages() (upsert map[int64]*UpsertMessages, insert [
 		}
 	}
 
-	insert = make([]*WrappedMessage, len(table.LSInsertMessage))
+	insert = make([]*WrappedMessage, len(table.LSInsertMessage), len(table.LSInsertMessage)+len(orphanUpserts)+len(table.LSDeleteThenInsertMessage))
 	for i, msg := range table.LSInsertMessage {
 		insert[i] = &WrappedMessage{LSInsertMessage: msg}
 		messageMap[msg.MessageId] = insert[i]
 	}
+	insert = append(insert, orphanUpserts...)
 	for _, msg := range table.LSDeleteThenInsertMessage {
 		if msg == nil || msg.MessageId == "" || messageMap[msg.MessageId] != nil {
 			continue
