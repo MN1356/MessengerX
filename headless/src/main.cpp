@@ -1,4 +1,5 @@
 #include "headless_service.h"
+#include "log_sanitizer.h"
 
 #include <bb/Application>
 
@@ -10,7 +11,9 @@
 #include <QFileInfo>
 #include <QTextCodec>
 
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -26,12 +29,11 @@ static qint64 g_sharedLogBytes = 0;
 
 static void headlessMessageHandler(QtMsgType type, const char *msg)
 {
-    if (type == QtDebugMsg && msg &&
-        (std::strstr(msg, "Skipping dependency with no reference") ||
-         std::strstr(msg, "Skipping dependency with unrecognized type") ||
-         std::strstr(msg, "Unknown dependency in sp"))) {
+    QString text = QString::fromUtf8(msg ? msg : "");
+    if (type != QtFatalMsg && LogSanitizer::isNoise(text)) {
         return;
     }
+    text = LogSanitizer::sanitize(text);
     if (!g_logFile) {
         const QString path = QDir::homePath() + "/headless.log";
         g_logFile = new QFile(path);
@@ -71,7 +73,6 @@ static void headlessMessageHandler(QtMsgType type, const char *msg)
                     : (type == QtFatalMsg)    ? "FATAL"
                                               : "DEBUG";
     const QString ts = QDateTime::currentDateTime().toString("HH:mm:ss.zzz");
-    const QString text = QString::fromUtf8(msg ? msg : "");
     if (g_logFile && g_logFile->isOpen()) {
         if (g_logBytes > 1024 * 1024) {
             g_logFile->resize(0);
@@ -123,9 +124,90 @@ static bool acquireSingleInstanceLock()
     return true;
 }
 
+// Guard Qt event delivery against uncaught exceptions while aborting runaway loops.
+class SafeServiceApplication : public bb::Application
+{
+public:
+    SafeServiceApplication(int &argc, char **argv)
+        : bb::Application(argc, argv), m_burstWindowStart(0), m_burstCount(0) {}
+
+    bool notify(QObject *receiver, QEvent *event)
+    {
+        try {
+            return bb::Application::notify(receiver, event);
+        } catch (const std::exception &e) {
+            qWarning() << "[Service] CAUGHT exception in event handler:" << e.what();
+            noteException();
+            return false;
+        } catch (...) {
+            qWarning() << "[Service] CAUGHT unknown exception in event handler";
+            noteException();
+            return false;
+        }
+    }
+
+private:
+    qint64 m_burstWindowStart;
+    int m_burstCount;
+
+    void noteException()
+    {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (m_burstWindowStart == 0 || (now - m_burstWindowStart) > 300) {
+            m_burstWindowStart = now;
+            m_burstCount = 1;
+            return;
+        }
+        if (++m_burstCount >= 20) {
+            qWarning() << "[Service] runaway exception loop (" << m_burstCount << "in 300ms) - exiting";
+            ::exit(1);
+        }
+    }
+};
+
+static int g_sigLogFd = -1;
+
+static void fatalSignalHandler(int sig)
+{
+    if (g_sigLogFd >= 0) {
+        const char prefix[] = "\n[SIGNAL] process died with signal ";
+        ::write(g_sigLogFd, prefix, sizeof(prefix) - 1);
+        char tmp[16];
+        int t = 0;
+        int v = sig;
+        if (v == 0) {
+            tmp[t++] = '0';
+        }
+        while (v > 0 && t < 15) {
+            tmp[t++] = static_cast<char>('0' + (v % 10));
+            v /= 10;
+        }
+        char out[18];
+        int n = 0;
+        while (t > 0) {
+            out[n++] = tmp[--t];
+        }
+        out[n++] = '\n';
+        ::write(g_sigLogFd, out, n);
+    }
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+
+static void installSignalLogging()
+{
+    const QByteArray lp = (QDir::homePath() + "/headless.log").toLocal8Bit();
+    g_sigLogFd = ::open(lp.constData(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+    const int fatal[] = { SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL };
+    for (unsigned i = 0; i < sizeof(fatal) / sizeof(fatal[0]); ++i) {
+        ::signal(fatal[i], fatalSignalHandler);
+    }
+    ::signal(SIGPIPE, SIG_IGN);
+}
+
 Q_DECL_EXPORT int main(int argc, char **argv)
 {
-    ::signal(SIGPIPE, SIG_IGN);
+    installSignalLogging();
     qInstallMsgHandler(headlessMessageHandler);
 
     QTextCodec::setCodecForCStrings(QTextCodec::codecForName("UTF-8"));
@@ -143,7 +225,7 @@ Q_DECL_EXPORT int main(int argc, char **argv)
     }
 
     // Must construct bb::Application (not QCoreApplication) so BPS/Navigator handshake completes within 6s.
-    bb::Application app(argc, argv);
+    SafeServiceApplication app(argc, argv);
     HeadlessService service(&app);
     QObject::connect(&app, SIGNAL(aboutToQuit()), &service, SLOT(shutdown()));
 

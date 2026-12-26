@@ -19,7 +19,10 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
 
-const SyncResponseTimeout = 30 * time.Second
+const (
+	SyncResponseTimeout           = 30 * time.Second
+	NonPrimarySyncResponseTimeout = 6 * time.Second
+)
 
 type SyncManager struct {
 	client *Client
@@ -176,6 +179,10 @@ func (sm *SyncManager) recursivelySyncSocketData(
 			return fmt.Errorf("failed to send recursive query: %w", err)
 		}
 	}
+	respTimeout := SyncResponseTimeout
+	if databaseID != 1 {
+		respTimeout = NonPrimarySyncResponseTimeout
+	}
 	var resp *PublishResponseData
 	select {
 	case resp = <-ch:
@@ -184,7 +191,7 @@ func (sm *SyncManager) recursivelySyncSocketData(
 		}
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(SyncResponseTimeout):
+	case <-time.After(respTimeout):
 		sm.client.socketSyncWaiters.Delete(packetID)
 		return fmt.Errorf("timeout waiting for database sync response")
 	}
@@ -220,6 +227,12 @@ func (sm *SyncManager) recursivelySyncSocketData(
 		Strs("response_table_fields", tbl.NonNilFields()).
 		Msg("Synced database")
 	// TODO remove this after confirming there's nothing useful
+	sm.client.Logger.Debug().
+		Int64("database_id", databaseID).
+		Int64("sync_status", int64(block.SyncStatus)).
+		Bool("cursor_changed", nextCursor != prevCursor && nextCursor != currentCursor).
+		Strs("fields", tbl.NonNilFields()).
+		Msg("[MSG_TRACE] LS sync")
 	sm.client.HandleEvent(ctx, tbl)
 	if nextCursor == currentCursor || nextCursor == prevCursor || nextCursor == "dummy_cursor" || nextCursor == "" || !shouldRecurseDatabase[databaseID] {
 		return nil

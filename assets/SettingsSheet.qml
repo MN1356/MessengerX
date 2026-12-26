@@ -382,6 +382,94 @@ Sheet {
                             }
                         }
 
+                        // Inline Toggle: BBM Mode
+                        Container {
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            leftPadding: ui.du(2.4)
+                            rightPadding: ui.du(2.4)
+                            topPadding: ui.du(1.4)
+                            bottomPadding: ui.du(1.4)
+                            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+
+                            ImageView {
+                                imageSource: "asset:///icons/ic_call_chat.png"
+                                filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
+                                loadEffect: ImageViewLoadEffect.None
+                                scalingMethod: ScalingMethod.AspectFit
+                                preferredWidth: ui.du(5.2)
+                                preferredHeight: ui.du(5.2)
+                                rightMargin: ui.du(1.8)
+                                verticalAlignment: VerticalAlignment.Center
+                            }
+
+                            Container {
+                                layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                verticalAlignment: VerticalAlignment.Center
+                                rightPadding: ui.du(1.2)
+                                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                Label {
+                                    text: backend.i18n.bbmStyle
+                                    topMargin: 0
+                                    bottomMargin: 0
+                                    textStyle {
+                                        fontSize: FontSize.Medium
+                                        fontWeight: FontWeight.Normal
+                                        color: Color.create(backend.primaryText)
+                                    }
+                                }
+                                Label {
+                                    text: backend.i18n.bbmStyleDesc
+                                    multiline: true
+                                    topMargin: ui.du(0.15)
+                                    bottomMargin: 0
+                                    textStyle {
+                                        fontSize: FontSize.XSmall
+                                        color: Color.create(backend.secondaryText)
+                                    }
+                                }
+                            }
+
+                            ActivityIndicator {
+                                visible: backend.bbmSwitching
+                                running: backend.bbmSwitching
+                                preferredWidth: ui.du(5.2)
+                                preferredHeight: ui.du(5.2)
+                                rightMargin: ui.du(1.0)
+                                verticalAlignment: VerticalAlignment.Center
+                            }
+
+                            ToggleButton {
+                                id: bbmModeToggle
+                                property bool bbmSync: backend.bbmStyle
+                                verticalAlignment: VerticalAlignment.Center
+                                enabled: !backend.bbmSwitching
+                                checked: backend.bbmStyle
+                                onBbmSyncChanged: {
+                                    if (bbmModeToggle.checked != bbmSync) {
+                                        bbmModeToggle.checked = bbmSync;
+                                    }
+                                }
+                                onCheckedChanged: {
+                                    if (settingsSheet.ready && !backend.bbmSwitching && checked != backend.bbmStyle) {
+                                        var target = checked;
+                                        bbmModeToggle.checked = backend.bbmStyle;
+                                        backend.requestBbmStyleSwitch(target);
+                                    }
+                                }
+                            }
+                        }
+
+                        Container {
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            leftPadding: ui.du(2.4)
+                            rightPadding: ui.du(2.4)
+                            Container {
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                preferredHeight: ui.px(1)
+                                background: Color.create(backend.dividerColor)
+                            }
+                        }
+
                         SettingsRow {
                             iconSource: "asset:///icons/ic_settings.png"
                             title: backend.i18n.secGeneral

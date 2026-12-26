@@ -33,6 +33,15 @@ func main() {
 	mw := zerolog.MultiLevelWriter(os.Stderr, logs)
 	logger := zerolog.New(mw).With().Timestamp().Logger().Level(zerolog.InfoLevel)
 	installBB10DNSFallback(logger)
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok && tr != nil {
+		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if host, _, err := net.SplitHostPort(addr); err == nil && host == "::1" {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			return dialer.DialContext(ctx, "tcp4", addr)
+		}
+	}
 
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		logger.Fatal().Err(err).Msg("Failed to create data directory")

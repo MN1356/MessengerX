@@ -2154,6 +2154,205 @@ func TestMarkReadEncryptedThreadClearsUnreadWithoutLightspeed(t *testing.T) {
 	}
 }
 
+func TestHybridReadReceiptHelpersAndWAThreadMapCache(t *testing.T) {
+	if got := lsReadWatermarkMs(1700000020000); got != 1700000020999 {
+		t.Fatalf("expected rounded watermark +999ms, got %d", got)
+	}
+	if got := lsReadWatermarkMs(1700000020456); got != 1700000020456 {
+		t.Fatalf("expected ms watermark unchanged, got %d", got)
+	}
+
+	dir := t.TempDir()
+	mgr := NewManager(store.New(dir), zerolog.Nop(), nil)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.waThreadMap[1001] = 2001
+	mgr.waThreadMap[1002] = 2001
+	mgr.waThreadMap[3003] = 4004
+	if got := mgr.resolveHybridFBThreadKeyLocked(2001); got != 1001 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected smallest fbKey 1001 for waKey 2001, got %d", got)
+	}
+	if got := mgr.resolveHybridFBThreadKeyLocked(9999); got != 0 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected 0 for unmapped waKey, got %d", got)
+	}
+	mgr.mu.Unlock()
+
+	mgr.persistCacheSnapshot()
+
+	reloaded := NewManager(store.New(dir), zerolog.Nop(), nil)
+	reloaded.loadCacheIntoMemory()
+	reloaded.mu.RLock()
+	got1 := reloaded.waThreadMap[1001]
+	got2 := reloaded.waThreadMap[3003]
+	reloaded.mu.RUnlock()
+	if got1 != 2001 || got2 != 4004 {
+		t.Fatalf("expected waThreadMap restored from cache, got 1001->%d 3003->%d", got1, got2)
+	}
+
+	resp := &table.LSTable{
+		LSIssueNewTask: []*table.LSIssueNewTask{{
+			Context:   209,
+			TaskValue: `{"thread_fbid":777888}`,
+		}},
+	}
+	if fbKey, tasks := extractHybridFBThreadKeyFromTable(resp, 2001); fbKey != 777888 || len(tasks) != 1 {
+		t.Fatalf("expected fbKey=777888 and 1 subtask from LSIssueNewTask, got fbKey=%d tasks=%d", fbKey, len(tasks))
+	}
+
+	respFallback := &table.LSTable{
+		LSUpdateThreadAuthorityAndMappingWithOTIDFromJID: []*table.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID{{
+			ThreadKey: 555666,
+			ThreadJID: 2001,
+		}},
+	}
+	if fbKey, _ := extractHybridFBThreadKeyFromTable(respFallback, 2001); fbKey != 555666 {
+		t.Fatalf("expected fallback fbKey=555666 from authority mapping, got %d", fbKey)
+	}
+}
+
+func TestWAEventMayDownloadMedia(t *testing.T) {
+	if waEventMayDownloadMedia(nil) {
+		t.Fatal("expected nil event to return false")
+	}
+	textEvt := &events.FBMessage{
+		Message: &waConsumerApplication.ConsumerApplication{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content{
+						Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
+							MessageText: &waCommon.MessageText{Text: proto.String("hi")},
+						},
+					},
+				},
+			},
+		},
+	}
+	if waEventMayDownloadMedia(textEvt) {
+		t.Fatal("expected plain text E2EE message to stay inline")
+	}
+	revokeEvt := &events.FBMessage{
+		Message: &waConsumerApplication.ConsumerApplication{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload_ApplicationData{
+					ApplicationData: &waConsumerApplication.ConsumerApplication_ApplicationData{
+						ApplicationContent: &waConsumerApplication.ConsumerApplication_ApplicationData_Revoke{
+							Revoke: &waConsumerApplication.ConsumerApplication_RevokeMessage{},
+						},
+					},
+				},
+			},
+		},
+	}
+	if waEventMayDownloadMedia(revokeEvt) {
+		t.Fatal("expected revoke E2EE message to stay inline")
+	}
+	imgEvt := &events.FBMessage{
+		Message: &waConsumerApplication.ConsumerApplication{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content{
+						Content: &waConsumerApplication.ConsumerApplication_Content_ImageMessage{},
+					},
+				},
+			},
+		},
+	}
+	if !waEventMayDownloadMedia(imgEvt) {
+		t.Fatal("expected image E2EE message to download asynchronously")
+	}
+}
+
+func TestWAMediaQueueStrictFIFO(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.userID = 1
+	mgr.mu.Unlock()
+
+	base := time.Unix(1700000100, 0)
+	mk := func(id, txt string) *events.FBMessage {
+		return &events.FBMessage{
+			Info: waTypes.MessageInfo{
+				MessageSource: waTypes.MessageSource{
+					Chat:   waTypes.JID{User: "9001", Server: waTypes.MessengerServer},
+					Sender: waTypes.JID{User: "9001", Server: waTypes.MessengerServer},
+				},
+				ID:        id,
+				Timestamp: base,
+			},
+			Message: &waConsumerApplication.ConsumerApplication{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload{
+					Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+						Content: &waConsumerApplication.ConsumerApplication_Content{
+							Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
+								MessageText: &waCommon.MessageText{Text: proto.String(txt)},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	mgr.enqueueWAMediaMessage(mk("fifo-1", "one"))
+	mgr.enqueueWAMediaMessage(mk("fifo-2", "two"))
+	mgr.enqueueWAMediaMessage(mk("fifo-3", "three"))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.RLock()
+		n := len(mgr.messages[9001])
+		mgr.mu.RUnlock()
+		if n == 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	if len(mgr.messages[9001]) != 3 {
+		t.Fatalf("expected 3 messages ingested via FIFO queue, got %d", len(mgr.messages[9001]))
+	}
+	for i, want := range []string{"fifo-1", "fifo-2", "fifo-3"} {
+		if got := mgr.messages[9001][i].ID; got != want {
+			t.Fatalf("message[%d] = %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestPollAdminCTADoesNotDuplicatePollCards(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.mu.Lock()
+	mgr.loggedIn = true
+	mgr.userID = 1
+	mgr.applyAdminPollCTALocked(&table.LSApplyAdminMessageCTAV2{
+		ThreadKey:   5001,
+		MessageID:   "mid.poll.1",
+		PollID:      999001,
+		Question:    "Lunch?",
+		TimestampMS: 1700000001000,
+	}, false)
+	mgr.applyAdminPollCTALocked(&table.LSApplyAdminMessageCTAV2{
+		ThreadKey:   5001,
+		MessageID:   "mid.poll.2",
+		PollID:      999001,
+		Question:    "Lunch?",
+		TimestampMS: 1700000002000,
+	}, false)
+	pollCards := 0
+	for _, msg := range mgr.messages[5001] {
+		if msg != nil && msg.Kind == "poll" && msg.PollID == 999001 {
+			pollCards++
+		}
+	}
+	mgr.mu.Unlock()
+	if pollCards != 1 {
+		t.Fatalf("expected exactly 1 poll card for poll_id=999001, got %d", pollCards)
+	}
+}
+
 func TestGifDetectionAndSniffing(t *testing.T) {
 	dir := t.TempDir()
 	gifBytes := []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
@@ -2712,5 +2911,661 @@ func TestMigrateThreadKeyEmitsThreadMigratedEvent(t *testing.T) {
 
 	if !found {
 		t.Fatalf("expected thread_migrated event from %d to %d", fbKey, waKey)
+	}
+}
+
+func TestIncomingE2EEIncrementsUnreadCount(t *testing.T) {
+	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
+	mgr.mu.Lock()
+	mgr.userID = 1001
+	mgr.mu.Unlock()
+
+	makeEvt := func(id string, fromMe bool, text string, ts time.Time) *events.FBMessage {
+		sender := "2002"
+		if fromMe {
+			sender = "1001"
+		}
+		return &events.FBMessage{
+			Info: waTypes.MessageInfo{
+				MessageSource: waTypes.MessageSource{
+					Chat:     waTypes.JID{User: "2002", Server: waTypes.MessengerServer},
+					Sender:   waTypes.JID{User: sender, Server: waTypes.MessengerServer},
+					IsFromMe: fromMe,
+				},
+				ID:        id,
+				Timestamp: ts,
+			},
+			Message: &waConsumerApplication.ConsumerApplication{
+				Payload: &waConsumerApplication.ConsumerApplication_Payload{
+					Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+						Content: &waConsumerApplication.ConsumerApplication_Content{
+							Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
+								MessageText: &waCommon.MessageText{Text: proto.String(text)},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	now := time.Now()
+	mgr.ingestWAMessage(makeEvt("e2ee.1", false, "hello", now))
+	mgr.mu.RLock()
+	got1 := mgr.threads[2002].UnreadCount
+	mgr.mu.RUnlock()
+	if got1 != 1 {
+		t.Fatalf("expected unread=1 after first incoming E2EE msg, got %d", got1)
+	}
+
+	mgr.ingestWAMessage(makeEvt("e2ee.2", false, "world", now.Add(time.Second)))
+	mgr.mu.RLock()
+	got2 := mgr.threads[2002].UnreadCount
+	mgr.mu.RUnlock()
+	if got2 != 2 {
+		t.Fatalf("expected unread=2 after second incoming E2EE msg, got %d", got2)
+	}
+
+	// Duplicate ID must not inflate unread count.
+	mgr.ingestWAMessage(makeEvt("e2ee.2", false, "world", now.Add(time.Second)))
+	mgr.mu.RLock()
+	gotDup := mgr.threads[2002].UnreadCount
+	mgr.mu.RUnlock()
+	if gotDup != 2 {
+		t.Fatalf("expected unread=2 after duplicate E2EE msg, got %d", gotDup)
+	}
+
+	// Self-sent message from another device resets unread count.
+	mgr.ingestWAMessage(makeEvt("e2ee.3", true, "reply", now.Add(2*time.Second)))
+	mgr.mu.RLock()
+	gotSelf := mgr.threads[2002].UnreadCount
+	mgr.mu.RUnlock()
+	if gotSelf != 0 {
+		t.Fatalf("expected unread=0 after self-sent E2EE msg, got %d", gotSelf)
+	}
+}
+
+func TestApplyContactPresenceSecondsToMs(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.userID = 100
+	mgr.threads[3003] = &Thread{
+		ID:         3003,
+		Name:       "Alice",
+		ThreadType: int64(table.ONE_TO_ONE),
+	}
+	mgr.mu.Lock()
+	mgr.applyContactPresenceLocked(3003, true, 1735100000, true)
+	mgr.mu.Unlock()
+
+	mgr.mu.RLock()
+	th := mgr.threads[3003]
+	online := th.Online
+	lastMs := th.LastActiveMs
+	evCount := len(mgr.events)
+	mgr.mu.RUnlock()
+
+	if !online {
+		t.Fatal("expected thread 3003 to be marked online")
+	}
+	if lastMs != 1735100000*1000 {
+		t.Fatalf("expected LastActiveMs=%d, got %d", int64(1735100000)*1000, lastMs)
+	}
+	if evCount == 0 {
+		t.Fatal("expected thread_update event to be published")
+	}
+}
+
+func TestPresenceStreamFrameParsingAndEncoding(t *testing.T) {
+	body := []byte(`{"appFamily":1}`)
+	initFrame := encodeXRSInit(body)
+	if len(initFrame) != 2+1+len(body)+2 || initFrame[0] != 0x2c || initFrame[1] != 0x18 || initFrame[len(initFrame)-1] != 0x00 {
+		t.Fatalf("unexpected XRS init frame: %x", initFrame)
+	}
+	amendFrame := encodeXRSAmendment(1, body)
+	if amendFrame[0] != 0x3c || amendFrame[1] != 0x16 || amendFrame[2] != 0x02 {
+		t.Fatalf("unexpected XRS amendment frame header: %x", amendFrame[:6])
+	}
+
+	mgr := newTestManager(t)
+	mgr.userID = 100
+	mgr.threads[4001] = &Thread{ID: 4001, Name: "Bob", ThreadType: int64(table.ONE_TO_ONE)}
+	mgr.threads[4002] = &Thread{ID: 4002, Name: "Carol", ThreadType: int64(table.ONE_TO_ONE)}
+
+	harPayload := append([]byte{0x80, 0x29, 0x1c, 0x4c, 0x18, 0x10},
+		[]byte(`{"publishType":2,"presenceUpdates":[{"userId":"4001","presenceStatus":2,"lastActiveTimeSeconds":1798189781},{"userId":"4002","presenceStatus":0,"lastActiveTimeSeconds":1798189434}]}`)...)
+	harPayload = append(harPayload, 0x00, 0x00)
+
+	if err := mgr.handlePresenceStreamFrame(context.Background(), harPayload); err != nil {
+		t.Fatalf("handlePresenceStreamFrame error: %v", err)
+	}
+
+	mgr.mu.RLock()
+	bob := mgr.threads[4001]
+	carol := mgr.threads[4002]
+	bobOn, bobMs := bob.Online, bob.LastActiveMs
+	carolOn, carolMs := carol.Online, carol.LastActiveMs
+	mgr.mu.RUnlock()
+
+	if !bobOn || bobMs != 1798189781000 {
+		t.Fatalf("Bob mismatch: online=%v lastMs=%d", bobOn, bobMs)
+	}
+	if carolOn || carolMs != 1798189434000 {
+		t.Fatalf("Carol mismatch: online=%v lastMs=%d", carolOn, carolMs)
+	}
+}
+
+func TestGroupOnlinePresenceExcludesSelf(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.userID = 100
+	mgr.threads[9001] = &Thread{
+		ID:           9001,
+		Name:         "Team Chat",
+		ThreadType:   int64(table.GROUP_THREAD),
+		LastActiveMs: 123456,
+	}
+	mgr.mu.Lock()
+	mgr.threadParticipants[9001] = []int64{100, 201, 202}
+	mgr.applyContactPresenceLocked(100, true, 1735100000, true)
+	mgr.mu.Unlock()
+
+	mgr.mu.RLock()
+	if mgr.threads[9001].Online {
+		t.Fatal("self online must not mark group online")
+	}
+	if mgr.threads[9001].LastActiveMs != 123456 {
+		t.Fatalf("group LastActiveMs should stay unchanged, got %d", mgr.threads[9001].LastActiveMs)
+	}
+	mgr.mu.RUnlock()
+
+	mgr.mu.Lock()
+	mgr.applyContactPresenceLocked(201, true, 1735100001, true)
+	mgr.mu.Unlock()
+	mgr.mu.RLock()
+	if !mgr.threads[9001].Online {
+		t.Fatal("group should be online when participant 201 is online")
+	}
+	if mgr.threads[9001].LastActiveMs != 123456 {
+		t.Fatalf("group LastActiveMs must not change on participant presence, got %d", mgr.threads[9001].LastActiveMs)
+	}
+	mgr.mu.RUnlock()
+
+	mgr.mu.Lock()
+	mgr.applyContactPresenceLocked(202, true, 1735100002, true)
+	mgr.applyContactPresenceLocked(201, false, 1735100003, true)
+	mgr.mu.Unlock()
+	mgr.mu.RLock()
+	if !mgr.threads[9001].Online {
+		t.Fatal("group should remain online while participant 202 is online")
+	}
+	mgr.mu.RUnlock()
+
+	mgr.mu.Lock()
+	mgr.applyContactPresenceLocked(202, false, 1735100004, true)
+	mgr.mu.Unlock()
+	mgr.mu.RLock()
+	if mgr.threads[9001].Online {
+		t.Fatal("group should go offline when all other participants are offline")
+	}
+	mgr.mu.RUnlock()
+
+	contacts := mgr.collectPresenceContacts()
+	has201, has202, hasSelf := false, false, false
+	for _, id := range contacts {
+		switch id {
+		case "201":
+			has201 = true
+		case "202":
+			has202 = true
+		case "100":
+			hasSelf = true
+		}
+	}
+	if !has201 || !has202 || hasSelf {
+		t.Fatalf("unexpected collectPresenceContacts result: %v", contacts)
+	}
+}
+
+func TestReactionToSelfMessageUpdatesThreadSnippet(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.userID = 100
+	mgr.contacts[201] = "Alice"
+	mgr.threads[5001] = &Thread{
+		ID:         5001,
+		Name:       "Alice",
+		ThreadType: int64(table.ONE_TO_ONE),
+		Snippet:    "Hello",
+	}
+	mgr.messages[5001] = []*Message{
+		{ID: "m_self", ThreadID: 5001, SenderID: 100, IsSelf: true, Text: "Hello"},
+		{ID: "m_other", ThreadID: 5001, SenderID: 201, IsSelf: false, Text: "Hi"},
+	}
+
+	mgr.mu.Lock()
+	mgr.applyReactionLocked(5001, "m_other", "201", "👍", true)
+	mgr.mu.Unlock()
+	mgr.mu.RLock()
+	if mgr.threads[5001].Snippet != "Hello" {
+		t.Fatalf("reaction to non-self msg should not update snippet, got %q", mgr.threads[5001].Snippet)
+	}
+	mgr.mu.RUnlock()
+
+	mgr.mu.Lock()
+	mgr.applyReactionLocked(5001, "m_self", "100", "🔥", true)
+	mgr.mu.Unlock()
+	mgr.mu.RLock()
+	if mgr.threads[5001].Snippet != "Hello" {
+		t.Fatalf("self reaction should not update snippet, got %q", mgr.threads[5001].Snippet)
+	}
+	mgr.mu.RUnlock()
+
+	mgr.mu.Lock()
+	beforeEv := len(mgr.events)
+	mgr.applyReactionLocked(5001, "m_self", "201", "❤️", true)
+	mgr.mu.Unlock()
+
+	mgr.mu.RLock()
+	snip := mgr.threads[5001].Snippet
+	sawThreadUpdate := false
+	for _, ev := range mgr.events[beforeEv:] {
+		if ev.Type == "thread_update" && ev.ThreadID == 5001 && ev.Thread != nil && ev.Thread.Snippet == snip {
+			sawThreadUpdate = true
+		}
+	}
+	mgr.mu.RUnlock()
+
+	want := "Alice reacted ❤️ to your message"
+	if snip != want {
+		t.Fatalf("expected snippet %q, got %q", want, snip)
+	}
+	if !sawThreadUpdate {
+		t.Fatal("expected thread_update event for reaction snippet")
+	}
+}
+
+func TestBuildSquareAvatarPNG(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 64, 48))
+	for y := 0; y < 48; y++ {
+		for x := 0; x < 64; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{R: 40, G: 120, B: 220, A: 255})
+		}
+	}
+	var raw bytes.Buffer
+	if err := png.Encode(&raw, src); err != nil {
+		t.Fatalf("encode src: %v", err)
+	}
+	outBytes, err := buildSquareAvatarPNG(raw.Bytes())
+	if err != nil {
+		t.Fatalf("buildSquareAvatarPNG: %v", err)
+	}
+	out, err := png.Decode(bytes.NewReader(outBytes))
+	if err != nil {
+		t.Fatalf("decode out: %v", err)
+	}
+	if out.Bounds().Dx() != 96 || out.Bounds().Dy() != 96 {
+		t.Fatalf("expected 96x96, got %dx%d", out.Bounds().Dx(), out.Bounds().Dy())
+	}
+	_, _, _, a0 := out.At(0, 0).RGBA()
+	_, _, _, a1 := out.At(95, 95).RGBA()
+	if a0 != 0xffff || a1 != 0xffff {
+		t.Fatalf("expected opaque corners, got a0=%d a1=%d", a0, a1)
+	}
+}
+
+func TestDownloadCircleAvatarAndCacheStats(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{R: 10, G: 180, B: 90, A: 255})
+		}
+	}
+	var raw bytes.Buffer
+	if err := png.Encode(&raw, src); err != nil {
+		t.Fatalf("encode src: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(raw.Bytes())
+	}))
+	defer srv.Close()
+
+	mgr := newTestManager(t)
+	circlePath := mgr.downloadCircleAvatar(context.Background(), srv.URL+"/avatar.png", "avatar-circ-test")
+	if circlePath == "" {
+		t.Fatal("expected circle avatar path")
+	}
+	stem := strings.TrimSuffix(circlePath, filepath.Ext(circlePath))
+	sqPath := stem + "_sq.png"
+	if _, err := os.Stat(sqPath); err != nil {
+		t.Fatalf("expected matching square avatar %q: %v", sqPath, err)
+	}
+	totalBytes, fileCount := mgr.CacheStats()
+	if fileCount < 2 || totalBytes <= 0 {
+		t.Fatalf("expected >=2 files and >0 bytes in CacheStats, got count=%d bytes=%d", fileCount, totalBytes)
+	}
+}
+
+func TestLSDeleteThenInsertMessageWithPhotoIsIngested(t *testing.T) {
+	mgr := newTestManager(t)
+	tbl := &table.LSTable{
+		LSDeleteThenInsertMessage: []*table.LSDeleteThenInsertMessage{{
+			ThreadKey:   1977661248979519,
+			MessageId:   "mid.del_ins_photo_1",
+			SenderId:    201,
+			TimestampMs: 1798220000000,
+			Text:        "",
+		}},
+		LSInsertBlobAttachment: []*table.LSInsertBlobAttachment{{
+			ThreadKey:              1977661248979519,
+			MessageId:              "mid.del_ins_photo_1",
+			AttachmentMimeType:     "image/jpeg",
+			PlayableUrl:            "",
+			PreviewUrl:             "https://example.invalid/photo.jpg",
+			Filename:               "photo.jpg",
+			OriginalFileHash:       "abc",
+			PreviewWidth:           640,
+			PreviewHeight:          480,
+		}},
+	}
+	mgr.mu.Lock()
+	mgr.ingestTableLocked(tbl, false)
+	msgs := mgr.messages[1977661248979519]
+	mgr.mu.Unlock()
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message from LSDeleteThenInsertMessage, got %d", len(msgs))
+	}
+	if msgs[0].ID != "mid.del_ins_photo_1" {
+		t.Fatalf("unexpected msg id %q", msgs[0].ID)
+	}
+	if msgs[0].Text != "[image]" && msgs[0].Kind != "image" {
+		t.Fatalf("expected photo placeholder or kind on ingested message, got %+v", msgs[0])
+	}
+}
+
+func TestE2EEMediaQueueOrderingAndDisconnectGuard(t *testing.T) {
+	mgr := newTestManager(t)
+	tid := int64(1977661248979599)
+	mk := func(id string) *events.FBMessage {
+		return &events.FBMessage{
+			Info: waTypes.MessageInfo{
+				ID: id,
+				MessageSource: waTypes.MessageSource{
+					Chat: waTypes.NewJID("1977661248979599", waTypes.DefaultUserServer),
+				},
+			},
+		}
+	}
+
+	if queued := mgr.enqueueWAEvent(mk("txt-direct"), false); queued {
+		t.Fatal("expected non-media event not to queue when queue is empty")
+	}
+
+	// Pre-populate an in-flight item to test FIFO queueing without spawning drain.
+	mgr.waMediaMu.Lock()
+	mgr.waMediaQueues[tid] = []*events.FBMessage{mk("media-1")}
+	mgr.waMediaMu.Unlock()
+
+	if queued := mgr.enqueueWAEvent(mk("react-after-media"), false); !queued {
+		t.Fatal("expected non-media event to queue behind in-flight media")
+	}
+	mgr.waMediaMu.Lock()
+	q := mgr.waMediaQueues[tid]
+	mgr.waMediaMu.Unlock()
+	if len(q) != 2 || q[0].Info.ID != "media-1" || q[1].Info.ID != "react-after-media" {
+		t.Fatalf("unexpected FIFO queue: %+v", q)
+	}
+
+	mgr.mu.RLock()
+	genBefore := mgr.sessionGen
+	mgr.mu.RUnlock()
+	mgr.disconnectCurrent()
+	mgr.mu.RLock()
+	genAfter := mgr.sessionGen
+	mgr.mu.RUnlock()
+	if genAfter != genBefore+1 {
+		t.Fatalf("expected sessionGen to increment on disconnect (%d -> %d)", genBefore, genAfter)
+	}
+	mgr.waMediaMu.Lock()
+	qLen := len(mgr.waMediaQueues)
+	mgr.waMediaMu.Unlock()
+	if qLen != 0 {
+		t.Fatalf("expected waMediaQueues to be cleared on disconnect, got %d entries", qLen)
+	}
+}
+
+func TestWAMediaDrainerOldGenDoesNotClobberNewSessionQueue(t *testing.T) {
+	mgr := newTestManager(t)
+	tid := int64(1977661248979599)
+	mk := func(id string) *events.FBMessage {
+		return &events.FBMessage{
+			Info: waTypes.MessageInfo{
+				ID: id,
+				MessageSource: waTypes.MessageSource{
+					Chat: waTypes.NewJID("1977661248979599", waTypes.DefaultUserServer),
+				},
+			},
+		}
+	}
+
+	mgr.waMediaMu.Lock()
+	oldGen := mgr.waMediaGen
+	mgr.waMediaMu.Unlock()
+
+	mgr.disconnectCurrent()
+
+	mgr.waMediaMu.Lock()
+	mgr.waMediaQueues[tid] = []*events.FBMessage{mk("new-session-msg")}
+	newGen := mgr.waMediaGen
+	mgr.waMediaMu.Unlock()
+	if newGen != oldGen+1 {
+		t.Fatalf("expected waMediaGen to increment (%d -> %d)", oldGen, newGen)
+	}
+
+	// Old-generation drainer must exit without touching the new session's queue.
+	mgr.drainWAMediaQueue(tid, oldGen)
+
+	mgr.waMediaMu.Lock()
+	q := mgr.waMediaQueues[tid]
+	mgr.waMediaMu.Unlock()
+	if len(q) != 1 || q[0].Info.ID != "new-session-msg" {
+		t.Fatalf("old drainer clobbered new session queue: %+v", q)
+	}
+}
+
+func TestSortedThreadsUsesLatestMessageForLastIsSelf(t *testing.T) {
+	mgr := newTestManager(t)
+	tid := int64(777001)
+	mgr.mu.Lock()
+	mgr.threads[tid] = &Thread{ID: tid, ThreadType: 1, Name: "Peer", LastActivityMs: 2000, LastMessageIsSelf: false}
+	mgr.messages[tid] = []*Message{
+		{ID: "m1", ThreadID: tid, TimestampMs: 1000, IsSelf: false, Text: "old from peer"},
+		{ID: "m2", ThreadID: tid, TimestampMs: 2000, IsSelf: true, Text: "latest from me"},
+	}
+	sorted := mgr.sortedThreadsLocked()
+	if len(sorted) != 1 || !sorted[0].LastMessageIsSelf {
+		mgr.mu.Unlock()
+		t.Fatalf("expected sortedThreadsLocked to use latest message IsSelf=true, got %+v", sorted)
+	}
+
+	// Updating snippet from a new peer message should also flip LastMessageIsSelf.
+	peerMsg := &Message{ID: "m3", ThreadID: tid, TimestampMs: 3000, IsSelf: false, Kind: "text", Text: "new from peer"}
+	mgr.messages[tid] = append(mgr.messages[tid], peerMsg)
+	mgr.refreshThreadSnippetFromMsgLocked(peerMsg, true)
+	isSelf := mgr.threads[tid].LastMessageIsSelf
+	mgr.mu.Unlock()
+	if isSelf {
+		t.Fatal("expected refreshThreadSnippetFromMsgLocked to update LastMessageIsSelf to false")
+	}
+}
+
+func TestAddThreadParticipantEmitsOnlineUpdate(t *testing.T) {
+	mgr := newTestManager(t)
+	tid := int64(555001)
+	pid := int64(9001)
+	mgr.mu.Lock()
+	mgr.threads[tid] = &Thread{ID: tid, ThreadType: 2, Name: "Group"}
+	mgr.contactOnline[pid] = true
+	mgr.addThreadParticipantLocked(tid, pid)
+	online := mgr.threads[tid].Online
+	var emitted *Thread
+	for _, ev := range mgr.events {
+		if ev.Type == "thread_update" && ev.Thread != nil && ev.Thread.ID == tid {
+			emitted = ev.Thread
+		}
+	}
+	mgr.mu.Unlock()
+	if !online {
+		t.Fatal("expected thread Online to become true")
+	}
+	if emitted == nil || !emitted.Online {
+		t.Fatalf("expected thread_update event with Online=true, got %+v", emitted)
+	}
+}
+
+func TestMediaMagicByteGuards(t *testing.T) {
+	if !looksLikeImageBytes([]byte{0xFF, 0xD8, 0xFF, 0xE0}) {
+		t.Fatal("expected JPEG to pass")
+	}
+	if !looksLikeImageBytes([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A}) {
+		t.Fatal("expected PNG to pass")
+	}
+	if looksLikeImageBytes([]byte("<!DOCTYPE html><html>error</html>")) {
+		t.Fatal("expected HTML to be rejected as image")
+	}
+	if !isValidDownloadedDocument("report.pdf", "application/pdf", []byte("%PDF-1.7 body")) {
+		t.Fatal("expected valid PDF to pass")
+	}
+	if isValidDownloadedDocument("report.pdf", "application/pdf", []byte("<html>403 Forbidden</html>")) {
+		t.Fatal("expected HTML masquerading as PDF to fail")
+	}
+	if !isValidDownloadedDocument("doc.docx", "", []byte{'P', 'K', 0x03, 0x04, 0x00}) {
+		t.Fatal("expected valid DOCX zip header to pass")
+	}
+	if isValidDownloadedDocument("doc.docx", "", []byte(`{"error":"expired"}`)) {
+		t.Fatal("expected JSON error masquerading as DOCX to fail")
+	}
+}
+
+func TestBuildGroupSquareAvatars(t *testing.T) {
+	phBytes, err := buildGroupPlaceholderSquarePNG()
+	if err != nil {
+		t.Fatalf("buildGroupPlaceholderSquarePNG: %v", err)
+	}
+	phImg, _, err := image.Decode(bytes.NewReader(phBytes))
+	if err != nil {
+		t.Fatalf("decode placeholder square: %v", err)
+	}
+	if phImg.Bounds().Dx() != 96 || phImg.Bounds().Dy() != 96 {
+		t.Fatalf("expected 96x96 placeholder, got %v", phImg.Bounds())
+	}
+	_, _, _, a := phImg.At(0, 0).RGBA()
+	if a != 0xffff {
+		t.Fatalf("expected opaque corner pixel on square group placeholder, got alpha=%d", a)
+	}
+
+	tmpDir := t.TempDir()
+	colors := []color.NRGBA{
+		{R: 255, G: 0, B: 0, A: 255},
+		{R: 0, G: 255, B: 0, A: 255},
+		{R: 0, G: 0, B: 255, A: 255},
+		{R: 255, G: 255, B: 0, A: 255},
+	}
+	var paths []string
+	for i, c := range colors {
+		im := image.NewNRGBA(image.Rect(0, 0, 20, 20))
+		for y := 0; y < 20; y++ {
+			for x := 0; x < 20; x++ {
+				im.SetNRGBA(x, y, c)
+			}
+		}
+		var b bytes.Buffer
+		if err := png.Encode(&b, im); err != nil {
+			t.Fatalf("encode tile %d: %v", i, err)
+		}
+		fp := filepath.Join(tmpDir, fmt.Sprintf("t%d.png", i))
+		if err := os.WriteFile(fp, b.Bytes(), 0644); err != nil {
+			t.Fatalf("write tile %d: %v", i, err)
+		}
+		paths = append(paths, fp)
+	}
+	cases := []struct {
+		photos  int
+		members int
+	}{
+		{2, 2},
+		{3, 3},
+		{3, 4},
+		{3, 12},
+		{3, 120},
+	}
+	for _, tc := range cases {
+		out, err := buildGroupCollageSquarePNG(paths[:tc.photos], tc.members)
+		if err != nil {
+			t.Fatalf("buildGroupCollageSquarePNG(%d, %d): %v", tc.photos, tc.members, err)
+		}
+		im, _, err := image.Decode(bytes.NewReader(out))
+		if err != nil {
+			t.Fatalf("decode collage(%d, %d): %v", tc.photos, tc.members, err)
+		}
+		if im.Bounds().Dx() != 96 || im.Bounds().Dy() != 96 {
+			t.Fatalf("expected 96x96 collage(%d, %d), got %v", tc.photos, tc.members, im.Bounds())
+		}
+		if tc.members >= 4 {
+			r, g, b, a := im.At(50, 50).RGBA()
+			if a != 0xffff || (r>>8) != 55 || (g>>8) != 65 || (b>>8) != 81 {
+				t.Fatalf("expected #374151 count tile bg for %d members, got rgba(%d,%d,%d,%d)", tc.members, r>>8, g>>8, b>>8, a>>8)
+			}
+			hasWhite := false
+			for y := 49; y < 96; y++ {
+				for x := 49; x < 96; x++ {
+					pr, pg, pb, _ := im.At(x, y).RGBA()
+					if (pr>>8) == 255 && (pg>>8) == 255 && (pb>>8) == 255 {
+						hasWhite = true
+						break
+					}
+				}
+				if hasWhite {
+					break
+				}
+			}
+			if !hasWhite {
+				t.Fatalf("expected white digit pixels in count tile for %d members", tc.members)
+			}
+		}
+	}
+}
+
+func TestExtractFacebookShareLinkURLs(t *testing.T) {
+	// LightSpeed XMA with non-HTTP ActionUrl falling back to CTA ActionUrl.
+	xma := &table.WrappedXMA{
+		LSInsertXmaAttachment: &table.LSInsertXmaAttachment{
+			ActionUrl: "fb://story/123",
+			TitleText: "Shared FB Post",
+		},
+		CTA: &table.LSInsertAttachmentCta{
+			ActionUrl: "https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.facebook.com%2Fshare%2Fp%2F1NtdMxCtf6%2F",
+		},
+	}
+	if got := extractWrappedXMAURL(xma); got != "https://www.facebook.com/share/p/1NtdMxCtf6/" {
+		t.Fatalf("expected unwrapped CTA URL, got %q", got)
+	}
+
+	// LightSpeed XMA with URL embedded inside escaped JSON XmaDataclass.
+	xmaBlob := &table.WrappedXMA{
+		LSInsertXmaAttachment: &table.LSInsertXmaAttachment{
+			TitleText:    "Shared FB Post",
+			XmaDataclass: `{"share_url":"https:\/\/web.facebook.com\/share\/p\/abc123\/"}`,
+		},
+	}
+	if got := extractWrappedXMAURL(xmaBlob); got != "https://web.facebook.com/share/p/abc123/" {
+		t.Fatalf("expected URL extracted from XmaDataclass, got %q", got)
+	}
+
+	// E2EE Armadillo ExtendedContentMessage with URL in ContentRef.
+	ref := "https://www.facebook.com/share/r/1CmVjBWjYv/"
+	ext := &waArmadilloXMA.ExtendedContentMessage{
+		ContentRef: &ref,
+	}
+	if got := extractExtURL(ext); got != ref {
+		t.Fatalf("expected ContentRef URL %q, got %q", ref, got)
 	}
 }

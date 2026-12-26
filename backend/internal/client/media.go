@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,7 +33,7 @@ import (
 )
 
 const (
-	mediaDownloadTimeout = 10 * time.Second
+	mediaDownloadTimeout = 25 * time.Second
 	maxMediaDownloadSize = 8 << 20   // 8 MiB
 	maxFileDownloadSize  = 25 << 20  // 25 MiB
 	maxMediaUploadSize   = 25 << 20 // 25 MiB
@@ -41,6 +42,10 @@ const (
 var mediaHTTP = &http.Client{
 	Timeout: mediaDownloadTimeout,
 	Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+			return d.DialContext(ctx, "tcp4", addr)
+		},
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 12,
 		MaxConnsPerHost:     12,
@@ -437,6 +442,58 @@ func (m *Manager) fetchHTTPBytes(ctx context.Context, rawURL, acceptHeader strin
 	return data, resp.Header.Get("Content-Type"), nil
 }
 
+func looksLikeImageBytes(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return true // JPEG
+	}
+	if data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 {
+		return true // PNG
+	}
+	if len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a") {
+		return true // GIF
+	}
+	if data[0] == 'B' && data[1] == 'M' {
+		return true // BMP
+	}
+	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return true // WebP
+	}
+	return false
+}
+
+func isValidDownloadedDocument(fileName, mimeType string, data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	lowerName := strings.ToLower(strings.TrimSpace(fileName))
+	lowerMime := strings.ToLower(strings.TrimSpace(mimeType))
+	isPDF := strings.HasSuffix(lowerName, ".pdf") || strings.Contains(lowerMime, "application/pdf")
+	isOpenXML := strings.HasSuffix(lowerName, ".docx") || strings.HasSuffix(lowerName, ".xlsx") || strings.HasSuffix(lowerName, ".pptx")
+	isLegacyOffice := strings.HasSuffix(lowerName, ".doc") || strings.HasSuffix(lowerName, ".xls") || strings.HasSuffix(lowerName, ".ppt")
+	if !isPDF && !isOpenXML && !isLegacyOffice {
+		return true
+	}
+	n := len(data)
+	if n > 64 {
+		n = 64
+	}
+	head := strings.TrimSpace(string(data[:n]))
+	headLower := strings.ToLower(head)
+	if strings.HasPrefix(headLower, "<!doctype") || strings.HasPrefix(headLower, "<html") || strings.HasPrefix(headLower, "{\"error") {
+		return false
+	}
+	if isPDF && !strings.HasPrefix(head, "%PDF") {
+		return false
+	}
+	if isOpenXML && !strings.HasPrefix(head, "PK") {
+		return false
+	}
+	return true
+}
+
 func (m *Manager) downloadHTTPImage(ctx context.Context, rawURL, mimeType, cacheKey string) string {
 	if rawURL == "" || cacheKey == "" {
 		return ""
@@ -450,6 +507,10 @@ func (m *Manager) downloadHTTPImage(ctx context.Context, rawURL, mimeType, cache
 		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("HTTP image download failed")
 		return ""
 	}
+	if !looksLikeImageBytes(data) {
+		m.logger.Warn().Str("key", cacheKey).Str("mime", respMime).Int("bytes", len(data)).Msg("Rejected non-image download response")
+		return ""
+	}
 	if mimeType == "" {
 		mimeType = respMime
 	}
@@ -461,18 +522,39 @@ func (m *Manager) downloadHTTPImage(ctx context.Context, rawURL, mimeType, cache
 	return saved
 }
 
+func squareAvatarFilePath(mediaDir, key string) string {
+	if mediaDir == "" || key == "" {
+		return ""
+	}
+	return filepath.Join(mediaDir, mediaFileBase(key)+"_sq.png")
+}
+
 func (m *Manager) downloadCircleAvatar(ctx context.Context, rawURL, cacheKey string) string {
 	if rawURL == "" || cacheKey == "" {
 		return ""
 	}
 	dir := m.mediaDir()
-	if cached := findCachedMedia(dir, cacheKey); cached != "" {
+	cached := findCachedMedia(dir, cacheKey)
+	sqPath := squareAvatarFilePath(dir, cacheKey)
+	sqInfo, sqErr := os.Stat(sqPath)
+	sqReady := sqErr == nil && sqInfo.Size() > 0
+	if cached != "" && sqReady {
 		return cached
 	}
 	data, respMime, err := m.fetchHTTPBytes(ctx, rawURL, "image/jpeg,image/png,image/gif,image/webp,*/*", maxMediaDownloadSize)
 	if err != nil {
 		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("HTTP circle avatar download failed")
-		return ""
+		return cached
+	}
+	if !sqReady {
+		if sqBytes, err := buildSquareAvatarPNG(data); err == nil {
+			if _, err := writeMediaAtomic(dir, mediaFileBase(cacheKey)+"_sq.png", sqBytes); err != nil {
+				m.logger.Warn().Err(err).Str("key", cacheKey).Msg("HTTP square avatar save failed")
+			}
+		}
+	}
+	if cached != "" {
+		return cached
 	}
 	out := data
 	outMime := respMime
@@ -499,6 +581,10 @@ func (m *Manager) downloadHTTPFile(ctx context.Context, rawURL, fileName, mimeTy
 	data, respMime, err := m.fetchHTTPBytes(ctx, rawURL, "*/*", maxFileDownloadSize)
 	if err != nil {
 		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("HTTP file download failed")
+		return ""
+	}
+	if !isValidDownloadedDocument(fileName, mimeType, data) {
+		m.logger.Warn().Str("key", cacheKey).Str("file", fileName).Str("mime", respMime).Int("bytes", len(data)).Msg("Rejected invalid document download response")
 		return ""
 	}
 	if mimeType == "" {
@@ -687,6 +773,28 @@ func buildCircleAvatarPNG(raw []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// buildSquareAvatarPNG crops raw avatar image bytes into a full 96x96 opaque square PNG.
+func buildSquareAvatarPNG(raw []byte) ([]byte, error) {
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, 96, 96))
+	for y := 0; y < 96; y++ {
+		v := (float64(y) + 0.5) / 96.0
+		for x := 0; x < 96; x++ {
+			u := (float64(x) + 0.5) / 96.0
+			dst.SetNRGBA(x, y, sampleSquareImage(img, u, v))
+		}
+	}
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, dst); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // buildGroupCollagePNG builds a 96x96 Messenger-style 2-avatar overlapping circle collage.
 func buildGroupCollagePNG(path1, path2 string) ([]byte, error) {
 	img1, err := decodeLocalImage(path1)
@@ -701,6 +809,210 @@ func buildGroupCollagePNG(path1, path2 string) ([]byte, error) {
 	drawCircleAvatar(dst, img1, 63, 33, 27)
 	punchCircleCutout(dst, 33, 63, 30.5)
 	drawCircleAvatar(dst, img2, 33, 63, 27)
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, dst); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func drawTileCrop(dst *image.NRGBA, src image.Image, x0, y0, w, h int) {
+	if dst == nil || src == nil || w <= 0 || h <= 0 {
+		return
+	}
+	sb := src.Bounds()
+	sw := sb.Dx()
+	sh := sb.Dy()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	scaleX := float64(w) / float64(sw)
+	scaleY := float64(h) / float64(sh)
+	scale := math.Max(scaleX, scaleY)
+	cropW := float64(w) / scale
+	cropH := float64(h) / scale
+	offX := float64(sb.Min.X) + (float64(sw)-cropW)*0.5
+	offY := float64(sb.Min.Y) + (float64(sh)-cropH)*0.5
+	for y := 0; y < h; y++ {
+		sy := int(offY + (float64(y)+0.5)*cropH/float64(h))
+		if sy < sb.Min.Y {
+			sy = sb.Min.Y
+		} else if sy >= sb.Max.Y {
+			sy = sb.Max.Y - 1
+		}
+		for x := 0; x < w; x++ {
+			sx := int(offX + (float64(x)+0.5)*cropW/float64(w))
+			if sx < sb.Min.X {
+				sx = sb.Min.X
+			} else if sx >= sb.Max.X {
+				sx = sb.Max.X - 1
+			}
+			c := color.NRGBAModel.Convert(src.At(sx, sy)).(color.NRGBA)
+			c.A = 255
+			dst.SetNRGBA(x0+x, y0+y, c)
+		}
+	}
+}
+
+var groupCountGlyphs = map[byte][7]string{
+	'0': {"01110", "10001", "10011", "10101", "11001", "10001", "01110"},
+	'1': {"00100", "01100", "00100", "00100", "00100", "00100", "01110"},
+	'2': {"01110", "10001", "00001", "00110", "01000", "10000", "11111"},
+	'3': {"11110", "00001", "00001", "01110", "00001", "00001", "11110"},
+	'4': {"00010", "00110", "01010", "10010", "11111", "00010", "00010"},
+	'5': {"11111", "10000", "11110", "00001", "00001", "10001", "01110"},
+	'6': {"00110", "01000", "10000", "11110", "10001", "10001", "01110"},
+	'7': {"11111", "00001", "00010", "00100", "01000", "01000", "01000"},
+	'8': {"01110", "10001", "10001", "01110", "10001", "10001", "01110"},
+	'9': {"01110", "10001", "10001", "01111", "00001", "00010", "01100"},
+	'+': {"00000", "00100", "00100", "11111", "00100", "00100", "00000"},
+}
+
+func drawGroupCountTile(dst *image.NRGBA, x0, y0, w, h int, memberCount int) {
+	bg := color.NRGBA{R: 55, G: 65, B: 81, A: 255} // #374151
+	fg := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			dst.SetNRGBA(x0+x, y0+y, bg)
+		}
+	}
+	label := "99+"
+	if memberCount <= 99 {
+		label = fmt.Sprintf("%d", memberCount)
+	}
+	scale := 3
+	gap := 3
+	if len(label) >= 3 {
+		scale = 2
+		gap = 2
+	}
+	totalW := len(label)*(5*scale) + (len(label)-1)*gap
+	totalH := 7 * scale
+	startX := x0 + (w-totalW)/2
+	startY := y0 + (h-totalH)/2
+	for i := 0; i < len(label); i++ {
+		glyph, ok := groupCountGlyphs[label[i]]
+		if !ok {
+			continue
+		}
+		gx := startX + i*(5*scale+gap)
+		for row := 0; row < 7; row++ {
+			for col := 0; col < 5; col++ {
+				if glyph[row][col] != '1' {
+					continue
+				}
+				for sy := 0; sy < scale; sy++ {
+					py := startY + row*scale + sy
+					if py < y0 || py >= y0+h {
+						continue
+					}
+					for sx := 0; sx < scale; sx++ {
+						px := gx + col*scale + sx
+						if px < x0 || px >= x0+w {
+							continue
+						}
+						dst.SetNRGBA(px, py, fg)
+					}
+				}
+			}
+		}
+	}
+}
+
+// buildGroupCollageSquarePNG builds a 96x96 BBM-style opaque square tile collage.
+// Groups with 4+ members show up to 3 member photos and render the member count in the last tile.
+func buildGroupCollageSquarePNG(paths []string, memberCount int) ([]byte, error) {
+	var imgs []image.Image
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		img, err := decodeLocalImage(p)
+		if err != nil {
+			continue
+		}
+		imgs = append(imgs, img)
+		if len(imgs) >= 3 {
+			break
+		}
+	}
+	if len(imgs) < 2 {
+		return nil, errors.New("need at least 2 images for square group collage")
+	}
+	const size = 96
+	dst := image.NewNRGBA(image.Rect(0, 0, size, size))
+	divider := color.NRGBA{R: 229, G: 231, B: 235, A: 255}
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			dst.SetNRGBA(x, y, divider)
+		}
+	}
+	if memberCount >= 4 && len(imgs) >= 3 {
+		drawTileCrop(dst, imgs[0], 0, 0, 47, 47)
+		drawTileCrop(dst, imgs[1], 49, 0, 47, 47)
+		drawTileCrop(dst, imgs[2], 0, 49, 47, 47)
+		drawGroupCountTile(dst, 49, 49, 47, 47, memberCount)
+	} else if memberCount >= 4 {
+		drawTileCrop(dst, imgs[0], 0, 0, 47, 96)
+		drawTileCrop(dst, imgs[1], 49, 0, 47, 47)
+		drawGroupCountTile(dst, 49, 49, 47, 47, memberCount)
+	} else if len(imgs) == 3 {
+		drawTileCrop(dst, imgs[0], 0, 0, 47, 96)
+		drawTileCrop(dst, imgs[1], 49, 0, 47, 47)
+		drawTileCrop(dst, imgs[2], 49, 49, 47, 47)
+	} else {
+		drawTileCrop(dst, imgs[0], 0, 0, 47, 96)
+		drawTileCrop(dst, imgs[1], 49, 0, 47, 96)
+	}
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, dst); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// buildGroupPlaceholderSquarePNG draws a full-bleed 96x96 opaque blue square group icon.
+func buildGroupPlaceholderSquarePNG() ([]byte, error) {
+	const size = 96
+	dst := image.NewNRGBA(image.Rect(0, 0, size, size))
+	bg := color.NRGBA{R: 0, G: 132, B: 255, A: 255}
+	fgBack := color.NRGBA{R: 205, G: 232, B: 255, A: 255}
+	fgFront := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+	for y := 0; y < size; y++ {
+		py := float64(y) + 0.5
+		for x := 0; x < size; x++ {
+			px := float64(x) + 0.5
+			dst.SetNRGBA(x, y, bg)
+			backHead := clamp01(8.5 - math.Hypot(px-59, py-36))
+			backBody := 0.0
+			if py <= 64.5 && py >= 46 {
+				ed := math.Hypot((px-59)/14.5, (py-64)/14.5)
+				backBody = clamp01((1.0-ed)*14.5 + 0.5)
+				if py > 63.5 {
+					backBody *= clamp01(64.5 - py)
+				}
+			}
+			backCov := math.Max(backHead, backBody)
+			if backCov > 0 {
+				blendOver(dst, x, y, fgBack, backCov)
+			}
+			frontHead := clamp01(10.0 - math.Hypot(px-40, py-39))
+			frontBody := 0.0
+			if py <= 67.5 && py >= 48 {
+				ed := math.Hypot((px-40)/18.0, (py-67)/15.5)
+				frontBody = clamp01((1.0-ed)*16.0 + 0.5)
+				if py > 66.5 {
+					frontBody *= clamp01(67.5 - py)
+				}
+			}
+			frontCov := math.Max(frontHead, frontBody)
+			if frontCov > 0 {
+				blendOver(dst, x, y, fgFront, frontCov)
+			}
+		}
+	}
 	var buf bytes.Buffer
 	enc := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err := enc.Encode(&buf, dst); err != nil {

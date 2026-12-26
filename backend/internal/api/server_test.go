@@ -248,7 +248,7 @@ func (f *fakeService) React(_ context.Context, threadID int64, messageID, emoji 
 	return client.ErrBadInput
 }
 
-func (f *fakeService) VotePoll(_ context.Context, threadID, pollID int64, _ []int64) error {
+func (f *fakeService) VotePoll(_ context.Context, threadID, pollID int64, _ []int64, _ ...string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.status.LoggedIn {
@@ -398,6 +398,7 @@ func (f *fakeService) SetTyping(_ context.Context, threadID int64, _ bool) error
 }
 
 func (f *fakeService) ReconnectE2EE()     {}
+func (f *fakeService) ForceReconnect() {}
 func (f *fakeService) ForceReconnectAll() {}
 func (f *fakeService) RestoreHistoryPIN(_ context.Context, pin string) error {
 	f.mu.Lock()
@@ -1186,5 +1187,39 @@ func TestRemoveParticipantMalformedJSONReturns400(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on empty body leave-group, got %d", res.StatusCode)
+	}
+}
+
+func TestReconnectMalformedJSONReturns400(t *testing.T) {
+	svc := newFakeService()
+	_, _ = svc.Login(context.Background(), "xs", "1", "datr")
+	srv := httptest.NewServer(NewHandler(svc))
+	defer srv.Close()
+
+	res, err := http.Post(srv.URL+"/reconnect", "application/json", bytes.NewBufferString(`{"soft":true`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed JSON, got %d", res.StatusCode)
+	}
+
+	res, err = http.Post(srv.URL+"/reconnect", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on empty body /reconnect, got %d", res.StatusCode)
+	}
+
+	res, err = http.Post(srv.URL+"/reconnect", "application/json", bytes.NewBufferString(`{"soft":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid JSON /reconnect, got %d", res.StatusCode)
 	}
 }

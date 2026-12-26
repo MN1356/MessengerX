@@ -7,6 +7,82 @@ import Messenger 1.0
 Page {
     id: chatPage
     actionBarVisibility: ChromeVisibility.Hidden
+    actions: [
+        ActionItem {
+            title: backend.i18n.attachCamera
+            imageSource: "asset:///icons/ic_camera.png"
+            onTriggered: {
+                chatPage.closeReactBar();
+                chatPage.emojiPickerOpen = false;
+                chatPage.attachMenuOpen = false;
+                backend.captureCameraPhoto();
+            }
+        },
+        ActionItem {
+            title: backend.i18n.attachImage
+            imageSource: "asset:///icons/ic_image.png"
+            onTriggered: {
+                chatPage.closeReactBar();
+                chatPage.emojiPickerOpen = false;
+                chatPage.attachMenuOpen = false;
+                imagePicker.open();
+            }
+        },
+        ActionItem {
+            title: backend.i18n.attachVoice
+            imageSource: "asset:///icons/ic_unmute.png"
+            onTriggered: {
+                chatPage.closeReactBar();
+                chatPage.emojiPickerOpen = false;
+                chatPage.attachMenuOpen = false;
+                backend.startVoiceRecord();
+            }
+        },
+        ActionItem {
+            title: backend.i18n.attachFile
+            imageSource: "asset:///icons/ic_attach.png"
+            onTriggered: {
+                chatPage.closeReactBar();
+                chatPage.emojiPickerOpen = false;
+                chatPage.attachMenuOpen = false;
+                mediaPicker.open();
+            }
+        },
+        ActionItem {
+            title: backend.i18n.attachLocation
+            imageSource: "asset:///icons/ic_location.png"
+            onTriggered: {
+                chatPage.closeReactBar();
+                chatPage.emojiPickerOpen = false;
+                chatPage.attachMenuOpen = false;
+                locationSheet.open();
+            }
+        },
+        ActionItem {
+            title: backend.i18n.attachPoll
+            imageSource: "asset:///icons/ic_info.png"
+            onTriggered: {
+                chatPage.closeReactBar();
+                chatPage.emojiPickerOpen = false;
+                chatPage.attachMenuOpen = false;
+                pollQuestionField.text = "";
+                pollOpt1Field.text = "";
+                pollOpt2Field.text = "";
+                pollOpt3Field.text = "";
+                pollOpt4Field.text = "";
+                createPollSheet.open();
+            }
+        },
+        ActionItem {
+            title: backend.i18n.react
+            imageSource: "asset:///icons/ic_react.png"
+            onTriggered: {
+                chatPage.closeReactBar();
+                chatPage.attachMenuOpen = false;
+                chatPage.emojiPickerOpen = !chatPage.emojiPickerOpen;
+            }
+        }
+    ]
     property string boundThreadId: ""
     property string draftText: ""
     property bool hasDraftText: false
@@ -230,7 +306,8 @@ Page {
                 "id": Number(item.id || 0),
                 "offset": offset,
                 "length": mentionStr.length,
-                "type": item.mention_type ? ("" + item.mention_type) : "p"
+                "type": item.mention_type ? ("" + item.mention_type) : "p",
+                "token": mentionStr
             });
             chatPage.pendingMentions = list;
         }
@@ -317,20 +394,80 @@ Page {
         }
         chatPage.votePollId = "" + pollId;
         chatPage.votePollQuestion = question ? ("" + question) : "";
+        var total = 0;
+        for (var t = 0; t < options.length; t++) {
+            var ot = options[t];
+            if (ot && ot.votes > 0) {
+                total += ot.votes;
+            }
+        }
         pollOptionsModel.clear();
         for (var i = 0; i < options.length; i++) {
             var opt = options[i];
             if (!opt) {
                 continue;
             }
+            var v = opt.votes ? opt.votes : 0;
+            var p = (total > 0 && v > 0) ? Math.round((v * 100) / total) : 0;
             pollOptionsModel.append({
                 "id": "" + opt.id,
+                "is_new": false,
                 "text": opt.text ? ("" + opt.text) : "",
-                "votes": opt.votes ? opt.votes : 0,
+                "votes": v,
+                "pct": p,
                 "selected": !!opt.selected
             });
         }
+        addPollOptionField.text = "";
         pollVoteSheet.open();
+    }
+
+    function addPendingPollOption() {
+        var txt = addPollOptionField.text.trim();
+        if (txt.length === 0) {
+            return;
+        }
+        var low = txt.toLowerCase();
+        var cnt = pollOptionsModel.size();
+        for (var i = 0; i < cnt; i++) {
+            var ex = pollOptionsModel.value(i);
+            if (ex && ex.text && ("" + ex.text).trim().toLowerCase() === low) {
+                addPollOptionField.text = "";
+                return;
+            }
+        }
+        pollOptionsModel.append({
+            "id": "",
+            "is_new": true,
+            "text": txt,
+            "votes": 1,
+            "pct": 0,
+            "selected": true
+        });
+        var total = 0;
+        cnt = pollOptionsModel.size();
+        for (var t = 0; t < cnt; t++) {
+            var tv = pollOptionsModel.value(t);
+            if (tv && tv.votes > 0) {
+                total += tv.votes;
+            }
+        }
+        for (var j = 0; j < cnt; j++) {
+            var it = pollOptionsModel.value(j);
+            if (!it) {
+                continue;
+            }
+            var p = (total > 0 && it.votes > 0) ? Math.round((it.votes * 100) / total) : 0;
+            pollOptionsModel.replace(j, {
+                "id": it.id,
+                "is_new": !!it.is_new,
+                "text": it.text,
+                "votes": it.votes,
+                "pct": p,
+                "selected": it.selected
+            });
+        }
+        addPollOptionField.text = "";
     }
 
     function cancelEdit() {
@@ -630,7 +767,7 @@ Page {
     Container {
         horizontalAlignment: HorizontalAlignment.Fill
         verticalAlignment: VerticalAlignment.Fill
-        background: Color.create(backend.pageBg)
+        background: Color.create((backend.lightMode && backend.bbmStyle) ? "#E2E5EA" : backend.pageBg)
         layout: DockLayout {
         }
         attachedObjects: [
@@ -657,11 +794,11 @@ Page {
         Container {
             horizontalAlignment: HorizontalAlignment.Fill
             minHeight: ui.du(10.0)
-            background: Color.create(backend.composerBarBg)
+            background: backend.bbmStyle ? ui.palette.plainBase : Color.create(backend.composerBarBg)
             leftPadding: ui.du(1.2)
             rightPadding: ui.du(1.0)
-            topPadding: ui.du(0.9)
-            bottomPadding: ui.du(0.9)
+            topPadding: backend.bbmStyle ? 0 : ui.du(0.9)
+            bottomPadding: backend.bbmStyle ? 0 : ui.du(0.9)
             layout: StackLayout {
                 orientation: LayoutOrientation.LeftToRight
             }
@@ -692,7 +829,7 @@ Page {
                 ]
                 ImageView {
                     imageSource: "asset:///icons/ic_back.png"
-                    filterColor: Color.create("#0084FF")
+                    filterColor: Color.create(backend.bbmStyle ? "#FFFFFF" : "#0084FF")
                     loadEffect: ImageViewLoadEffect.None
                     preferredWidth: ui.du(5.4)
                     preferredHeight: ui.du(5.4)
@@ -706,7 +843,7 @@ Page {
                 layoutProperties: StackLayoutProperties {
                     spaceQuota: 1
                 }
-                verticalAlignment: VerticalAlignment.Center
+                verticalAlignment: backend.bbmStyle ? VerticalAlignment.Fill : VerticalAlignment.Center
                 focusPolicy: FocusPolicy.Key
                 layout: StackLayout {
                     orientation: LayoutOrientation.LeftToRight
@@ -729,8 +866,13 @@ Page {
                 ]
 
                 Container {
-                    preferredWidth: ui.du(6.4)
-                    preferredHeight: ui.du(6.4)
+                    preferredWidth: backend.bbmStyle ? ui.du(10.0) : ui.du(6.4)
+                    preferredHeight: backend.bbmStyle ? ui.du(10.0) : ui.du(6.4)
+                    leftPadding: backend.bbmStyle ? ui.px(2) : 0
+                    rightPadding: backend.bbmStyle ? ui.px(2) : 0
+                    topPadding: backend.bbmStyle ? ui.px(2) : 0
+                    bottomPadding: backend.bbmStyle ? ui.px(2) : 0
+                    background: backend.bbmStyle ? Color.create("#4B5563") : Color.Transparent
                     verticalAlignment: VerticalAlignment.Center
                     layout: DockLayout {
                     }
@@ -739,9 +881,11 @@ Page {
                         visible: backend.activeThreadAvatarUrl.length == 0
                         horizontalAlignment: HorizontalAlignment.Fill
                         verticalAlignment: VerticalAlignment.Fill
+                        background: backend.bbmStyle ? (backend.activeThreadAvatarBg.length > 0 ? Color.create(backend.activeThreadAvatarBg) : Color.create("#0084FF")) : Color.Transparent
                         layout: DockLayout {
                         }
                         ImageView {
+                            visible: !backend.bbmStyle
                             imageSource: "asset:///icons/circle.png"
                             filterColor: backend.activeThreadAvatarBg.length > 0 ? Color.create(backend.activeThreadAvatarBg) : Color.create("#0084FF")
                             loadEffect: ImageViewLoadEffect.None
@@ -764,17 +908,20 @@ Page {
                         visible: backend.activeThreadAvatarUrl.length > 0
                         horizontalAlignment: HorizontalAlignment.Fill
                         verticalAlignment: VerticalAlignment.Fill
+                        clipContentToBounds: backend.bbmStyle
+                        layout: DockLayout {
+                        }
                         ImageView {
                             imageSource: backend.activeThreadAvatarUrl
                             loadEffect: ImageViewLoadEffect.None
-                            scalingMethod: ScalingMethod.AspectFit
+                            scalingMethod: backend.bbmStyle ? ScalingMethod.AspectFill : ScalingMethod.AspectFit
                             horizontalAlignment: HorizontalAlignment.Fill
                             verticalAlignment: VerticalAlignment.Fill
                         }
                     }
 
                     ImageView {
-                        visible: backend.lightMode
+                        visible: backend.lightMode && !backend.bbmStyle
                         imageSource: "asset:///icons/avatar_ring.png"
                         filterColor: Color.create("#D1D5DB")
                         loadEffect: ImageViewLoadEffect.None
@@ -783,16 +930,18 @@ Page {
                     }
 
                     Container {
-                        visible: backend.activeThreadOnline
+                        visible: backend.activeThreadOnline && !backend.bbmStyle
                         horizontalAlignment: HorizontalAlignment.Right
                         verticalAlignment: VerticalAlignment.Bottom
+                        rightMargin: backend.bbmStyle ? ui.du(0.4) : 0
+                        bottomMargin: backend.bbmStyle ? ui.du(0.4) : 0
                         preferredWidth: ui.du(2.0)
                         preferredHeight: ui.du(2.0)
                         layout: DockLayout {
                         }
                         ImageView {
                             imageSource: "asset:///icons/circle.png"
-                            filterColor: Color.create(backend.composerBarBg)
+                            filterColor: Color.create(backend.bbmStyle ? "#181818" : backend.composerBarBg)
                             loadEffect: ImageViewLoadEffect.None
                             horizontalAlignment: HorizontalAlignment.Fill
                             verticalAlignment: VerticalAlignment.Fill
@@ -837,20 +986,21 @@ Page {
                                 base: chatPage.emojiStyle
                                 fontSize: FontSize.Large
                                 fontWeight: FontWeight.Bold
-                                color: Color.create(backend.primaryText)
+                                color: Color.create(backend.bbmStyle ? "#FFFFFF" : backend.primaryText)
                             }
                         }
 
                         Container {
                             visible: backend.activeThreadEncrypted
                             leftPadding: ui.du(0.6)
-                            verticalAlignment: VerticalAlignment.Center
+                            bottomPadding: backend.bbmStyle ? ui.du(0.35) : 0
+                            verticalAlignment: backend.bbmStyle ? VerticalAlignment.Bottom : VerticalAlignment.Center
                             ImageView {
                                 imageSource: "asset:///icons/ic_lock.png"
-                                filterColor: Color.create(backend.secondaryText)
+                                filterColor: Color.create(backend.bbmStyle ? "#D1D5DB" : backend.secondaryText)
                                 loadEffect: ImageViewLoadEffect.None
-                                preferredWidth: ui.du(2.4)
-                                preferredHeight: ui.du(2.4)
+                                preferredWidth: backend.bbmStyle ? ui.du(3.4) : ui.du(2.4)
+                                preferredHeight: backend.bbmStyle ? ui.du(3.4) : ui.du(2.4)
                             }
                         }
                     }
@@ -861,7 +1011,7 @@ Page {
                         bottomMargin: 0
                         textStyle {
                             fontSize: FontSize.XSmall
-                            color: backend.activeThreadTypingText.length > 0 ? Color.create("#0084FF") : (backend.activeThreadOnline ? Color.create("#22C55E") : Color.create(backend.secondaryText))
+                            color: backend.activeThreadTypingText.length > 0 ? Color.create(backend.bbmStyle ? "#60A5FA" : "#0084FF") : (backend.activeThreadOnline ? Color.create("#22C55E") : Color.create(backend.bbmStyle ? "#D1D5DB" : backend.secondaryText))
                         }
                     }
                 }
@@ -896,6 +1046,7 @@ Page {
                     }
                 ]
                 ImageView {
+                    visible: !backend.bbmStyle
                     imageSource: "asset:///icons/circle.png"
                     filterColor: Color.create(backend.surfaceBg)
                     loadEffect: ImageViewLoadEffect.None
@@ -904,7 +1055,7 @@ Page {
                 }
                 ImageView {
                     imageSource: "asset:///icons/ic_call.png"
-                    filterColor: Color.create("#0084FF")
+                    filterColor: Color.create(backend.bbmStyle ? "#FFFFFF" : "#0084FF")
                     loadEffect: ImageViewLoadEffect.None
                     preferredWidth: ui.du(5.8)
                     preferredHeight: ui.du(5.8)
@@ -943,6 +1094,7 @@ Page {
                     }
                 ]
                 ImageView {
+                    visible: !backend.bbmStyle
                     imageSource: "asset:///icons/circle.png"
                     filterColor: Color.create(backend.surfaceBg)
                     loadEffect: ImageViewLoadEffect.None
@@ -951,7 +1103,7 @@ Page {
                 }
                 ImageView {
                     imageSource: "asset:///icons/ic_video_call.png"
-                    filterColor: Color.create("#0084FF")
+                    filterColor: Color.create(backend.bbmStyle ? "#FFFFFF" : "#0084FF")
                     loadEffect: ImageViewLoadEffect.None
                     preferredWidth: ui.du(5.4)
                     preferredHeight: ui.du(5.4)
@@ -986,6 +1138,7 @@ Page {
                     }
                 ]
                 ImageView {
+                    visible: !backend.bbmStyle
                     imageSource: "asset:///icons/circle.png"
                     filterColor: Color.create(backend.surfaceBg)
                     loadEffect: ImageViewLoadEffect.None
@@ -994,7 +1147,7 @@ Page {
                 }
                 ImageView {
                     imageSource: "asset:///icons/ic_info.png"
-                    filterColor: Color.create("#0084FF")
+                    filterColor: Color.create(backend.bbmStyle ? "#FFFFFF" : "#0084FF")
                     loadEffect: ImageViewLoadEffect.None
                     preferredWidth: ui.du(5.8)
                     preferredHeight: ui.du(5.8)
@@ -1006,8 +1159,8 @@ Page {
 
         Container {
             horizontalAlignment: HorizontalAlignment.Fill
-            preferredHeight: backend.lightMode ? ui.px(2) : ui.px(1)
-            background: Color.create(backend.dividerColor)
+            preferredHeight: ui.du(0.45)
+            background: Color.create("#0084FF")
         }
 
         Container {
@@ -1179,6 +1332,23 @@ Page {
             property bool bulkSelectMode: chatPage.bulkSelectMode
             property string highlightedId: backend.highlightedMessageId
             property string accentColor: backend.activeThreadAccentColor
+            function blendHex(hexA, hexB, ratio) {
+                var a = (hexA && hexA.length === 7 && hexA.charAt(0) === "#") ? hexA : "#0084FF";
+                var b = (hexB && hexB.length === 7 && hexB.charAt(0) === "#") ? hexB : "#FFFFFF";
+                var rA = parseInt(a.substr(1, 2), 16), gA = parseInt(a.substr(3, 2), 16), bA = parseInt(a.substr(5, 2), 16);
+                var rB = parseInt(b.substr(1, 2), 16), gB = parseInt(b.substr(3, 2), 16), bB = parseInt(b.substr(5, 2), 16);
+                var r = Math.round(rA * ratio + rB * (1.0 - ratio));
+                var g = Math.round(gA * ratio + gB * (1.0 - ratio));
+                var bl = Math.round(bA * ratio + bB * (1.0 - ratio));
+                var toHex = function(v) { var s = v.toString(16); return s.length < 2 ? "0" + s : s; };
+                return "#" + toHex(r) + toHex(g) + toHex(bl);
+            }
+            property string bbmOutBg: backend.lightMode ? "#FFFFFF" : "#24272D"
+            property string bbmOutBorder: backend.lightMode ? "#CBD5E1" : "#3B404C"
+            property string bbmInBg: backend.lightMode ? "#FFFFFF" : msgList.blendHex(msgList.accentColor, "#16191F", 0.26)
+            property string bbmInBorder: backend.lightMode ? "#CBD5E1" : msgList.blendHex(msgList.accentColor, "#16191F", 0.48)
+            property string bbmOutLinkBg: backend.lightMode ? "#F1F5F9" : "#1B1E24"
+            property string bbmInLinkBg: backend.lightMode ? "#F1F5F9" : msgList.blendHex(msgList.accentColor, "#16191F", 0.38)
             property variant waveColorSelf: Color.create("#FFFFFF")
             property variant waveColorActive: msgList.accentColor.length > 0 ? Color.create(msgList.accentColor) : Color.create("#0084FF")
             property variant waveColorIdle: Color.create(backend.primaryText)
@@ -1209,6 +1379,8 @@ Page {
             }
             property string pendingVideoId: chatPage.pendingVideoMsgId
             property real bubbleMaxW: Math.round(chatPage.pageWidth * 5.0 / 9.0)
+            property real bbmBubbleW: Math.round(chatPage.pageWidth * 0.82)
+            property real bbmAvatarSize: ui.du(backend.fontSizeLevel == 0 ? 6.2 : (backend.fontSizeLevel == 2 ? 7.4 : (backend.fontSizeLevel == 3 ? 8.0 : (backend.fontSizeLevel == 4 ? 8.6 : 6.8))))
             scrollRole: chatPage.emojiPickerOpen ? ScrollRole.None : ScrollRole.Main
             horizontalAlignment: HorizontalAlignment.Fill
             verticalAlignment: VerticalAlignment.Fill
@@ -1627,8 +1799,8 @@ Page {
                         }
 
                         Container {
-                            preferredWidth: msgRow.ListItem.view.bubbleMaxW
-                            maxWidth: msgRow.ListItem.view.bubbleMaxW
+                            preferredWidth: pollRow.ListItem.view ? pollRow.ListItem.view.bubbleMaxW : ui.du(60)
+                            maxWidth: pollRow.ListItem.view ? pollRow.ListItem.view.bubbleMaxW : ui.du(60)
                             layout: DockLayout {
                             }
 
@@ -1642,24 +1814,39 @@ Page {
 
                             Container {
                                 horizontalAlignment: HorizontalAlignment.Fill
-                                leftPadding: ui.du(1.4)
-                                rightPadding: ui.du(1.4)
-                                topPadding: ui.du(1.0)
-                                bottomPadding: ui.du(1.0)
+                                leftPadding: ui.du(1.6)
+                                rightPadding: ui.du(1.6)
+                                topPadding: ui.du(1.3)
+                                bottomPadding: ui.du(1.2)
                                 layout: StackLayout {
                                     orientation: LayoutOrientation.TopToBottom
                                 }
 
-                                Label {
+                                Container {
                                     horizontalAlignment: HorizontalAlignment.Fill
-                                    text: backend.i18n.pollTitle
-                                    topMargin: 0
-                                    bottomMargin: ui.du(0.25)
-                                    textStyle {
-                                        fontSize: FontSize.XXSmall
-                                        fontWeight: FontWeight.Bold
-                                        color: Color.create("#2563EB")
-                                        textAlign: TextAlign.Center
+                                    layout: StackLayout {
+                                        orientation: LayoutOrientation.LeftToRight
+                                    }
+                                    Label {
+                                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                        text: (backend.i18n.pollTitle || "POLL") + ((ListItemData.poll_total_votes || 0) > 0 ? (" \u00B7 " + ListItemData.poll_total_votes) : "")
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        textStyle {
+                                            fontSize: FontSize.XXSmall
+                                            fontWeight: FontWeight.Bold
+                                            color: Color.create("#0084FF")
+                                        }
+                                    }
+                                    Label {
+                                        visible: ListItemData.timeLabel && ListItemData.timeLabel.length > 0
+                                        text: ListItemData.timeLabel || ""
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        textStyle {
+                                            fontSize: FontSize.XXSmall
+                                            color: Color.create(backend.secondaryText)
+                                        }
                                     }
                                 }
 
@@ -1668,57 +1855,418 @@ Page {
                                     text: ListItemData.poll_question && ListItemData.poll_question.length > 0 ? ListItemData.poll_question : (ListItemData.text || "")
                                     textFormat: TextFormat.Plain
                                     multiline: true
-                                    topMargin: 0
-                                    bottomMargin: 0
+                                    topMargin: ui.du(0.4)
+                                    bottomMargin: ui.du(0.6)
                                     textStyle {
                                         base: pollRow.ListItem.view.emojiStyle
-                                        fontSize: FontSize.Small
+                                        fontSize: FontSize.Medium
                                         fontWeight: FontWeight.Bold
-                                        color: Color.create(backend.incomingText)
-                                        textAlign: TextAlign.Center
-                                    }
-                                }
-
-                                Label {
-                                    visible: ListItemData.poll_options_summary && ListItemData.poll_options_summary.length > 0
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    text: ListItemData.poll_options_summary || ""
-                                    textFormat: TextFormat.Plain
-                                    multiline: true
-                                    topMargin: ui.du(0.6)
-                                    bottomMargin: 0
-                                    textStyle {
-                                        base: pollRow.ListItem.view.emojiStyle
-                                        fontSize: backend.fontSizeLevel == 0 ? FontSize.Small : (backend.fontSizeLevel == 2 ? FontSize.Large : (backend.fontSizeLevel == 3 ? FontSize.XLarge : (backend.fontSizeLevel == 4 ? FontSize.XXLarge : FontSize.Medium)))
                                         color: Color.create(backend.incomingText)
                                     }
                                 }
 
                                 Container {
-                                    visible: ListItemData.poll_id && ListItemData.poll_id.length > 0 && ListItemData.poll_options && ListItemData.poll_options.length > 0
-                                    topPadding: ui.du(0.85)
+                                    visible: ListItemData.poll_options && ListItemData.poll_options.length > 0
                                     horizontalAlignment: HorizontalAlignment.Fill
-                                    Button {
+                                    topPadding: ui.du(0.55)
+                                    bottomPadding: ui.du(0.45)
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                pollRow.ListItem.view.openPollVote(ListItemData.poll_id, ListItemData.poll_question || "", ListItemData.poll_options);
+                                            }
+                                        }
+                                    ]
+                                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                    Container {
                                         horizontalAlignment: HorizontalAlignment.Fill
-                                        text: backend.i18n.vote
-                                        enabled: backend.connected
-                                        focusPolicy: FocusPolicy.None
-                                        onClicked: {
-                                            pollRow.ListItem.view.openPollVote(ListItemData.poll_id, ListItemData.poll_question || "", ListItemData.poll_options);
+                                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                        Container {
+                                            preferredWidth: ui.du(3.0)
+                                            preferredHeight: ui.du(3.0)
+                                            rightMargin: ui.du(0.9)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            leftPadding: ui.px(3)
+                                            rightPadding: ui.px(3)
+                                            topPadding: ui.px(3)
+                                            bottomPadding: ui.px(3)
+                                            background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 0 && ListItemData.poll_options[0].selected) ? "#0084FF" : (backend.lightMode ? "#94A3B8" : "#6B7280"))
+                                            layout: DockLayout {}
+                                            Container {
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                                background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 0 && ListItemData.poll_options[0].selected) ? "#0084FF" : backend.incomingBubbleBg)
+                                                layout: DockLayout {}
+                                                ImageView {
+                                                    visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 0 && ListItemData.poll_options[0].selected)
+                                                    imageSource: "asset:///icons/ic_check.png"
+                                                    filterColor: Color.White
+                                                    loadEffect: ImageViewLoadEffect.None
+                                                    preferredWidth: ui.du(2.2)
+                                                    preferredHeight: ui.du(2.2)
+                                                    horizontalAlignment: HorizontalAlignment.Center
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                }
+                                            }
+                                        }
+                                        Label {
+                                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: (ListItemData.poll_options && ListItemData.poll_options.length > 0) ? (ListItemData.poll_options[0].text || "") : ""
+                                            textFormat: TextFormat.Plain
+                                            multiline: true
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                base: pollRow.ListItem.view.emojiStyle
+                                                fontSize: FontSize.Small
+                                                fontWeight: (ListItemData.poll_options && ListItemData.poll_options.length > 0 && ListItemData.poll_options[0].selected) ? FontWeight.Bold : FontWeight.Normal
+                                                color: Color.create(backend.incomingText)
+                                            }
+                                        }
+                                        Label {
+                                            visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 0 && (ListItemData.poll_options[0].votes || 0) > 0)
+                                            leftMargin: ui.du(0.8)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: (ListItemData.poll_options && ListItemData.poll_options.length > 0) ? (ListItemData.poll_options[0].votes + " (" + (ListItemData.poll_options[0].pct || 0) + "%)") : ""
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle { fontSize: FontSize.XXSmall; fontWeight: FontWeight.Bold; color: Color.create(backend.secondaryText) }
+                                        }
+                                    }
+                                    Container {
+                                        topMargin: ui.du(0.45)
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        preferredHeight: ui.du(0.8)
+                                        background: Color.create(backend.lightMode ? "#E5E7EB" : "#3A3B3C")
+                                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                        Container {
+                                            visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 0 && (ListItemData.poll_options[0].pct || 0) > 0)
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            layoutProperties: StackLayoutProperties { spaceQuota: (ListItemData.poll_options && ListItemData.poll_options.length > 0) ? Math.max(1, ListItemData.poll_options[0].pct || 0) : 1 }
+                                            background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 0 && ListItemData.poll_options[0].selected) ? "#0084FF" : (backend.lightMode ? "#93C5FD" : "#6B7280"))
+                                        }
+                                        Container {
+                                            visible: !(ListItemData.poll_options && ListItemData.poll_options.length > 0 && (ListItemData.poll_options[0].pct || 0) >= 100)
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            layoutProperties: StackLayoutProperties { spaceQuota: (ListItemData.poll_options && ListItemData.poll_options.length > 0) ? Math.max(1, 100 - (ListItemData.poll_options[0].pct || 0)) : 100 }
+                                        }
+                                    }
+                                }
+
+                                Container {
+                                    visible: ListItemData.poll_options && ListItemData.poll_options.length > 1
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    topPadding: ui.du(0.55)
+                                    bottomPadding: ui.du(0.45)
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                pollRow.ListItem.view.openPollVote(ListItemData.poll_id, ListItemData.poll_question || "", ListItemData.poll_options);
+                                            }
+                                        }
+                                    ]
+                                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                    Container {
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                        Container {
+                                            preferredWidth: ui.du(3.0)
+                                            preferredHeight: ui.du(3.0)
+                                            rightMargin: ui.du(0.9)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            leftPadding: ui.px(3)
+                                            rightPadding: ui.px(3)
+                                            topPadding: ui.px(3)
+                                            bottomPadding: ui.px(3)
+                                            background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 1 && ListItemData.poll_options[1].selected) ? "#0084FF" : (backend.lightMode ? "#94A3B8" : "#6B7280"))
+                                            layout: DockLayout {}
+                                            Container {
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                                background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 1 && ListItemData.poll_options[1].selected) ? "#0084FF" : backend.incomingBubbleBg)
+                                                layout: DockLayout {}
+                                                ImageView {
+                                                    visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 1 && ListItemData.poll_options[1].selected)
+                                                    imageSource: "asset:///icons/ic_check.png"
+                                                    filterColor: Color.White
+                                                    loadEffect: ImageViewLoadEffect.None
+                                                    preferredWidth: ui.du(2.2)
+                                                    preferredHeight: ui.du(2.2)
+                                                    horizontalAlignment: HorizontalAlignment.Center
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                }
+                                            }
+                                        }
+                                        Label {
+                                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: (ListItemData.poll_options && ListItemData.poll_options.length > 1) ? (ListItemData.poll_options[1].text || "") : ""
+                                            textFormat: TextFormat.Plain
+                                            multiline: true
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                base: pollRow.ListItem.view.emojiStyle
+                                                fontSize: FontSize.Small
+                                                fontWeight: (ListItemData.poll_options && ListItemData.poll_options.length > 1 && ListItemData.poll_options[1].selected) ? FontWeight.Bold : FontWeight.Normal
+                                                color: Color.create(backend.incomingText)
+                                            }
+                                        }
+                                        Label {
+                                            visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 1 && (ListItemData.poll_options[1].votes || 0) > 0)
+                                            leftMargin: ui.du(0.8)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: (ListItemData.poll_options && ListItemData.poll_options.length > 1) ? (ListItemData.poll_options[1].votes + " (" + (ListItemData.poll_options[1].pct || 0) + "%)") : ""
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle { fontSize: FontSize.XXSmall; fontWeight: FontWeight.Bold; color: Color.create(backend.secondaryText) }
+                                        }
+                                    }
+                                    Container {
+                                        topMargin: ui.du(0.45)
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        preferredHeight: ui.du(0.8)
+                                        background: Color.create(backend.lightMode ? "#E5E7EB" : "#3A3B3C")
+                                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                        Container {
+                                            visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 1 && (ListItemData.poll_options[1].pct || 0) > 0)
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            layoutProperties: StackLayoutProperties { spaceQuota: (ListItemData.poll_options && ListItemData.poll_options.length > 1) ? Math.max(1, ListItemData.poll_options[1].pct || 0) : 1 }
+                                            background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 1 && ListItemData.poll_options[1].selected) ? "#0084FF" : (backend.lightMode ? "#93C5FD" : "#6B7280"))
+                                        }
+                                        Container {
+                                            visible: !(ListItemData.poll_options && ListItemData.poll_options.length > 1 && (ListItemData.poll_options[1].pct || 0) >= 100)
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            layoutProperties: StackLayoutProperties { spaceQuota: (ListItemData.poll_options && ListItemData.poll_options.length > 1) ? Math.max(1, 100 - (ListItemData.poll_options[1].pct || 0)) : 100 }
+                                        }
+                                    }
+                                }
+
+                                Container {
+                                    visible: ListItemData.poll_options && ListItemData.poll_options.length > 2
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    topPadding: ui.du(0.55)
+                                    bottomPadding: ui.du(0.45)
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                pollRow.ListItem.view.openPollVote(ListItemData.poll_id, ListItemData.poll_question || "", ListItemData.poll_options);
+                                            }
+                                        }
+                                    ]
+                                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                    Container {
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                        Container {
+                                            preferredWidth: ui.du(3.0)
+                                            preferredHeight: ui.du(3.0)
+                                            rightMargin: ui.du(0.9)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            leftPadding: ui.px(3)
+                                            rightPadding: ui.px(3)
+                                            topPadding: ui.px(3)
+                                            bottomPadding: ui.px(3)
+                                            background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 2 && ListItemData.poll_options[2].selected) ? "#0084FF" : (backend.lightMode ? "#94A3B8" : "#6B7280"))
+                                            layout: DockLayout {}
+                                            Container {
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                                background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 2 && ListItemData.poll_options[2].selected) ? "#0084FF" : backend.incomingBubbleBg)
+                                                layout: DockLayout {}
+                                                ImageView {
+                                                    visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 2 && ListItemData.poll_options[2].selected)
+                                                    imageSource: "asset:///icons/ic_check.png"
+                                                    filterColor: Color.White
+                                                    loadEffect: ImageViewLoadEffect.None
+                                                    preferredWidth: ui.du(2.2)
+                                                    preferredHeight: ui.du(2.2)
+                                                    horizontalAlignment: HorizontalAlignment.Center
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                }
+                                            }
+                                        }
+                                        Label {
+                                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: (ListItemData.poll_options && ListItemData.poll_options.length > 2) ? (ListItemData.poll_options[2].text || "") : ""
+                                            textFormat: TextFormat.Plain
+                                            multiline: true
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                base: pollRow.ListItem.view.emojiStyle
+                                                fontSize: FontSize.Small
+                                                fontWeight: (ListItemData.poll_options && ListItemData.poll_options.length > 2 && ListItemData.poll_options[2].selected) ? FontWeight.Bold : FontWeight.Normal
+                                                color: Color.create(backend.incomingText)
+                                            }
+                                        }
+                                        Label {
+                                            visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 2 && (ListItemData.poll_options[2].votes || 0) > 0)
+                                            leftMargin: ui.du(0.8)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: (ListItemData.poll_options && ListItemData.poll_options.length > 2) ? (ListItemData.poll_options[2].votes + " (" + (ListItemData.poll_options[2].pct || 0) + "%)") : ""
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle { fontSize: FontSize.XXSmall; fontWeight: FontWeight.Bold; color: Color.create(backend.secondaryText) }
+                                        }
+                                    }
+                                    Container {
+                                        topMargin: ui.du(0.45)
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        preferredHeight: ui.du(0.8)
+                                        background: Color.create(backend.lightMode ? "#E5E7EB" : "#3A3B3C")
+                                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                        Container {
+                                            visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 2 && (ListItemData.poll_options[2].pct || 0) > 0)
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            layoutProperties: StackLayoutProperties { spaceQuota: (ListItemData.poll_options && ListItemData.poll_options.length > 2) ? Math.max(1, ListItemData.poll_options[2].pct || 0) : 1 }
+                                            background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 2 && ListItemData.poll_options[2].selected) ? "#0084FF" : (backend.lightMode ? "#93C5FD" : "#6B7280"))
+                                        }
+                                        Container {
+                                            visible: !(ListItemData.poll_options && ListItemData.poll_options.length > 2 && (ListItemData.poll_options[2].pct || 0) >= 100)
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            layoutProperties: StackLayoutProperties { spaceQuota: (ListItemData.poll_options && ListItemData.poll_options.length > 2) ? Math.max(1, 100 - (ListItemData.poll_options[2].pct || 0)) : 100 }
+                                        }
+                                    }
+                                }
+
+                                Container {
+                                    visible: ListItemData.poll_options && ListItemData.poll_options.length > 3
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    topPadding: ui.du(0.55)
+                                    bottomPadding: ui.du(0.45)
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                pollRow.ListItem.view.openPollVote(ListItemData.poll_id, ListItemData.poll_question || "", ListItemData.poll_options);
+                                            }
+                                        }
+                                    ]
+                                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                    Container {
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                        Container {
+                                            preferredWidth: ui.du(3.0)
+                                            preferredHeight: ui.du(3.0)
+                                            rightMargin: ui.du(0.9)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            leftPadding: ui.px(3)
+                                            rightPadding: ui.px(3)
+                                            topPadding: ui.px(3)
+                                            bottomPadding: ui.px(3)
+                                            background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 3 && ListItemData.poll_options[3].selected) ? "#0084FF" : (backend.lightMode ? "#94A3B8" : "#6B7280"))
+                                            layout: DockLayout {}
+                                            Container {
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                                background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 3 && ListItemData.poll_options[3].selected) ? "#0084FF" : backend.incomingBubbleBg)
+                                                layout: DockLayout {}
+                                                ImageView {
+                                                    visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 3 && ListItemData.poll_options[3].selected)
+                                                    imageSource: "asset:///icons/ic_check.png"
+                                                    filterColor: Color.White
+                                                    loadEffect: ImageViewLoadEffect.None
+                                                    preferredWidth: ui.du(2.2)
+                                                    preferredHeight: ui.du(2.2)
+                                                    horizontalAlignment: HorizontalAlignment.Center
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                }
+                                            }
+                                        }
+                                        Label {
+                                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: (ListItemData.poll_options && ListItemData.poll_options.length > 3) ? (ListItemData.poll_options[3].text || "") : ""
+                                            textFormat: TextFormat.Plain
+                                            multiline: true
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                base: pollRow.ListItem.view.emojiStyle
+                                                fontSize: FontSize.Small
+                                                fontWeight: (ListItemData.poll_options && ListItemData.poll_options.length > 3 && ListItemData.poll_options[3].selected) ? FontWeight.Bold : FontWeight.Normal
+                                                color: Color.create(backend.incomingText)
+                                            }
+                                        }
+                                        Label {
+                                            visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 3 && (ListItemData.poll_options[3].votes || 0) > 0)
+                                            leftMargin: ui.du(0.8)
+                                            verticalAlignment: VerticalAlignment.Center
+                                            text: (ListItemData.poll_options && ListItemData.poll_options.length > 3) ? (ListItemData.poll_options[3].votes + " (" + (ListItemData.poll_options[3].pct || 0) + "%)") : ""
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle { fontSize: FontSize.XXSmall; fontWeight: FontWeight.Bold; color: Color.create(backend.secondaryText) }
+                                        }
+                                    }
+                                    Container {
+                                        topMargin: ui.du(0.45)
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        preferredHeight: ui.du(0.8)
+                                        background: Color.create(backend.lightMode ? "#E5E7EB" : "#3A3B3C")
+                                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                        Container {
+                                            visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 3 && (ListItemData.poll_options[3].pct || 0) > 0)
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            layoutProperties: StackLayoutProperties { spaceQuota: (ListItemData.poll_options && ListItemData.poll_options.length > 3) ? Math.max(1, ListItemData.poll_options[3].pct || 0) : 1 }
+                                            background: Color.create((ListItemData.poll_options && ListItemData.poll_options.length > 3 && ListItemData.poll_options[3].selected) ? "#0084FF" : (backend.lightMode ? "#93C5FD" : "#6B7280"))
+                                        }
+                                        Container {
+                                            visible: !(ListItemData.poll_options && ListItemData.poll_options.length > 3 && (ListItemData.poll_options[3].pct || 0) >= 100)
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            layoutProperties: StackLayoutProperties { spaceQuota: (ListItemData.poll_options && ListItemData.poll_options.length > 3) ? Math.max(1, 100 - (ListItemData.poll_options[3].pct || 0)) : 100 }
                                         }
                                     }
                                 }
 
                                 Label {
-                                    visible: ListItemData.timeLabel && ListItemData.timeLabel.length > 0
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    text: ListItemData.timeLabel || ""
-                                    topMargin: ui.du(0.55)
+                                    visible: !!(ListItemData.poll_options && ListItemData.poll_options.length > 4)
+                                    text: (ListItemData.poll_options && ListItemData.poll_options.length > 4) ? ("+" + (ListItemData.poll_options.length - 4)) : ""
+                                    topMargin: ui.du(0.35)
                                     bottomMargin: 0
                                     textStyle {
                                         fontSize: FontSize.XXSmall
+                                        fontWeight: FontWeight.Bold
                                         color: Color.create(backend.secondaryText)
-                                        textAlign: TextAlign.Center
+                                    }
+                                }
+
+                                Container {
+                                    visible: ListItemData.poll_id && ListItemData.poll_id.length > 0 && ListItemData.poll_options && ListItemData.poll_options.length > 0
+                                    topMargin: ui.du(0.9)
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    preferredHeight: ui.du(6.4)
+                                    opacity: backend.connected ? 1.0 : 0.55
+                                    layout: DockLayout {}
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                if (backend.connected) {
+                                                    pollRow.ListItem.view.openPollVote(ListItemData.poll_id, ListItemData.poll_question || "", ListItemData.poll_options);
+                                                }
+                                            }
+                                        }
+                                    ]
+                                    ImageView {
+                                        imageSource: "asset:///icons/bubble.amd"
+                                        filterColor: Color.create("#0084FF")
+                                        loadEffect: ImageViewLoadEffect.None
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
+                                    Label {
+                                        text: backend.i18n.vote
+                                        horizontalAlignment: HorizontalAlignment.Center
+                                        verticalAlignment: VerticalAlignment.Center
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        textStyle {
+                                            fontSize: FontSize.Small
+                                            fontWeight: FontWeight.Bold
+                                            color: Color.White
+                                        }
                                     }
                                 }
                             }
@@ -1736,10 +2284,10 @@ Page {
                     Container {
                         id: msgRow
                         horizontalAlignment: HorizontalAlignment.Fill
-                        leftPadding: ui.du(1.4)
-                        rightPadding: ui.du(1.4)
-                        topPadding: ListItemData.grouped_above ? ui.du(0.2) : ui.du(0.95)
-                        bottomPadding: ListItemData.grouped_below ? ui.du(0.15) : ui.du(0.4)
+                        leftPadding: backend.bbmStyle ? ui.du(2.4) : ui.du(1.4)
+                        rightPadding: backend.bbmStyle ? ui.du(2.4) : ui.du(1.4)
+                        topPadding: ListItemData.grouped_above ? (backend.bbmStyle ? 0 : ui.du(0.2)) : ui.du(0.95)
+                        bottomPadding: ListItemData.grouped_below ? (backend.bbmStyle ? 0 : ui.du(0.15)) : ui.du(0.4)
                         background: (msgRow.ListItem.view && ((msgRow.ListItem.view.bulkSelectMode && msgRow.ListItem.selected) || (msgRow.ListItem.view.highlightedId.length > 0 && ListItemData.id === msgRow.ListItem.view.highlightedId))) ? Color.create(backend.lightMode ? "#DBEAFE" : "#172554") : Color.Transparent
                         layout: StackLayout {
                             orientation: LayoutOrientation.LeftToRight
@@ -1768,7 +2316,21 @@ Page {
                                         enabled: backend.connected && ListItemData.id && ListItemData.id.length > 0 && ListItemData.kind != "unsent"
                                         onTriggered: {
                                             var sName = ListItemData.is_self ? backend.i18n.youWord : (ListItemData.sender_name || "");
-                                            msgRow.ListItem.view.replyMsg(ListItemData.id, sName, ListItemData.text || "");
+                                            var rText = ListItemData.text || "";
+                                            if (!rText || rText.length === 0) {
+                                                if (ListItemData.is_gif) {
+                                                    rText = "[" + backend.i18n.attachGif + "]";
+                                                } else if (ListItemData.is_video) {
+                                                    rText = "[" + backend.i18n.attachVideo + "]";
+                                                } else if (ListItemData.is_audio) {
+                                                    rText = "[" + backend.i18n.attachVoice + "]";
+                                                } else if (ListItemData.image_url && ListItemData.image_url.length > 0) {
+                                                    rText = "[" + backend.i18n.attachImage + "]";
+                                                } else if (ListItemData.file_name && ListItemData.file_name.length > 0) {
+                                                    rText = "[" + backend.i18n.attachFile + "] " + ListItemData.file_name;
+                                                }
+                                            }
+                                            msgRow.ListItem.view.replyMsg(ListItemData.id, sName, rText);
                                         }
                                     },
                                     ActionItem {
@@ -1866,7 +2428,7 @@ Page {
                         }
 
                         Container {
-                            visible: ListItemData.is_self
+                            visible: backend.bbmStyle ? !ListItemData.is_self : ListItemData.is_self
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
@@ -1878,15 +2440,20 @@ Page {
                             }
 
                             Container {
-                                bottomPadding: (ListItemData.reactionsText && ListItemData.reactionsText.length > 0) ? ui.du(2.5) : 0
-                                rightPadding: (ListItemData.reactionsText && ListItemData.reactionsText.length > 0) ? ui.du(0.6) : 0
+                                bottomPadding: (!bubbleWrap.bbmCard && ListItemData.reactionsText && ListItemData.reactionsText.length > 0) ? ui.du(2.5) : 0
+                                rightPadding: (!bubbleWrap.bbmCard && ListItemData.reactionsText && ListItemData.reactionsText.length > 0) ? ui.du(0.6) : 0
 
                         Container {
                             id: bubbleWrap
-                            property bool noBubbleBg: !!ListItemData.photo_only && !(ListItemData.reply_to_id && ListItemData.reply_to_id.length > 0) && !(ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0)
+                            property bool isBbmMediaCard: backend.bbmStyle && ListItemData.kind != "sticker" && ((ListItemData.image_url && ListItemData.image_url.length > 0) || !!ListItemData.is_video || (!ListItemData.is_audio && (ListItemData.kind == "file" || (ListItemData.file_name && ListItemData.file_name.length > 0) || (ListItemData.file_path && ListItemData.file_path.length > 0))))
+                            property bool isBbmSpecialCard: bubbleWrap.isBbmMediaCard || !!ListItemData.is_gif || !!ListItemData.is_audio || ListItemData.kind == "call" || ListItemData.kind == "location" || ListItemData.kind == "poll"
+                            property bool noBubbleBg: (ListItemData.kind == "sticker") || (!backend.bbmStyle && !!ListItemData.photo_only && !(ListItemData.reply_to_id && ListItemData.reply_to_id.length > 0) && !(ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0))
                             property bool hasTail: !ListItemData.grouped_below && !ListItemData.photo_only
-                            maxWidth: msgRow.ListItem.view.bubbleMaxW
-                            layout: DockLayout {
+                            property bool bbmCard: backend.bbmStyle && ListItemData.kind != "sticker"
+                            minWidth: bubbleWrap.bbmCard ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmBubbleW : ui.du(70)) : 0
+                            maxWidth: bubbleWrap.bbmCard ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmBubbleW : ui.du(70)) : (msgRow.ListItem.view ? msgRow.ListItem.view.bubbleMaxW : ui.du(60))
+                            layout: StackLayout {
+                                orientation: LayoutOrientation.TopToBottom
                             }
                             gestureHandlers: [
                                 DoubleTapHandler {
@@ -1898,43 +2465,218 @@ Page {
                                 }
                             ]
 
-                            ImageView {
-                                visible: !bubbleWrap.noBubbleBg && ListItemData.is_self && (!msgRow.ListItem.view || msgRow.ListItem.view.accentColor === "#0084FF")
-                                imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_out_tail_glow.amd" : "asset:///icons/msg_box_glow.amd"
-                                loadEffect: ImageViewLoadEffect.None
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                verticalAlignment: VerticalAlignment.Fill
-                            }
-
-                            ImageView {
-                                visible: !bubbleWrap.noBubbleBg && ListItemData.is_self && msgRow.ListItem.view && msgRow.ListItem.view.accentColor !== "#0084FF"
-                                imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_out_tail.amd" : "asset:///icons/msg_box.amd"
-                                filterColor: Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF")
-                                loadEffect: ImageViewLoadEffect.None
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                verticalAlignment: VerticalAlignment.Fill
-                            }
-
-                            ImageView {
-                                visible: !bubbleWrap.noBubbleBg && !ListItemData.is_self
-                                imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_in_tail.amd" : "asset:///icons/msg_box.amd"
-                                filterColor: Color.create(backend.incomingBubbleBg)
-                                loadEffect: ImageViewLoadEffect.None
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                verticalAlignment: VerticalAlignment.Fill
-                            }
-
                             Container {
-                                leftPadding: bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : ui.du(1.35))
-                                rightPadding: bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : ui.du(1.35))
-                                topPadding: bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : ui.du(0.85))
-                                bottomPadding: (bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : (ListItemData.show_time ? ui.du(0.75) : ui.du(0.85)))) + (bubbleWrap.hasTail ? ui.px(16) : 0)
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.TopToBottom
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                layout: DockLayout {
+                                }
+
+                                ImageView {
+                                    visible: !backend.bbmStyle && !bubbleWrap.noBubbleBg && ListItemData.is_self && (!msgRow.ListItem.view || msgRow.ListItem.view.accentColor === "#0084FF")
+                                    imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_out_tail_glow.amd" : "asset:///icons/msg_box_glow.amd"
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Fill
+                                }
+
+                                ImageView {
+                                    visible: !backend.bbmStyle && !bubbleWrap.noBubbleBg && ListItemData.is_self && msgRow.ListItem.view && msgRow.ListItem.view.accentColor !== "#0084FF"
+                                    imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_out_tail.amd" : "asset:///icons/msg_box.amd"
+                                    filterColor: Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF")
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Fill
+                                }
+
+                                ImageView {
+                                    visible: !backend.bbmStyle && !bubbleWrap.noBubbleBg && !ListItemData.is_self
+                                    imageSource: bubbleWrap.hasTail ? "asset:///icons/msg_in_tail.amd" : "asset:///icons/msg_box.amd"
+                                    filterColor: Color.create(backend.incomingBubbleBg)
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Fill
+                                }
+
+                                ImageView {
+                                    visible: bubbleWrap.bbmCard
+                                    imageSource: "asset:///icons/bbm_card.amd"
+                                    filterColor: Color.create(ListItemData.is_self ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmOutBg : "#D6EBFF") : (msgRow.ListItem.view ? msgRow.ListItem.view.bbmInBg : "#F0F2F5"))
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Fill
+                                }
+
+                                ImageView {
+                                    visible: bubbleWrap.bbmCard && !ListItemData.grouped_above
+                                    imageSource: "asset:///icons/bbm_card_border.amd"
+                                    filterColor: Color.create(ListItemData.is_self ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmOutBorder : "#A6D4FF") : (msgRow.ListItem.view ? msgRow.ListItem.view.bbmInBorder : "#D0D7DE"))
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Fill
+                                }
+
+                                // Side borders for grouped BBM continuation rows (no horizontal seam on top)
+                                Container {
+                                    visible: bubbleWrap.bbmCard && ListItemData.grouped_above
+                                    horizontalAlignment: HorizontalAlignment.Left
+                                    verticalAlignment: VerticalAlignment.Fill
+                                    preferredWidth: ui.px(1)
+                                    background: Color.create(ListItemData.is_self ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmOutBorder : "#A6D4FF") : (msgRow.ListItem.view ? msgRow.ListItem.view.bbmInBorder : "#D0D7DE"))
+                                }
+                                Container {
+                                    visible: bubbleWrap.bbmCard && ListItemData.grouped_above
+                                    horizontalAlignment: HorizontalAlignment.Right
+                                    verticalAlignment: VerticalAlignment.Fill
+                                    preferredWidth: ui.px(1)
+                                    background: Color.create(ListItemData.is_self ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmOutBorder : "#A6D4FF") : (msgRow.ListItem.view ? msgRow.ListItem.view.bbmInBorder : "#D0D7DE"))
                                 }
 
                                 Container {
-                                    visible: !ListItemData.is_self && !backend.activeThreadCanCall && !ListItemData.grouped_above
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    leftPadding: bubbleWrap.noBubbleBg ? 0 : ((!bubbleWrap.bbmCard && ListItemData.photo_only) ? ui.du(0.45) : ui.du(1.35))
+                                    rightPadding: bubbleWrap.noBubbleBg ? 0 : ((!bubbleWrap.bbmCard && ListItemData.photo_only) ? ui.du(0.45) : ui.du(1.35))
+                                    topPadding: bubbleWrap.noBubbleBg ? 0 : (bubbleWrap.bbmCard ? ((ListItemData.grouped_above && !bubbleWrap.isBbmMediaCard) ? ui.du(0.3) : ui.du(0.85)) : (ListItemData.photo_only ? ui.du(0.45) : ui.du(0.85)))
+                                    bottomPadding: bubbleWrap.bbmCard ? (ListItemData.grouped_below ? ui.du(0.35) : ui.du(0.85)) : ((bubbleWrap.noBubbleBg ? 0 : (ListItemData.photo_only ? ui.du(0.45) : (ListItemData.show_time ? ui.du(0.75) : ui.du(0.85)))) + (bubbleWrap.hasTail ? ui.px(16) : 0))
+                                    layout: StackLayout {
+                                        orientation: LayoutOrientation.LeftToRight
+                                    }
+
+                                    // BBM outgoing square avatar on left edge (first row of group only, hidden on special cards)
+                                    Container {
+                                        visible: bubbleWrap.bbmCard && ListItemData.is_self && !ListItemData.grouped_above && !bubbleWrap.isBbmSpecialCard
+                                        preferredWidth: msgRow.ListItem.view ? msgRow.ListItem.view.bbmAvatarSize : ui.du(6.8)
+                                        preferredHeight: msgRow.ListItem.view ? msgRow.ListItem.view.bbmAvatarSize : ui.du(6.8)
+                                        maxHeight: msgRow.ListItem.view ? msgRow.ListItem.view.bbmAvatarSize : ui.du(6.8)
+                                        rightMargin: ui.du(1.1)
+                                        verticalAlignment: VerticalAlignment.Top
+                                        clipContentToBounds: true
+                                        background: Color.create(backend.lightMode ? "#CBD5E1" : "#374151")
+                                        layout: DockLayout {
+                                        }
+                                        Container {
+                                            visible: !(ListItemData.sender_avatar_url && ListItemData.sender_avatar_url.length > 0)
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            background: Color.create("#4B5563")
+                                            layout: DockLayout {
+                                            }
+                                            Label {
+                                                text: ListItemData.sender_initials || "?"
+                                                horizontalAlignment: HorizontalAlignment.Center
+                                                verticalAlignment: VerticalAlignment.Center
+                                                topMargin: 0
+                                                bottomMargin: 0
+                                                textStyle {
+                                                    fontSize: FontSize.Small
+                                                    fontWeight: FontWeight.Bold
+                                                    color: Color.White
+                                                }
+                                            }
+                                        }
+                                        ImageView {
+                                            visible: ListItemData.sender_avatar_url && ListItemData.sender_avatar_url.length > 0
+                                            imageSource: ListItemData.sender_avatar_url || ""
+                                            scalingMethod: ScalingMethod.AspectFill
+                                            loadEffect: ImageViewLoadEffect.None
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            verticalAlignment: VerticalAlignment.Fill
+                                        }
+                                    }
+
+                                    // Spacer to align outgoing continuation rows under sender name
+                                    Container {
+                                        visible: bubbleWrap.bbmCard && ListItemData.is_self && ListItemData.grouped_above && !bubbleWrap.isBbmSpecialCard
+                                        preferredWidth: msgRow.ListItem.view ? msgRow.ListItem.view.bbmAvatarSize : ui.du(6.8)
+                                        preferredHeight: 1
+                                        rightMargin: ui.du(1.1)
+                                    }
+
+                                    Container {
+                                        layoutProperties: StackLayoutProperties {
+                                            spaceQuota: bubbleWrap.bbmCard ? 1 : -1
+                                        }
+                                        layout: StackLayout {
+                                            orientation: LayoutOrientation.TopToBottom
+                                        }
+
+                                        // BBM top header row: bold sender name + time
+                                        Container {
+                                            visible: bubbleWrap.bbmCard && (!ListItemData.grouped_above || bubbleWrap.isBbmMediaCard)
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            bottomPadding: ui.du(0.35)
+                                            layout: StackLayout {
+                                                orientation: LayoutOrientation.LeftToRight
+                                            }
+                                            Label {
+                                                text: ListItemData.bbm_sender_name || ListItemData.sender_name || ""
+                                                layoutProperties: StackLayoutProperties {
+                                                    spaceQuota: 1
+                                                }
+                                                topMargin: 0
+                                                bottomMargin: 0
+                                                textStyle {
+                                                    fontSize: FontSize.Small
+                                                    fontWeight: FontWeight.Bold
+                                                    color: Color.create(backend.incomingText)
+                                                }
+                                            }
+                                            Label {
+                                                visible: ListItemData.timeLabel && ListItemData.timeLabel.length > 0
+                                                text: ListItemData.timeLabel || ""
+                                                verticalAlignment: VerticalAlignment.Center
+                                                leftMargin: ui.du(0.8)
+                                                topMargin: 0
+                                                bottomMargin: 0
+                                                textStyle {
+                                                    fontSize: FontSize.XXSmall
+                                                    color: Color.create(backend.secondaryText)
+                                                }
+                                            }
+                                        }
+
+                                        // BBM media/file caption above horizontal divider (matches classic BBM layout)
+                                        Container {
+                                            visible: bubbleWrap.isBbmMediaCard && ListItemData.text && ListItemData.text.length > 0 && ListItemData.kind != "call" && ListItemData.kind != "poll"
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            bottomPadding: ui.du(0.6)
+                                            layout: StackLayout {
+                                                orientation: LayoutOrientation.TopToBottom
+                                            }
+                                            gestureHandlers: [
+                                                TapHandler {
+                                                    onTapped: {
+                                                        if (ListItemData.kind != "unsent") {
+                                                            var view = msgRow.ListItem.view;
+                                                            var u = (ListItemData.link_url && ListItemData.link_url.length > 0)
+                                                                ? ListItemData.link_url
+                                                                : (view ? view.firstUrlInText(ListItemData.text) : "");
+                                                            if (u && u.length > 0) {
+                                                                backend.openUrl(u);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                            Label {
+                                                text: ListItemData.text || ""
+                                                textFormat: TextFormat.Plain
+                                                multiline: true
+                                                topMargin: 0
+                                                bottomMargin: ui.du(0.55)
+                                                textStyle {
+                                                    base: msgRow.ListItem.view.emojiStyle
+                                                    fontSize: backend.fontSizeLevel == 0 ? FontSize.Small : (backend.fontSizeLevel == 2 ? FontSize.Large : (backend.fontSizeLevel == 3 ? FontSize.XLarge : (backend.fontSizeLevel == 4 ? FontSize.XXLarge : FontSize.Medium)))
+                                                    color: Color.create(backend.incomingText)
+                                                }
+                                            }
+                                            Container {
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                preferredHeight: ui.px(1)
+                                                background: Color.create(backend.lightMode ? "#CBD5E1" : "#374151")
+                                            }
+                                        }
+
+                                Container {
+                                    visible: !bubbleWrap.bbmCard && !ListItemData.is_self && !backend.activeThreadCanCall && !ListItemData.grouped_above
                                     bottomPadding: ui.du(0.3)
                                     Label {
                                         text: ListItemData.sender_name
@@ -1952,7 +2694,7 @@ Page {
                                     visible: (ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0) || (ListItemData.reply_to_id && ListItemData.reply_to_id.length > 0)
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     bottomPadding: ui.du(0.6)
-                                    background: ListItemData.is_self ? Color.create("#26FFFFFF") : Color.create(backend.incomingSubCardBg)
+                                    background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#26FFFFFF") : Color.create(backend.incomingSubCardBg)
                                     layout: StackLayout {
                                         orientation: LayoutOrientation.LeftToRight
                                     }
@@ -1968,7 +2710,7 @@ Page {
                                     Container {
                                         preferredWidth: ui.px(5)
                                         verticalAlignment: VerticalAlignment.Fill
-                                        background: Color.create(ListItemData.is_self ? "#FFFFFF" : "#0084FF")
+                                        background: Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : "#0084FF")
                                     }
                                     Container {
                                         layoutProperties: StackLayoutProperties {
@@ -1988,7 +2730,7 @@ Page {
                                             textStyle {
                                                 fontSize: FontSize.XXSmall
                                                 fontWeight: FontWeight.Bold
-                                                color: ListItemData.is_self ? Color.White : Color.create("#0084FF")
+                                                color: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.White : Color.create("#0084FF")
                                             }
                                         }
                                         Label {
@@ -2001,14 +2743,145 @@ Page {
                                             textStyle {
                                                 base: msgRow.ListItem.view.emojiStyle
                                                 fontSize: FontSize.XSmall
-                                                color: ListItemData.is_self ? Color.create("#E8F3FF") : Color.create(backend.secondaryText)
+                                                color: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#E8F3FF") : Color.create(backend.secondaryText)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Classic BBM horizontal photo / video card
+                                Container {
+                                    visible: bubbleWrap.bbmCard && ((ListItemData.image_url && ListItemData.image_url.length > 0) || !!ListItemData.is_video)
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    topPadding: ui.du(0.35)
+                                    bottomPadding: ui.du(0.45)
+                                    layout: StackLayout {
+                                        orientation: LayoutOrientation.LeftToRight
+                                    }
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                if (ListItemData.is_gif && bbmGifAnim.hasAnimation) {
+                                                    msgRow.ListItem.view.toggleGifPaused(ListItemData.id);
+                                                } else if (ListItemData.is_video) {
+                                                    msgRow.ListItem.view.playVideoItem(ListItemData.id, ListItemData.file_path, ListItemData.file_mime);
+                                                } else {
+                                                    msgRow.ListItem.view.openPhoto(ListItemData.image_url);
+                                                }
+                                            }
+                                        }
+                                    ]
+                                    attachedObjects: [
+                                        GifAnimator {
+                                            id: bbmGifAnim
+                                            source: (bubbleWrap.bbmCard && ListItemData.is_gif)
+                                                ? ((ListItemData.file_path && ListItemData.file_path.length > 0)
+                                                    ? ListItemData.file_path
+                                                    : (ListItemData.image_url ? ListItemData.image_url : ""))
+                                                : ""
+                                            active: bubbleWrap.bbmCard && !!ListItemData.is_gif && msgRow.ListItem.view && msgRow.ListItem.view.gifPlaybackActive && !(msgRow.ListItem.view.pausedGifIds && msgRow.ListItem.view.pausedGifIds[ListItemData.id])
+                                        }
+                                    ]
+                                    Container {
+                                        preferredWidth: ui.du(12.0)
+                                        preferredHeight: ui.du(12.0)
+                                        minWidth: ui.du(12.0)
+                                        minHeight: ui.du(12.0)
+                                        clipContentToBounds: true
+                                        background: Color.create(backend.lightMode ? "#E2E8F0" : "#262A32")
+                                        verticalAlignment: VerticalAlignment.Top
+                                        layout: DockLayout {
+                                        }
+                                        ImageView {
+                                            visible: bbmGifAnim.hasAnimation
+                                            image: bbmGifAnim.frame
+                                            loadEffect: ImageViewLoadEffect.None
+                                            scalingMethod: ScalingMethod.AspectFill
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            verticalAlignment: VerticalAlignment.Fill
+                                        }
+                                        ImageView {
+                                            visible: !bbmGifAnim.hasAnimation && ListItemData.image_url && ListItemData.image_url.length > 0
+                                            imageSource: ListItemData.image_url || ""
+                                            loadEffect: ImageViewLoadEffect.None
+                                            scalingMethod: ScalingMethod.AspectFill
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            verticalAlignment: VerticalAlignment.Fill
+                                        }
+                                        Container {
+                                            visible: !!ListItemData.is_video && !ListItemData.is_gif
+                                            preferredWidth: ui.du(5.6)
+                                            preferredHeight: ui.du(5.6)
+                                            horizontalAlignment: HorizontalAlignment.Center
+                                            verticalAlignment: VerticalAlignment.Center
+                                            layout: DockLayout {
+                                            }
+                                            ImageView {
+                                                imageSource: "asset:///icons/circle.png"
+                                                filterColor: Color.create("#AA000000")
+                                                loadEffect: ImageViewLoadEffect.None
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                            }
+                                            Label {
+                                                text: "\u25B6"
+                                                horizontalAlignment: HorizontalAlignment.Center
+                                                verticalAlignment: VerticalAlignment.Center
+                                                topMargin: 0
+                                                bottomMargin: 0
+                                                textStyle {
+                                                    fontSize: FontSize.Small
+                                                    fontWeight: FontWeight.Bold
+                                                    color: Color.White
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Container {
+                                        layoutProperties: StackLayoutProperties {
+                                            spaceQuota: 1
+                                        }
+                                        leftMargin: ui.du(1.3)
+                                        verticalAlignment: VerticalAlignment.Top
+                                        layout: StackLayout {
+                                            orientation: LayoutOrientation.TopToBottom
+                                        }
+                                        Label {
+                                            text: (ListItemData.file_name && ListItemData.file_name.length > 0) ? ListItemData.file_name : (ListItemData.is_gif ? "GIF" : (ListItemData.is_video ? "Video" : backend.i18n.attachImage))
+                                            multiline: true
+                                            topMargin: 0
+                                            bottomMargin: ui.du(0.25)
+                                            textStyle {
+                                                fontSize: FontSize.Small
+                                                fontWeight: FontWeight.Bold
+                                                color: Color.create(backend.incomingText)
+                                            }
+                                        }
+                                        Label {
+                                            visible: (ListItemData.file_size_label && ListItemData.file_size_label.length > 0) || (ListItemData.image_w > 0 && ListItemData.image_h > 0)
+                                            text: (ListItemData.file_size_label && ListItemData.file_size_label.length > 0) ? ListItemData.file_size_label : (ListItemData.image_w + " x " + ListItemData.image_h)
+                                            topMargin: 0
+                                            bottomMargin: ui.du(0.3)
+                                            textStyle {
+                                                fontSize: FontSize.XSmall
+                                                color: Color.create(backend.secondaryText)
+                                            }
+                                        }
+                                        Label {
+                                            text: ListItemData.is_video ? ((ListItemData.file_path && ListItemData.file_path.length > 0) ? (ListItemData.is_self ? backend.i18n.videoSent : backend.i18n.videoReceived) : backend.i18n.downloading) : (ListItemData.is_self ? backend.i18n.imageSent : backend.i18n.imageReceived)
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                fontSize: FontSize.XSmall
+                                                fontStyle: FontStyle.Italic
+                                                color: Color.create(backend.secondaryText)
                                             }
                                         }
                                     }
                                 }
 
                                 Container {
-                                    visible: (ListItemData.image_url && ListItemData.image_url.length > 0) || !!ListItemData.is_video
+                                    visible: !bubbleWrap.bbmCard && ((ListItemData.image_url && ListItemData.image_url.length > 0) || !!ListItemData.is_video)
                                     bottomPadding: ListItemData.photo_only ? 0 : ui.du(0.5)
                                     layout: DockLayout {
                                     }
@@ -2126,7 +2999,7 @@ Page {
 
                                     ImageView {
                                         imageSource: "asset:///icons/msg_box.amd"
-                                        filterColor: ListItemData.is_self ? Color.create("#4E32CC") : Color.create(backend.incomingSubCardBg)
+                                        filterColor: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#4E32CC") : Color.create(backend.incomingSubCardBg)
                                         loadEffect: ImageViewLoadEffect.None
                                         horizontalAlignment: HorizontalAlignment.Fill
                                         verticalAlignment: VerticalAlignment.Fill
@@ -2148,7 +3021,7 @@ Page {
                                             textStyle {
                                                 fontSize: FontSize.Small
                                                 fontWeight: FontWeight.Bold
-                                                color: ListItemData.call_missed ? Color.create("#EF4444") : Color.create(ListItemData.is_self ? "#FFFFFF" : backend.incomingText)
+                                                color: ListItemData.call_missed ? Color.create("#EF4444") : Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : backend.incomingText)
                                             }
                                         }
 
@@ -2199,7 +3072,7 @@ Page {
 
                                         ImageView {
                                             imageSource: "asset:///icons/circle.png"
-                                            filterColor: ListItemData.is_self ? Color.White : Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF")
+                                            filterColor: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.White : Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF")
                                             loadEffect: ImageViewLoadEffect.None
                                             horizontalAlignment: HorizontalAlignment.Fill
                                             verticalAlignment: VerticalAlignment.Fill
@@ -2214,7 +3087,7 @@ Page {
                                             textStyle {
                                                 fontSize: FontSize.XSmall
                                                 fontWeight: FontWeight.Bold
-                                                color: ListItemData.is_self ? Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF") : Color.White
+                                                color: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF") : Color.White
                                             }
                                         }
                                     }
@@ -2237,22 +3110,22 @@ Page {
                                             }
                                         ]
 
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.1); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.02 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.0); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.08 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.9); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.14 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.6); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.20 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.5); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.27 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(3.3); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.33 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.1); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.40 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.4); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.47 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.8); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.53 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(3.2); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.60 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.8); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.67 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.6); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.73 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.5); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.80 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.9); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.87 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.0); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.93 ? 1.0 : 0.35) : 0.85 }
-                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.2); verticalAlignment: VerticalAlignment.Center; background: ListItemData.is_self ? msgRow.ListItem.view.waveColorSelf : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : msgRow.ListItem.view.waveColorIdle); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.98 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.1); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.02 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.0); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.08 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.9); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.14 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.6); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.20 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.5); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.27 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(3.3); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.33 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.1); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.40 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.4); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.47 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.8); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.53 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(3.2); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.60 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.8); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.67 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.6); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.73 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.5); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.80 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.9); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.87 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(2.0); rightMargin: ui.du(0.32); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.93 ? 1.0 : 0.35) : 0.85 }
+                                        Container { preferredWidth: ui.du(0.42); preferredHeight: ui.du(1.2); verticalAlignment: VerticalAlignment.Center; background: (ListItemData.is_self && !bubbleWrap.bbmCard) ? (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorSelf : Color.White) : ((msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? msgRow.ListItem.view.waveColorActive : (msgRow.ListItem.view ? msgRow.ListItem.view.waveColorIdle : Color.create(backend.primaryText))); opacity: (msgRow.ListItem.view && ListItemData.file_path && msgRow.ListItem.view.playingPath === ListItemData.file_path) ? (msgRow.ListItem.view.audioProgress >= 0.98 ? 1.0 : 0.35) : 0.85 }
                                     }
 
                                     // Duration timer (live elapsed while playing, total duration when idle)
@@ -2268,7 +3141,7 @@ Page {
                                         textStyle {
                                             fontSize: FontSize.XSmall
                                             fontWeight: FontWeight.Bold
-                                            color: Color.create(ListItemData.is_self ? "#FFFFFF" : backend.incomingText)
+                                            color: Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : backend.incomingText)
                                         }
                                     }
 
@@ -2288,7 +3161,7 @@ Page {
                                         ]
                                         ImageView {
                                             imageSource: "asset:///icons/react_pill.amd"
-                                            filterColor: ListItemData.is_self ? Color.create("#2563EB") : Color.create(backend.incomingSubCardBg)
+                                            filterColor: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#2563EB") : Color.create(backend.incomingSubCardBg)
                                             loadEffect: ImageViewLoadEffect.None
                                             horizontalAlignment: HorizontalAlignment.Fill
                                             verticalAlignment: VerticalAlignment.Fill
@@ -2307,15 +3180,95 @@ Page {
                                                 textStyle {
                                                     fontSize: FontSize.XXSmall
                                                     fontWeight: FontWeight.Bold
-                                                    color: Color.create(ListItemData.is_self ? "#FFFFFF" : backend.primaryText)
+                                                    color: Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : backend.primaryText)
                                                 }
                                             }
                                         }
                                     }
                                 }
 
+                                // Classic BBM horizontal file attachment card
                                 Container {
-                                    visible: !ListItemData.is_audio && !ListItemData.is_video && (ListItemData.kind == "file" || (ListItemData.file_name && ListItemData.file_name.length > 0) || (ListItemData.file_path && ListItemData.file_path.length > 0))
+                                    visible: bubbleWrap.bbmCard && !ListItemData.is_audio && !ListItemData.is_video && (ListItemData.kind == "file" || (ListItemData.file_name && ListItemData.file_name.length > 0) || (ListItemData.file_path && ListItemData.file_path.length > 0))
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    topPadding: ui.du(0.35)
+                                    bottomPadding: ui.du(0.45)
+                                    layout: StackLayout {
+                                        orientation: LayoutOrientation.LeftToRight
+                                    }
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                if (ListItemData.file_path && ListItemData.file_path.length > 0) {
+                                                    msgRow.ListItem.view.openFile(ListItemData.file_path, ListItemData.file_name, ListItemData.file_mime);
+                                                }
+                                            }
+                                        }
+                                    ]
+                                    Container {
+                                        preferredWidth: ui.du(10.0)
+                                        preferredHeight: ui.du(10.0)
+                                        minWidth: ui.du(10.0)
+                                        minHeight: ui.du(10.0)
+                                        background: Color.create(backend.lightMode ? "#E2E8F0" : "#262A32")
+                                        verticalAlignment: VerticalAlignment.Top
+                                        layout: DockLayout {
+                                        }
+                                        ImageView {
+                                            imageSource: "asset:///icons/ic_attach.png"
+                                            filterColor: Color.create(backend.lightMode ? "#334155" : "#FFFFFF")
+                                            loadEffect: ImageViewLoadEffect.None
+                                            preferredWidth: ui.du(4.8)
+                                            preferredHeight: ui.du(4.8)
+                                            horizontalAlignment: HorizontalAlignment.Center
+                                            verticalAlignment: VerticalAlignment.Center
+                                        }
+                                    }
+                                    Container {
+                                        layoutProperties: StackLayoutProperties {
+                                            spaceQuota: 1
+                                        }
+                                        leftMargin: ui.du(1.3)
+                                        verticalAlignment: VerticalAlignment.Top
+                                        layout: StackLayout {
+                                            orientation: LayoutOrientation.TopToBottom
+                                        }
+                                        Label {
+                                            text: ListItemData.file_name && ListItemData.file_name.length > 0 ? ListItemData.file_name : backend.i18n.attachmentLabel
+                                            multiline: true
+                                            topMargin: 0
+                                            bottomMargin: ui.du(0.25)
+                                            textStyle {
+                                                fontSize: FontSize.Small
+                                                fontWeight: FontWeight.Bold
+                                                color: Color.create(backend.incomingText)
+                                            }
+                                        }
+                                        Label {
+                                            visible: (ListItemData.file_size_label && ListItemData.file_size_label.length > 0) || (ListItemData.file_mime && ListItemData.file_mime.length > 0)
+                                            text: ListItemData.file_size_label && ListItemData.file_size_label.length > 0 ? ListItemData.file_size_label : ListItemData.file_mime
+                                            topMargin: 0
+                                            bottomMargin: ui.du(0.3)
+                                            textStyle {
+                                                fontSize: FontSize.XSmall
+                                                color: Color.create(backend.secondaryText)
+                                            }
+                                        }
+                                        Label {
+                                            text: (ListItemData.file_path && ListItemData.file_path.length > 0) ? (ListItemData.is_self ? backend.i18n.fileSent : backend.i18n.fileReceived) : backend.i18n.downloading
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            textStyle {
+                                                fontSize: FontSize.XSmall
+                                                fontStyle: FontStyle.Italic
+                                                color: Color.create(backend.secondaryText)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Container {
+                                    visible: !bubbleWrap.bbmCard && !ListItemData.is_audio && !ListItemData.is_video && (ListItemData.kind == "file" || (ListItemData.file_name && ListItemData.file_name.length > 0) || (ListItemData.file_path && ListItemData.file_path.length > 0))
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     topMargin: ui.du(0.3)
                                     bottomMargin: ui.du(0.3)
@@ -2324,7 +3277,7 @@ Page {
 
                                     ImageView {
                                         imageSource: "asset:///icons/msg_box.amd"
-                                        filterColor: ListItemData.is_self ? Color.create("#4E32CC") : Color.create(backend.incomingSubCardBg)
+                                        filterColor: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#4E32CC") : Color.create(backend.incomingSubCardBg)
                                         loadEffect: ImageViewLoadEffect.None
                                         horizontalAlignment: HorizontalAlignment.Fill
                                         verticalAlignment: VerticalAlignment.Fill
@@ -2346,7 +3299,7 @@ Page {
                                             textStyle {
                                                 fontSize: FontSize.Small
                                                 fontWeight: FontWeight.Bold
-                                                color: Color.create(ListItemData.is_self ? "#FFFFFF" : backend.incomingText)
+                                                color: Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : backend.incomingText)
                                             }
                                         }
 
@@ -2356,7 +3309,7 @@ Page {
                                                 text: ListItemData.file_size_label && ListItemData.file_size_label.length > 0 ? ListItemData.file_size_label : ListItemData.file_mime
                                                 textStyle {
                                                     fontSize: FontSize.XXSmall
-                                                    color: ListItemData.is_self ? Color.create("#D6EAFF") : Color.create(backend.secondaryText)
+                                                    color: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#D6EAFF") : Color.create(backend.secondaryText)
                                                 }
                                             }
                                         }
@@ -2384,33 +3337,87 @@ Page {
                                 }
 
                                 Container {
-                                    visible: !ListItemData.is_audio && ListItemData.text && ListItemData.text.length > 0 && ListItemData.kind != "call" && ListItemData.kind != "poll"
+                                    visible: !ListItemData.is_audio && !bubbleWrap.isBbmMediaCard && ListItemData.text && ListItemData.text.length > 0 && ListItemData.kind != "call" && ListItemData.kind != "poll"
                                     horizontalAlignment: HorizontalAlignment.Fill
+                                    layout: StackLayout {
+                                        orientation: LayoutOrientation.LeftToRight
+                                    }
                                     gestureHandlers: [
                                         TapHandler {
                                             onTapped: {
                                                 if (ListItemData.kind != "unsent") {
+                                                    var view = msgRow.ListItem.view;
                                                     var u = (ListItemData.link_url && ListItemData.link_url.length > 0)
                                                         ? ListItemData.link_url
-                                                        : msgRow.ListItem.view.firstUrlInText(ListItemData.text);
+                                                        : (view ? view.firstUrlInText(ListItemData.text) : "");
                                                     if (u && u.length > 0) {
-                                                        msgRow.ListItem.view.openLink(u);
+                                                        backend.openUrl(u);
                                                     }
                                                 }
                                             }
                                         }
                                     ]
+                                    // Subtle gray bullet dot before incoming BBM message text
+                                    Container {
+                                        visible: bubbleWrap.bbmCard && !ListItemData.is_self && !ListItemData.is_emoji_only
+                                        verticalAlignment: VerticalAlignment.Top
+                                        rightPadding: ui.du(0.75)
+                                        topPadding: ui.du(backend.fontSizeLevel == 0 ? 1.55 : (backend.fontSizeLevel == 2 ? 2.15 : (backend.fontSizeLevel == 3 ? 2.5 : (backend.fontSizeLevel == 4 ? 2.85 : 1.85))))
+                                        ImageView {
+                                            imageSource: "asset:///icons/circle.png"
+                                            filterColor: Color.create("#9CA3AF")
+                                            loadEffect: ImageViewLoadEffect.None
+                                            preferredWidth: ui.du(1.0)
+                                            preferredHeight: ui.du(1.0)
+                                        }
+                                    }
+                                    // Inline BBM D/R badge immediately before message text
+                                    Container {
+                                        visible: bubbleWrap.bbmCard && ListItemData.is_self && !ListItemData.send_failed && !ListItemData.is_emoji_only && ListItemData.bbm_receipt_code && ListItemData.bbm_receipt_code.length > 0
+                                        verticalAlignment: VerticalAlignment.Top
+                                        rightPadding: ui.du(0.65)
+                                        topPadding: ui.du(backend.fontSizeLevel == 0 ? 0.8 : (backend.fontSizeLevel == 2 ? 1.35 : (backend.fontSizeLevel == 3 ? 1.7 : (backend.fontSizeLevel == 4 ? 2.05 : 1.05))))
+                                        Container {
+                                            minWidth: ui.du(2.3)
+                                            minHeight: ui.du(2.3)
+                                            preferredWidth: ui.du(2.3)
+                                            preferredHeight: ui.du(2.3)
+                                            background: Color.create(ListItemData.bbm_receipt_code === "R" ? "#65B92D" : "#6B7280")
+                                            layout: DockLayout {
+                                            }
+                                            Label {
+                                                text: ListItemData.bbm_receipt_code || ""
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Center
+                                                topMargin: 0
+                                                bottomMargin: 0
+                                                leftMargin: 0
+                                                rightMargin: 0
+                                                textStyle {
+                                                    fontSize: FontSize.XXSmall
+                                                    fontWeight: FontWeight.Bold
+                                                    textAlign: TextAlign.Center
+                                                    color: Color.White
+                                                }
+                                            }
+                                        }
+                                    }
                                     Label {
+                                        layoutProperties: StackLayoutProperties {
+                                            spaceQuota: bubbleWrap.bbmCard ? 1 : -1
+                                        }
                                         horizontalAlignment: HorizontalAlignment.Fill
-                                        text: ListItemData.text || ""
-                                        textFormat: TextFormat.Plain
+                                        verticalAlignment: VerticalAlignment.Top
+                                        leftMargin: 0
+                                        text: ListItemData.has_mentions ? ((ListItemData.is_self && !bubbleWrap.bbmCard) ? (ListItemData.rich_text_on_accent || ListItemData.text || "") : (ListItemData.rich_text || ListItemData.text || "")) : (ListItemData.text || "")
+                                        textFormat: ListItemData.has_mentions ? TextFormat.Html : TextFormat.Plain
                                         multiline: true
                                         topMargin: 0
                                         bottomMargin: 0
                                         textStyle {
                                             base: msgRow.ListItem.view.emojiStyle
-                                            fontSize: backend.fontSizeLevel == 0 ? FontSize.Small : (backend.fontSizeLevel == 2 ? FontSize.Large : (backend.fontSizeLevel == 3 ? FontSize.XLarge : (backend.fontSizeLevel == 4 ? FontSize.XXLarge : FontSize.Medium)))
-                                            color: Color.create(ListItemData.is_self ? "#FFFFFF" : backend.incomingText)
+                                            fontSize: ListItemData.is_emoji_only ? FontSize.XXLarge : (backend.fontSizeLevel == 0 ? FontSize.Small : (backend.fontSizeLevel == 2 ? FontSize.Large : (backend.fontSizeLevel == 3 ? FontSize.XLarge : (backend.fontSizeLevel == 4 ? FontSize.XXLarge : FontSize.Medium))))
+                                            color: Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : backend.incomingText)
                                         }
                                     }
                                 }
@@ -2425,11 +3432,12 @@ Page {
                                     gestureHandlers: [
                                         TapHandler {
                                             onTapped: {
+                                                var view = msgRow.ListItem.view;
                                                 var u = (ListItemData.link_url && ListItemData.link_url.length > 0)
                                                     ? ListItemData.link_url
-                                                    : msgRow.ListItem.view.firstUrlInText(ListItemData.text);
+                                                    : (view ? view.firstUrlInText(ListItemData.text) : "");
                                                 if (u && u.length > 0) {
-                                                    msgRow.ListItem.view.openLink(u);
+                                                    backend.openUrl(u);
                                                 }
                                             }
                                         }
@@ -2437,7 +3445,11 @@ Page {
 
                                     ImageView {
                                         imageSource: "asset:///icons/msg_box.amd"
-                                        filterColor: ListItemData.is_self ? Color.create("#4E32CC") : Color.create(backend.incomingSubCardBg)
+                                        filterColor: bubbleWrap.bbmCard
+                                            ? Color.create(ListItemData.is_self
+                                                ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmOutLinkBg : "#B8DAFF")
+                                                : (msgRow.ListItem.view ? msgRow.ListItem.view.bbmInLinkBg : "#E2E6EC"))
+                                            : (ListItemData.is_self ? Color.create("#4E32CC") : Color.create(backend.incomingSubCardBg))
                                         loadEffect: ImageViewLoadEffect.None
                                         horizontalAlignment: HorizontalAlignment.Fill
                                         verticalAlignment: VerticalAlignment.Fill
@@ -2446,24 +3458,37 @@ Page {
                                     Container {
                                         horizontalAlignment: HorizontalAlignment.Fill
                                         layout: StackLayout {
-                                            orientation: LayoutOrientation.TopToBottom
+                                            orientation: bubbleWrap.bbmCard ? LayoutOrientation.LeftToRight : LayoutOrientation.TopToBottom
                                         }
 
                                         Container {
                                             visible: ListItemData.link_image_url && ListItemData.link_image_url.length > 0
-                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            horizontalAlignment: bubbleWrap.bbmCard ? HorizontalAlignment.Left : HorizontalAlignment.Fill
+                                            verticalAlignment: bubbleWrap.bbmCard ? VerticalAlignment.Center : VerticalAlignment.Top
+                                            minWidth: bubbleWrap.bbmCard ? ui.du(9.0) : 0
+                                            minHeight: bubbleWrap.bbmCard ? ui.du(9.0) : 0
+                                            preferredWidth: bubbleWrap.bbmCard ? ui.du(9.0) : Math.max(ui.du(20), (msgRow.ListItem.view ? msgRow.ListItem.view.bubbleMaxW : ui.du(60)) - ui.du(4))
+                                            preferredHeight: bubbleWrap.bbmCard ? ui.du(9.0) : ui.du(20)
+                                            clipContentToBounds: true
+                                            layout: DockLayout {
+                                            }
+                                            leftMargin: bubbleWrap.bbmCard ? ui.du(0.75) : 0
+                                            topMargin: bubbleWrap.bbmCard ? ui.du(0.75) : 0
+                                            bottomMargin: bubbleWrap.bbmCard ? ui.du(0.75) : 0
                                             ImageView {
-                                                imageSource: ListItemData.link_image_url
+                                                imageSource: ListItemData.link_image_url || ""
                                                 loadEffect: ImageViewLoadEffect.None
                                                 scalingMethod: ScalingMethod.AspectFill
                                                 horizontalAlignment: HorizontalAlignment.Fill
-                                                preferredWidth: Math.max(ui.du(20), msgRow.ListItem.view.bubbleMaxW - ui.du(4))
-                                                maxWidth: Math.max(ui.du(20), msgRow.ListItem.view.bubbleMaxW - ui.du(4))
-                                                preferredHeight: ui.du(20)
+                                                verticalAlignment: VerticalAlignment.Fill
                                             }
                                         }
 
                                         Container {
+                                            layoutProperties: StackLayoutProperties {
+                                                spaceQuota: bubbleWrap.bbmCard ? 1 : -1
+                                            }
+                                            verticalAlignment: bubbleWrap.bbmCard ? VerticalAlignment.Center : VerticalAlignment.Top
                                             horizontalAlignment: HorizontalAlignment.Fill
                                             leftPadding: ui.du(1.1)
                                             rightPadding: ui.du(1.1)
@@ -2475,39 +3500,47 @@ Page {
 
                                             Container {
                                                 visible: ListItemData.link_title && ListItemData.link_title.length > 0
+                                                horizontalAlignment: HorizontalAlignment.Fill
                                                 Label {
-                                                    text: msgRow.ListItem.view.truncText(ListItemData.link_title, 110)
+                                                    horizontalAlignment: HorizontalAlignment.Fill
+                                                    text: msgRow.ListItem.view.truncText(ListItemData.link_title, bubbleWrap.bbmCard ? 65 : 110)
                                                     multiline: true
                                                     textStyle {
+                                                        base: msgRow.ListItem.view.emojiStyle
                                                         fontSize: FontSize.Small
                                                         fontWeight: FontWeight.Bold
-                                                        color: Color.create(ListItemData.is_self ? "#FFFFFF" : backend.incomingText)
+                                                        color: Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : backend.incomingText)
                                                     }
                                                 }
                                             }
 
                                             Container {
                                                 visible: ListItemData.link_desc && ListItemData.link_desc.length > 0
+                                                horizontalAlignment: HorizontalAlignment.Fill
                                                 topMargin: ui.du(0.35)
                                                 Label {
-                                                    text: msgRow.ListItem.view.truncText(ListItemData.link_desc, 140)
+                                                    horizontalAlignment: HorizontalAlignment.Fill
+                                                    text: msgRow.ListItem.view.truncText(ListItemData.link_desc, bubbleWrap.bbmCard ? 70 : 140)
                                                     multiline: true
                                                     textStyle {
+                                                        base: msgRow.ListItem.view.emojiStyle
                                                         fontSize: FontSize.XSmall
-                                                        color: ListItemData.is_self ? Color.create("#D6EAFF") : Color.create(backend.secondaryText)
+                                                        color: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#D6EAFF") : Color.create(backend.secondaryText)
                                                     }
                                                 }
                                             }
 
                                             Container {
                                                 visible: msgRow.ListItem.view.linkFooterText(ListItemData.link_url, ListItemData.link_title).length > 0
+                                                horizontalAlignment: HorizontalAlignment.Fill
                                                 topMargin: ui.du(0.45)
                                                 Label {
+                                                    horizontalAlignment: HorizontalAlignment.Fill
                                                     text: msgRow.ListItem.view.linkFooterText(ListItemData.link_url, ListItemData.link_title)
                                                     multiline: true
                                                     textStyle {
                                                         fontSize: FontSize.XXSmall
-                                                        color: ListItemData.is_self ? Color.create("#E5F2FF") : Color.create(backend.incomingLinkColor)
+                                                        color: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#E5F2FF") : Color.create(backend.incomingLinkColor)
                                                     }
                                                 }
                                             }
@@ -2516,16 +3549,238 @@ Page {
                                 }
 
                                 Container {
-                                    visible: ListItemData.show_time || ListItemData.send_failed
+                                    visible: (!bubbleWrap.bbmCard && (ListItemData.show_time || ListItemData.send_failed)) || (bubbleWrap.bbmCard && ListItemData.send_failed)
                                     horizontalAlignment: HorizontalAlignment.Right
                                     topPadding: ui.du(0.3)
+                                    layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
                                     Label {
-                                        text: ListItemData.timeLabel + ((ListItemData.is_self && !ListItemData.send_failed && ListItemData.receipt_status && ListItemData.receipt_status.length > 0) ? (" · " + ListItemData.receipt_status) : "")
+                                        verticalAlignment: VerticalAlignment.Center
+                                        text: ListItemData.timeLabel + ((!bubbleWrap.bbmCard && ListItemData.is_self && !ListItemData.send_failed && ListItemData.receipt_status && ListItemData.receipt_status.length > 0) ? (" · " + ListItemData.receipt_status) : "")
                                         textStyle {
                                             fontSize: FontSize.XXSmall
-                                            color: ListItemData.send_failed ? Color.create("#FCA5A5") : ((ListItemData.is_self && !bubbleWrap.noBubbleBg) ? Color.create("#D6EAFF") : Color.create(backend.secondaryText))
+                                            color: ListItemData.send_failed ? Color.create("#FCA5A5") : ((ListItemData.is_self && !bubbleWrap.noBubbleBg && !bubbleWrap.bbmCard) ? Color.create("#D6EAFF") : Color.create(backend.secondaryText))
                                         }
                                     }
+                                }
+
+                                // In-bubble reaction chip for BBM mode (self-measuring, expands card height cleanly)
+                                Container {
+                                    visible: bubbleWrap.bbmCard && ListItemData.reactionsText && ListItemData.reactionsText.length > 0
+                                    topMargin: ui.du(0.65)
+                                    minHeight: ui.du(5.4)
+                                    leftPadding: ui.du(0.8)
+                                    rightPadding: ui.du(0.8)
+                                    topPadding: ui.du(0.4)
+                                    bottomPadding: ui.du(0.4)
+                                    horizontalAlignment: HorizontalAlignment.Left
+                                    background: Color.create(ListItemData.is_self
+                                        ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmOutLinkBg : "#B8DAFF")
+                                        : (msgRow.ListItem.view ? msgRow.ListItem.view.bbmInLinkBg : "#E2E6EC"))
+                                    layout: StackLayout {
+                                        orientation: LayoutOrientation.LeftToRight
+                                    }
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                if (ListItemData.id && ListItemData.id.length > 0) {
+                                                    msgRow.ListItem.view.showReactions(ListItemData.id);
+                                                }
+                                            }
+                                        }
+                                    ]
+
+                                    ImageView {
+                                        visible: ListItemData.react_img_1 && ListItemData.react_img_1.length > 0
+                                        imageSource: (ListItemData.react_img_1 && ListItemData.react_img_1.length > 0) ? ListItemData.react_img_1 : ""
+                                        preferredWidth: ui.du(4.4)
+                                        preferredHeight: ui.du(4.4)
+                                        scalingMethod: ScalingMethod.AspectFit
+                                        loadEffect: ImageViewLoadEffect.None
+                                        verticalAlignment: VerticalAlignment.Center
+                                    }
+
+                                    ImageView {
+                                        visible: ListItemData.react_img_2 && ListItemData.react_img_2.length > 0
+                                        leftMargin: ui.du(0.25)
+                                        imageSource: (ListItemData.react_img_2 && ListItemData.react_img_2.length > 0) ? ListItemData.react_img_2 : ""
+                                        preferredWidth: ui.du(4.4)
+                                        preferredHeight: ui.du(4.4)
+                                        scalingMethod: ScalingMethod.AspectFit
+                                        loadEffect: ImageViewLoadEffect.None
+                                        verticalAlignment: VerticalAlignment.Center
+                                    }
+
+                                    ImageView {
+                                        visible: ListItemData.react_img_3 && ListItemData.react_img_3.length > 0
+                                        leftMargin: ui.du(0.25)
+                                        imageSource: (ListItemData.react_img_3 && ListItemData.react_img_3.length > 0) ? ListItemData.react_img_3 : ""
+                                        preferredWidth: ui.du(4.4)
+                                        preferredHeight: ui.du(4.4)
+                                        scalingMethod: ScalingMethod.AspectFit
+                                        loadEffect: ImageViewLoadEffect.None
+                                        verticalAlignment: VerticalAlignment.Center
+                                    }
+
+                                    Label {
+                                        visible: ListItemData.react_fallback && ListItemData.react_fallback.length > 0
+                                        leftMargin: (ListItemData.react_img_1 && ListItemData.react_img_1.length > 0) ? ui.du(0.25) : 0
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        verticalAlignment: VerticalAlignment.Center
+                                        text: ListItemData.react_fallback || ""
+                                        textFormat: TextFormat.Plain
+                                        textStyle {
+                                            base: msgRow.ListItem.view.emojiStyle
+                                            fontSize: FontSize.Medium
+                                            color: Color.create(backend.primaryText)
+                                        }
+                                    }
+
+                                    Label {
+                                        visible: ListItemData.react_count && ListItemData.react_count > 1
+                                        leftMargin: ui.du(0.4)
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        verticalAlignment: VerticalAlignment.Center
+                                        text: "" + (ListItemData.react_count || "")
+                                        textStyle {
+                                            fontSize: FontSize.XSmall
+                                            fontWeight: FontWeight.Bold
+                                            color: Color.create(backend.secondaryText)
+                                        }
+                                    }
+                                }
+                                    }
+
+                                    // BBM incoming square avatar on right edge (first row of group only, hidden on media/file card)
+                                    Container {
+                                        visible: bubbleWrap.bbmCard && !ListItemData.is_self && !ListItemData.grouped_above && !bubbleWrap.isBbmMediaCard
+                                        preferredWidth: msgRow.ListItem.view ? msgRow.ListItem.view.bbmAvatarSize : ui.du(6.8)
+                                        preferredHeight: msgRow.ListItem.view ? msgRow.ListItem.view.bbmAvatarSize : ui.du(6.8)
+                                        maxHeight: msgRow.ListItem.view ? msgRow.ListItem.view.bbmAvatarSize : ui.du(6.8)
+                                        leftMargin: ui.du(1.1)
+                                        verticalAlignment: VerticalAlignment.Top
+                                        clipContentToBounds: true
+                                        background: Color.create(backend.lightMode ? "#CBD5E1" : "#374151")
+                                        layout: DockLayout {
+                                        }
+                                        Container {
+                                            visible: !(ListItemData.sender_avatar_url && ListItemData.sender_avatar_url.length > 0)
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            verticalAlignment: VerticalAlignment.Fill
+                                            background: Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF")
+                                            layout: DockLayout {
+                                            }
+                                            Label {
+                                                text: ListItemData.sender_initials || "?"
+                                                horizontalAlignment: HorizontalAlignment.Center
+                                                verticalAlignment: VerticalAlignment.Center
+                                                topMargin: 0
+                                                bottomMargin: 0
+                                                textStyle {
+                                                    fontSize: FontSize.Small
+                                                    fontWeight: FontWeight.Bold
+                                                    color: Color.White
+                                                }
+                                            }
+                                        }
+                                        ImageView {
+                                            visible: ListItemData.sender_avatar_url && ListItemData.sender_avatar_url.length > 0
+                                            imageSource: ListItemData.sender_avatar_url || ""
+                                            scalingMethod: ScalingMethod.AspectFill
+                                            loadEffect: ImageViewLoadEffect.None
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            verticalAlignment: VerticalAlignment.Fill
+                                        }
+                                    }
+
+                                    // Spacer to align incoming continuation rows under sender column
+                                    Container {
+                                        visible: bubbleWrap.bbmCard && !ListItemData.is_self && ListItemData.grouped_above && !bubbleWrap.isBbmMediaCard
+                                        preferredWidth: msgRow.ListItem.view ? msgRow.ListItem.view.bbmAvatarSize : ui.du(6.8)
+                                        preferredHeight: 1
+                                        leftMargin: ui.du(1.1)
+                                    }
+                                }
+
+                                // Fallback BBM D/R badge for non-text outgoing messages (audio/call/poll)
+                                Container {
+                                    visible: bubbleWrap.bbmCard && !bubbleWrap.isBbmMediaCard && ListItemData.is_self && !ListItemData.send_failed && ListItemData.bbm_receipt_code && ListItemData.bbm_receipt_code.length > 0 && (ListItemData.is_audio || !(ListItemData.text && ListItemData.text.length > 0) || ListItemData.kind == "call" || ListItemData.kind == "poll")
+                                    horizontalAlignment: HorizontalAlignment.Right
+                                    verticalAlignment: VerticalAlignment.Bottom
+                                    rightMargin: ui.du(1.35)
+                                    bottomMargin: ui.du(0.6)
+                                    preferredWidth: ui.du(2.3)
+                                    preferredHeight: ui.du(2.3)
+                                    background: Color.create(ListItemData.bbm_receipt_code === "R" ? "#65B92D" : "#6B7280")
+                                    layout: DockLayout {
+                                    }
+                                    Label {
+                                        text: ListItemData.bbm_receipt_code || ""
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Center
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        leftMargin: 0
+                                        rightMargin: 0
+                                        textStyle {
+                                            fontSize: FontSize.XXSmall
+                                            fontWeight: FontWeight.Bold
+                                            textAlign: TextAlign.Center
+                                            color: Color.White
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Hyperberry-style BBM foot: accent bar + diagonal tail (last row of group only)
+                            Container {
+                                visible: bubbleWrap.bbmCard && !ListItemData.grouped_below
+                                preferredWidth: msgRow.ListItem.view.bbmBubbleW
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                layout: DockLayout {
+                                }
+                                ImageView {
+                                    visible: ListItemData.is_self
+                                    imageSource: "asset:///icons/bbm_bar_l.amd"
+                                    filterColor: Color.create(backend.lightMode ? "#94A3B8" : "#8E97A4")
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Top
+                                    preferredWidth: msgRow.ListItem.view.bbmBubbleW
+                                    preferredHeight: ui.du(0.9)
+                                }
+                                ImageView {
+                                    visible: !ListItemData.is_self
+                                    imageSource: "asset:///icons/bbm_bar_r.amd"
+                                    filterColor: Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.accentColor : "#0084FF")
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Top
+                                    preferredWidth: msgRow.ListItem.view.bbmBubbleW
+                                    preferredHeight: ui.du(0.9)
+                                }
+                                ImageView {
+                                    visible: ListItemData.is_self
+                                    imageSource: "asset:///icons/bbm_tail_l.png"
+                                    filterColor: Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.bbmOutBg : (backend.lightMode ? "#FFFFFF" : "#1D3B5C"))
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Left
+                                    verticalAlignment: VerticalAlignment.Top
+                                    preferredWidth: ui.du(2.6)
+                                    preferredHeight: ui.du(2.6)
+                                    scalingMethod: ScalingMethod.AspectFit
+                                }
+                                ImageView {
+                                    visible: !ListItemData.is_self
+                                    imageSource: "asset:///icons/bbm_tail_r.png"
+                                    filterColor: Color.create(msgRow.ListItem.view ? msgRow.ListItem.view.bbmInBg : (backend.lightMode ? "#FFFFFF" : "#24272D"))
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Right
+                                    verticalAlignment: VerticalAlignment.Top
+                                    preferredWidth: ui.du(2.6)
+                                    preferredHeight: ui.du(2.6)
+                                    scalingMethod: ScalingMethod.AspectFit
                                 }
                             }
                         }
@@ -2533,7 +3788,7 @@ Page {
 
                             // Floating bottom-right crisp PNG reaction badge
                             Container {
-                                visible: ListItemData.reactionsText && ListItemData.reactionsText.length > 0
+                                visible: !bubbleWrap.bbmCard && ListItemData.reactionsText && ListItemData.reactionsText.length > 0
                                 horizontalAlignment: HorizontalAlignment.Right
                                 verticalAlignment: VerticalAlignment.Bottom
                                 layout: DockLayout {
@@ -2587,8 +3842,8 @@ Page {
                                         ImageView {
                                             visible: ListItemData.react_img_1 && ListItemData.react_img_1.length > 0
                                             imageSource: (ListItemData.react_img_1 && ListItemData.react_img_1.length > 0) ? ListItemData.react_img_1 : ""
-                                            preferredWidth: ui.du(3.7)
-                                            preferredHeight: ui.du(3.7)
+                                            preferredWidth: ui.du(4.6)
+                                            preferredHeight: ui.du(4.6)
                                             scalingMethod: ScalingMethod.AspectFit
                                             loadEffect: ImageViewLoadEffect.None
                                             verticalAlignment: VerticalAlignment.Center
@@ -2598,8 +3853,8 @@ Page {
                                             visible: ListItemData.react_img_2 && ListItemData.react_img_2.length > 0
                                             leftMargin: ui.du(0.25)
                                             imageSource: (ListItemData.react_img_2 && ListItemData.react_img_2.length > 0) ? ListItemData.react_img_2 : ""
-                                            preferredWidth: ui.du(3.7)
-                                            preferredHeight: ui.du(3.7)
+                                            preferredWidth: ui.du(4.6)
+                                            preferredHeight: ui.du(4.6)
                                             scalingMethod: ScalingMethod.AspectFit
                                             loadEffect: ImageViewLoadEffect.None
                                             verticalAlignment: VerticalAlignment.Center
@@ -2609,8 +3864,8 @@ Page {
                                             visible: ListItemData.react_img_3 && ListItemData.react_img_3.length > 0
                                             leftMargin: ui.du(0.25)
                                             imageSource: (ListItemData.react_img_3 && ListItemData.react_img_3.length > 0) ? ListItemData.react_img_3 : ""
-                                            preferredWidth: ui.du(3.7)
-                                            preferredHeight: ui.du(3.7)
+                                            preferredWidth: ui.du(4.6)
+                                            preferredHeight: ui.du(4.6)
                                             scalingMethod: ScalingMethod.AspectFit
                                             loadEffect: ImageViewLoadEffect.None
                                             verticalAlignment: VerticalAlignment.Center
@@ -2626,7 +3881,7 @@ Page {
                                             textFormat: TextFormat.Plain
                                             textStyle {
                                                 base: msgRow.ListItem.view.emojiStyle
-                                                fontSize: FontSize.Small
+                                                fontSize: FontSize.Medium
                                                 color: Color.create(backend.primaryText)
                                             }
                                         }
@@ -2650,7 +3905,7 @@ Page {
                         }
 
                         Container {
-                            visible: !ListItemData.is_self
+                            visible: backend.bbmStyle ? ListItemData.is_self : !ListItemData.is_self
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
@@ -2663,9 +3918,10 @@ Page {
             // Floating Scroll-to-Bottom button docked inside msgList viewport (above composer & Quick Emoji)
             Container {
                 visible: chatPage.showScrollBottomBtn && !chatPage.emojiPickerOpen && !chatPage.attachMenuOpen && !chatPage.bulkSelectMode
-                horizontalAlignment: HorizontalAlignment.Right
+                horizontalAlignment: backend.bbmStyle ? HorizontalAlignment.Left : HorizontalAlignment.Right
                 verticalAlignment: VerticalAlignment.Bottom
-                rightPadding: ui.du(1.8)
+                leftPadding: backend.bbmStyle ? ui.du(1.8) : 0
+                rightPadding: backend.bbmStyle ? 0 : ui.du(1.8)
                 bottomPadding: ui.du(1.4)
 
                 Container {
@@ -3301,21 +4557,29 @@ Page {
         }
 
         Container {
+            visible: backend.bbmStyle && !backend.voiceRecording && !backend.voicePreviewReady && !chatPage.bulkSelectMode
+            horizontalAlignment: HorizontalAlignment.Fill
+            preferredHeight: ui.px(1)
+            background: ui.palette.plain
+        }
+
+        Container {
             visible: !backend.voiceRecording && !backend.voicePreviewReady && !chatPage.bulkSelectMode
             horizontalAlignment: HorizontalAlignment.Fill
-            background: Color.create(backend.composerBarBg)
-            leftPadding: ui.du(1.1)
-            rightPadding: ui.du(1.1)
-            topPadding: ui.du(0.9)
-            bottomPadding: ui.du(0.9)
+            minHeight: backend.bbmStyle ? ui.du(12.0) : 0
+            background: backend.bbmStyle ? ui.palette.plainBase : Color.create(backend.composerBarBg)
+            leftPadding: backend.bbmStyle ? 0 : ui.du(1.1)
+            rightPadding: backend.bbmStyle ? 0 : ui.du(1.1)
+            topPadding: backend.bbmStyle ? 0 : ui.du(0.9)
+            bottomPadding: backend.bbmStyle ? 0 : ui.du(0.9)
             layout: StackLayout {
                 orientation: LayoutOrientation.LeftToRight
             }
 
             Container {
-                rightMargin: ui.du(0.8)
-                preferredWidth: ui.du(6.4)
-                preferredHeight: ui.du(6.4)
+                rightMargin: backend.bbmStyle ? 0 : ui.du(0.8)
+                preferredWidth: backend.bbmStyle ? ui.du(10.0) : ui.du(6.4)
+                preferredHeight: backend.bbmStyle ? ui.du(12.0) : ui.du(6.4)
                 verticalAlignment: VerticalAlignment.Center
                 opacity: (backend.connected && !backend.busy) ? 1.0 : 0.4
                 focusPolicy: FocusPolicy.None
@@ -3327,12 +4591,18 @@ Page {
                             if (backend.connected && !backend.busy) {
                                 chatPage.closeReactBar();
                                 chatPage.emojiPickerOpen = false;
-                                chatPage.attachMenuOpen = !chatPage.attachMenuOpen;
+                                if (backend.bbmStyle) {
+                                    chatPage.attachMenuOpen = false;
+                                    chatPage.openActionMenu();
+                                } else {
+                                    chatPage.attachMenuOpen = !chatPage.attachMenuOpen;
+                                }
                             }
                         }
                     }
                 ]
                 ImageView {
+                    visible: !backend.bbmStyle
                     imageSource: "asset:///icons/circle.png"
                     filterColor: Color.create(chatPage.attachMenuOpen ? backend.surfaceBg : "#0084FF")
                     loadEffect: ImageViewLoadEffect.None
@@ -3340,18 +4610,19 @@ Page {
                     verticalAlignment: VerticalAlignment.Fill
                 }
                 Label {
-                    text: chatPage.attachMenuOpen ? "\u00D7" : "+"
+                    text: (!backend.bbmStyle && chatPage.attachMenuOpen) ? "\u00D7" : "+"
                     horizontalAlignment: HorizontalAlignment.Center
                     verticalAlignment: VerticalAlignment.Center
                     textStyle {
-                        fontSize: FontSize.Large
+                        fontSize: backend.bbmStyle ? FontSize.XXLarge : FontSize.Large
                         fontWeight: FontWeight.Bold
-                        color: Color.create(chatPage.attachMenuOpen ? backend.primaryText : "#FFFFFF")
+                        color: Color.create(backend.bbmStyle ? "#FFFFFF" : (chatPage.attachMenuOpen ? backend.primaryText : "#FFFFFF"))
                     }
                 }
             }
 
             Container {
+                visible: !backend.bbmStyle
                 rightMargin: ui.du(0.8)
                 preferredWidth: ui.du(6.4)
                 preferredHeight: ui.du(6.4)
@@ -3394,10 +4665,14 @@ Page {
                     spaceQuota: 1
                 }
                 verticalAlignment: VerticalAlignment.Center
+                topMargin: backend.bbmStyle ? ui.du(0.8) : 0
+                bottomMargin: backend.bbmStyle ? ui.du(0.8) : 0
+                background: backend.bbmStyle ? Color.create(backend.lightMode ? "#FFFFFF" : "#000000") : Color.Transparent
                 layout: DockLayout {
                 }
 
                 ImageView {
+                    visible: !backend.bbmStyle
                     imageSource: "asset:///icons/bubble.amd"
                     filterColor: Color.create(backend.composerPillBg)
                     loadEffect: ImageViewLoadEffect.None
@@ -3409,15 +4684,22 @@ Page {
                     horizontalAlignment: HorizontalAlignment.Fill
                     verticalAlignment: VerticalAlignment.Center
                     leftPadding: ui.du(1.2)
-                    rightPadding: ui.du(1.0)
+                    rightPadding: backend.bbmStyle ? ui.du(0.4) : ui.du(1.0)
                     topPadding: ui.du(0.2)
                     bottomPadding: ui.du(0.2)
+                    layout: StackLayout {
+                        orientation: LayoutOrientation.LeftToRight
+                    }
 
                     TextField {
                         id: composer
+                        layoutProperties: StackLayoutProperties {
+                            spaceQuota: 1
+                        }
+                        verticalAlignment: VerticalAlignment.Center
                         hintText: backend.i18n.messageHint
                         inputMode: TextFieldInputMode.Chat
-                        minHeight: ui.du(6.2)
+                        minHeight: backend.bbmStyle ? ui.du(10.0) : ui.du(6.2)
                         backgroundVisible: false
                         focusHighlightEnabled: false
                         focusRetentionPolicyFlags: FocusRetentionPolicy.LoseToFocusable
@@ -3441,14 +4723,46 @@ Page {
                             }
                         }
                     }
+
+                    Container {
+                        visible: backend.bbmStyle
+                        preferredWidth: ui.du(7.2)
+                        preferredHeight: ui.du(7.2)
+                        verticalAlignment: VerticalAlignment.Center
+                        opacity: !backend.busy ? 1.0 : 0.4
+                        focusPolicy: FocusPolicy.None
+                        layout: DockLayout {
+                        }
+                        gestureHandlers: [
+                            TapHandler {
+                                onTapped: {
+                                    if (!backend.busy) {
+                                        chatPage.closeReactBar();
+                                        chatPage.attachMenuOpen = false;
+                                        chatPage.emojiPickerOpen = !chatPage.emojiPickerOpen;
+                                    }
+                                }
+                            }
+                        ]
+                        ImageView {
+                            imageSource: "asset:///icons/ic_react.png"
+                            filterColor: Color.create(chatPage.emojiPickerOpen ? "#0084FF" : backend.secondaryText)
+                            loadEffect: ImageViewLoadEffect.None
+                            preferredWidth: ui.du(5.0)
+                            preferredHeight: ui.du(5.0)
+                            horizontalAlignment: HorizontalAlignment.Center
+                            verticalAlignment: VerticalAlignment.Center
+                        }
+                    }
                 }
             }
 
             Container {
                 visible: chatPage.hasDraftText
-                leftPadding: ui.du(0.7)
+                leftPadding: backend.bbmStyle ? 0 : ui.du(0.7)
                 verticalAlignment: VerticalAlignment.Center
                 ImageButton {
+                    visible: !backend.bbmStyle
                     defaultImageSource: "asset:///icons/btn_send_default.png"
                     pressedImageSource: "asset:///icons/btn_send_pressed.png"
                     disabledImageSource: "asset:///icons/btn_send_disabled.png"
@@ -3460,16 +4774,44 @@ Page {
                         chatPage.submitText();
                     }
                 }
+                Container {
+                    visible: backend.bbmStyle
+                    preferredWidth: ui.du(10.0)
+                    preferredHeight: ui.du(12.0)
+                    opacity: backend.connected ? 1.0 : 0.4
+                    focusPolicy: FocusPolicy.None
+                    layout: DockLayout {
+                    }
+                    gestureHandlers: [
+                        TapHandler {
+                            onTapped: {
+                                if (backend.connected) {
+                                    chatPage.submitText();
+                                }
+                            }
+                        }
+                    ]
+                    ImageView {
+                        imageSource: "file:///usr/share/icons/bb_action_sendtextmessage.png"
+                        filterColor: Color.create("#FFFFFF")
+                        loadEffect: ImageViewLoadEffect.None
+                        scalingMethod: ScalingMethod.AspectFit
+                        preferredWidth: ui.du(5.6)
+                        preferredHeight: ui.du(5.6)
+                        horizontalAlignment: HorizontalAlignment.Center
+                        verticalAlignment: VerticalAlignment.Center
+                    }
+                }
             }
 
             Container {
                 visible: !chatPage.hasDraftText
-                leftPadding: ui.du(0.7)
+                leftPadding: backend.bbmStyle ? 0 : ui.du(0.7)
                 verticalAlignment: VerticalAlignment.Center
                 opacity: backend.connected ? 1.0 : 0.4
                 Container {
-                    preferredWidth: ui.du(6.6)
-                    preferredHeight: ui.du(6.6)
+                    preferredWidth: backend.bbmStyle ? ui.du(10.0) : ui.du(6.6)
+                    preferredHeight: backend.bbmStyle ? ui.du(12.0) : ui.du(6.6)
                     layout: DockLayout {
                     }
                     attachedObjects: [
@@ -3515,8 +4857,8 @@ Page {
                         visible: !backend.activeThreadHasCustomEmoji
                         imageSource: "asset:///icons/btn_like_default.png"
                         loadEffect: ImageViewLoadEffect.None
-                        preferredWidth: ui.du(6.6)
-                        preferredHeight: ui.du(6.6)
+                        preferredWidth: backend.bbmStyle ? ui.du(7.8) : ui.du(6.6)
+                        preferredHeight: backend.bbmStyle ? ui.du(7.8) : ui.du(6.6)
                         horizontalAlignment: HorizontalAlignment.Center
                         verticalAlignment: VerticalAlignment.Center
                     }
@@ -3524,8 +4866,8 @@ Page {
                         visible: backend.activeThreadHasCustomEmoji && backend.emojiAssetUrl(backend.activeThreadCustomEmoji).length > 0
                         imageSource: backend.emojiAssetUrl(backend.activeThreadCustomEmoji)
                         loadEffect: ImageViewLoadEffect.None
-                        preferredWidth: ui.du(4.4)
-                        preferredHeight: ui.du(4.4)
+                        preferredWidth: backend.bbmStyle ? ui.du(6.2) : ui.du(4.4)
+                        preferredHeight: backend.bbmStyle ? ui.du(6.2) : ui.du(4.4)
                         horizontalAlignment: HorizontalAlignment.Center
                         verticalAlignment: VerticalAlignment.Center
                     }
@@ -3536,7 +4878,7 @@ Page {
                         verticalAlignment: VerticalAlignment.Center
                         textStyle {
                             base: chatPage.emojiStyle
-                            fontSize: FontSize.Large
+                            fontSize: backend.bbmStyle ? FontSize.XXLarge : FontSize.Large
                             color: Color.create(backend.primaryText)
                         }
                     }
@@ -4210,6 +5552,7 @@ Page {
                     var lp = ("" + selectedFiles[0]).toLowerCase();
                     if (lp.indexOf(".jpg") > 0 || lp.indexOf(".jpeg") > 0 || lp.indexOf(".png") > 0 || lp.indexOf(".webp") > 0 || lp.indexOf(".bmp") > 0) {
                         backend.openMediaPreview(selectedFiles[0]);
+                        mediaPreviewSheet.captionDraft = cap;
                         mediaPreviewCaption.text = cap;
                         mediaPreviewSheet.open();
                         return;
@@ -4447,14 +5790,49 @@ Page {
                         enabled: backend.connected && chatPage.votePollId.length > 0
                         onTriggered: {
                             var ids = [];
+                            var added = [];
+                            var seenAdded = {};
+                            var seenId = {};
+                            var existingByText = {};
                             var cnt = pollOptionsModel.size();
                             for (var i = 0; i < cnt; i++) {
                                 var it = pollOptionsModel.value(i);
-                                if (it && it.selected && it.id) {
-                                    ids.push("" + it.id);
+                                if (!it) {
+                                    continue;
+                                }
+                                var rawTxt = it.text ? ("" + it.text).trim() : "";
+                                var rawId = (!it.is_new && it.id && ("" + it.id).length > 0) ? ("" + it.id) : "";
+                                if (rawTxt.length > 0 && rawId.length > 0) {
+                                    existingByText[rawTxt.toLowerCase()] = rawId;
+                                }
+                                if (!it.selected) {
+                                    continue;
+                                }
+                                if (it.is_new) {
+                                    if (rawTxt.length > 0 && !seenAdded[rawTxt.toLowerCase()]) {
+                                        seenAdded[rawTxt.toLowerCase()] = true;
+                                        added.push(rawTxt);
+                                    }
+                                } else if (rawId.length > 0 && !seenId[rawId]) {
+                                    seenId[rawId] = true;
+                                    ids.push(rawId);
                                 }
                             }
-                            backend.votePoll(chatPage.votePollId, ids);
+                            var pending = addPollOptionField.text.trim();
+                            if (pending.length > 0) {
+                                var pLow = pending.toLowerCase();
+                                if (existingByText[pLow]) {
+                                    var exId = existingByText[pLow];
+                                    if (!seenId[exId]) {
+                                        seenId[exId] = true;
+                                        ids.push(exId);
+                                    }
+                                } else if (!seenAdded[pLow]) {
+                                    added.push(pending);
+                                }
+                            }
+                            backend.votePollWithAdded(chatPage.votePollId, ids, added);
+                            addPollOptionField.text = "";
                             pollVoteSheet.close();
                         }
                     }
@@ -4471,18 +5849,23 @@ Page {
                         horizontalAlignment: HorizontalAlignment.Fill
                         leftPadding: ui.du(2.0)
                         rightPadding: ui.du(2.0)
-                        topPadding: ui.du(1.4)
-                        bottomPadding: ui.du(1.0)
+                        topPadding: ui.du(1.6)
+                        bottomPadding: ui.du(1.2)
                         Label {
                             text: chatPage.votePollQuestion
                             textFormat: TextFormat.Plain
                             multiline: true
                             textStyle {
-                                fontSize: FontSize.Medium
+                                fontSize: FontSize.Large
                                 fontWeight: FontWeight.Bold
                                 color: Color.create(backend.primaryText)
                             }
                         }
+                    }
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        preferredHeight: ui.px(1)
+                        background: Color.create(backend.dividerColor)
                     }
                     ListView {
                         id: pollOptionsList
@@ -4497,12 +5880,42 @@ Page {
                             if (!cur) {
                                 return;
                             }
+                            var nextSel = !cur.selected;
+                            var nextVotes = (cur.votes || 0) + (nextSel ? 1 : -1);
+                            if (nextVotes < 0) {
+                                nextVotes = 0;
+                            }
                             pollOptionsModel.replace(idx, {
                                 "id": cur.id,
+                                "is_new": !!cur.is_new,
                                 "text": cur.text,
-                                "votes": cur.votes,
-                                "selected": !cur.selected
+                                "votes": nextVotes,
+                                "pct": 0,
+                                "selected": nextSel
                             });
+                            var cnt = pollOptionsModel.size();
+                            var total = 0;
+                            for (var t = 0; t < cnt; t++) {
+                                var tv = pollOptionsModel.value(t);
+                                if (tv && tv.votes > 0) {
+                                    total += tv.votes;
+                                }
+                            }
+                            for (var j = 0; j < cnt; j++) {
+                                var it = pollOptionsModel.value(j);
+                                if (!it) {
+                                    continue;
+                                }
+                                var p = (total > 0 && it.votes > 0) ? Math.round((it.votes * 100) / total) : 0;
+                                pollOptionsModel.replace(j, {
+                                    "id": it.id,
+                                    "is_new": !!it.is_new,
+                                    "text": it.text,
+                                    "votes": it.votes,
+                                    "pct": p,
+                                    "selected": it.selected
+                                });
+                            }
                         }
                         listItemComponents: [
                             ListItemComponent {
@@ -4511,47 +5924,156 @@ Page {
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     leftPadding: ui.du(2.0)
                                     rightPadding: ui.du(2.0)
-                                    topPadding: ui.du(1.3)
-                                    bottomPadding: ui.du(1.3)
-                                    layout: StackLayout {
-                                        orientation: LayoutOrientation.LeftToRight
-                                    }
-                                    Label {
-                                        preferredWidth: ui.du(3.2)
-                                        verticalAlignment: VerticalAlignment.Center
-                                        text: ListItemData.selected ? "✓" : "○"
-                                        textStyle {
-                                            fontSize: FontSize.Medium
-                                            fontWeight: FontWeight.Bold
-                                            color: Color.create(ListItemData.selected ? "#2563EB" : backend.secondaryText)
+                                    topPadding: ui.du(0.9)
+                                    bottomPadding: ui.du(0.9)
+                                    layout: DockLayout {}
+                                    Container {
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        leftPadding: ui.du(1.6)
+                                        rightPadding: ui.du(1.6)
+                                        topPadding: ui.du(1.4)
+                                        bottomPadding: ui.du(1.2)
+                                        background: Color.create(backend.surfaceBg)
+                                        layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                        Container {
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                            Container {
+                                                preferredWidth: ui.du(3.6)
+                                                preferredHeight: ui.du(3.6)
+                                                rightMargin: ui.du(1.2)
+                                                verticalAlignment: VerticalAlignment.Center
+                                                leftPadding: ui.px(3)
+                                                rightPadding: ui.px(3)
+                                                topPadding: ui.px(3)
+                                                bottomPadding: ui.px(3)
+                                                background: Color.create(ListItemData.selected ? "#0084FF" : (backend.lightMode ? "#94A3B8" : "#6B7280"))
+                                                layout: DockLayout {}
+                                                Container {
+                                                    horizontalAlignment: HorizontalAlignment.Fill
+                                                    verticalAlignment: VerticalAlignment.Fill
+                                                    background: Color.create(ListItemData.selected ? "#0084FF" : backend.surfaceBg)
+                                                    layout: DockLayout {}
+                                                    ImageView {
+                                                        visible: !!ListItemData.selected
+                                                        imageSource: "asset:///icons/ic_check.png"
+                                                        filterColor: Color.White
+                                                        loadEffect: ImageViewLoadEffect.None
+                                                        preferredWidth: ui.du(2.6)
+                                                        preferredHeight: ui.du(2.6)
+                                                        horizontalAlignment: HorizontalAlignment.Center
+                                                        verticalAlignment: VerticalAlignment.Center
+                                                    }
+                                                }
+                                            }
+                                            Label {
+                                                layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                                verticalAlignment: VerticalAlignment.Center
+                                                text: ListItemData.text || ""
+                                                textFormat: TextFormat.Plain
+                                                multiline: true
+                                                topMargin: 0
+                                                bottomMargin: 0
+                                                textStyle {
+                                                    fontSize: FontSize.Default
+                                                    fontWeight: ListItemData.selected ? FontWeight.Bold : FontWeight.Normal
+                                                    color: Color.create(backend.primaryText)
+                                                }
+                                            }
+                                            Label {
+                                                visible: (ListItemData.votes || 0) > 0
+                                                leftMargin: ui.du(1.0)
+                                                verticalAlignment: VerticalAlignment.Center
+                                                text: ListItemData.votes + " \u00B7 " + (ListItemData.pct || 0) + "%"
+                                                topMargin: 0
+                                                bottomMargin: 0
+                                                textStyle {
+                                                    fontSize: FontSize.XSmall
+                                                    fontWeight: FontWeight.Bold
+                                                    color: Color.create(ListItemData.selected ? "#0084FF" : backend.secondaryText)
+                                                }
+                                            }
                                         }
-                                    }
-                                    Label {
-                                        layoutProperties: StackLayoutProperties {
-                                            spaceQuota: 1
-                                        }
-                                        verticalAlignment: VerticalAlignment.Center
-                                        text: ListItemData.text || ""
-                                        textFormat: TextFormat.Plain
-                                        multiline: true
-                                        textStyle {
-                                            fontSize: FontSize.Default
-                                            color: Color.create(backend.primaryText)
-                                        }
-                                    }
-                                    Label {
-                                        visible: (ListItemData.votes || 0) > 0
-                                        leftMargin: ui.du(1.0)
-                                        verticalAlignment: VerticalAlignment.Center
-                                        text: "(" + ListItemData.votes + ")"
-                                        textStyle {
-                                            fontSize: FontSize.Small
-                                            color: Color.create(backend.secondaryText)
+                                        Container {
+                                            topMargin: ui.du(0.8)
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            preferredHeight: ui.du(0.95)
+                                            background: Color.create(backend.lightMode ? "#E5E7EB" : "#3A3B3C")
+                                            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                            Container {
+                                                visible: (ListItemData.pct || 0) > 0
+                                                verticalAlignment: VerticalAlignment.Fill
+                                                layoutProperties: StackLayoutProperties { spaceQuota: Math.max(1, ListItemData.pct || 0) }
+                                                background: Color.create(ListItemData.selected ? "#0084FF" : (backend.lightMode ? "#93C5FD" : "#6B7280"))
+                                            }
+                                            Container {
+                                                visible: (ListItemData.pct || 0) < 100
+                                                verticalAlignment: VerticalAlignment.Fill
+                                                layoutProperties: StackLayoutProperties { spaceQuota: Math.max(1, 100 - (ListItemData.pct || 0)) }
+                                            }
                                         }
                                     }
                                 }
                             }
                         ]
+                    }
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        preferredHeight: ui.px(1)
+                        background: Color.create(backend.dividerColor)
+                    }
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        background: Color.create(backend.surfaceBg)
+                        leftPadding: ui.du(1.8)
+                        rightPadding: ui.du(1.8)
+                        topPadding: ui.du(1.1)
+                        bottomPadding: ui.du(1.2)
+                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                        TextField {
+                            id: addPollOptionField
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            verticalAlignment: VerticalAlignment.Center
+                            hintText: backend.i18n.addPollOption
+                            input.submitKey: SubmitKey.Done
+                            input.onSubmitted: {
+                                chatPage.addPendingPollOption();
+                            }
+                        }
+                        Container {
+                            leftMargin: ui.du(1.0)
+                            preferredWidth: ui.du(10.0)
+                            preferredHeight: ui.du(6.2)
+                            verticalAlignment: VerticalAlignment.Center
+                            opacity: addPollOptionField.text.trim().length > 0 ? 1.0 : 0.45
+                            layout: DockLayout {}
+                            gestureHandlers: [
+                                TapHandler {
+                                    onTapped: {
+                                        chatPage.addPendingPollOption();
+                                    }
+                                }
+                            ]
+                            ImageView {
+                                imageSource: "asset:///icons/bubble.amd"
+                                filterColor: Color.create("#0084FF")
+                                loadEffect: ImageViewLoadEffect.None
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                verticalAlignment: VerticalAlignment.Fill
+                            }
+                            Label {
+                                text: backend.i18n.addOptionBtn
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                topMargin: 0
+                                bottomMargin: 0
+                                textStyle {
+                                    fontSize: FontSize.Small
+                                    fontWeight: FontWeight.Bold
+                                    color: Color.White
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4712,22 +6234,29 @@ Page {
         },
         Sheet {
             id: mediaPreviewSheet
+            property string captionDraft: ""
             Page {
                 titleBar: TitleBar {
                     title: backend.i18n.photoPreviewTitle
                     dismissAction: ActionItem {
                         title: backend.i18n.cancel
-                        onTriggered: { mediaPreviewSheet.close(); }
+                        onTriggered: {
+                            mediaPreviewSheet.captionDraft = "";
+                            mediaPreviewCaption.text = "";
+                            mediaPreviewSheet.close();
+                        }
                     }
                     acceptAction: ActionItem {
                         title: backend.i18n.send
                         enabled: !backend.mediaPreviewBusy && backend.mediaPreviewPath.length > 0
                         onTriggered: {
-                            var cap = mediaPreviewCaption.text.trim();
+                            var cap = (mediaPreviewSheet.captionDraft.length > 0 ? mediaPreviewSheet.captionDraft : mediaPreviewCaption.text).trim();
                             backend.sendMediaWithCaption(backend.mediaPreviewPath, cap);
                             if (cap.length > 0 && composer.text.trim() === cap) {
                                 chatPage.clearComposer();
                             }
+                            mediaPreviewSheet.captionDraft = "";
+                            mediaPreviewCaption.text = "";
                             mediaPreviewSheet.close();
                         }
                     }
@@ -4770,6 +6299,8 @@ Page {
                             hintText: backend.i18n.captionHint
                             textStyle.base: chatPage.emojiStyle
                             layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            onTextChanging: { mediaPreviewSheet.captionDraft = text; }
+                            onTextChanged: { mediaPreviewSheet.captionDraft = text; }
                         }
                     }
                 }

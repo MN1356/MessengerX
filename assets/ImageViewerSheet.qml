@@ -8,6 +8,9 @@ Sheet {
     property variant galleryUrls: []
     property int galleryIndex: 0
     property real swipeStartX: 0
+    property real swipeStartY: 0
+    property bool swipeTracking: false
+    property bool pinchActive: false
     property real zoomScale: 1.0
 
     function setImage(url) {
@@ -50,6 +53,8 @@ Sheet {
             );
         } else {
             imageViewerSheet.zoomScale = 1.0;
+            imageViewerSheet.swipeTracking = false;
+            imageViewerSheet.pinchActive = false;
             zoomScroll.resetViewableArea(ScrollAnimation.None);
         }
     }
@@ -59,6 +64,35 @@ Sheet {
     }
 
     Page {
+        actions: [
+            ActionItem {
+                title: backend.i18n.copy
+                imageSource: "asset:///icons/ic_copy.png"
+                ActionBar.placement: ActionBarPlacement.OnBar
+                enabled: !imageViewerSheet.isGif && imageViewerSheet.imageUrl.length > 0
+                onTriggered: {
+                    backend.copyImageToClipboard(imageViewerSheet.imageUrl);
+                }
+            },
+            ActionItem {
+                title: backend.i18n.forward
+                imageSource: "asset:///icons/ic_send.png"
+                ActionBar.placement: ActionBarPlacement.OnBar
+                enabled: imageViewerSheet.imageUrl.length > 0
+                onTriggered: {
+                    backend.shareImageExternal(imageViewerSheet.imageUrl);
+                }
+            },
+            ActionItem {
+                title: backend.i18n.openInPictures
+                imageSource: "asset:///icons/ic_image.png"
+                ActionBar.placement: ActionBarPlacement.InOverflow
+                enabled: imageViewerSheet.imageUrl.length > 0
+                onTriggered: {
+                    backend.openInPicturesCard(imageViewerSheet.imageUrl);
+                }
+            }
+        ]
         titleBar: TitleBar {
             title: imageViewerSheet.isGif ? "GIF" : backend.i18n.photoTitle
             dismissAction: ActionItem {
@@ -81,6 +115,40 @@ Sheet {
             verticalAlignment: VerticalAlignment.Fill
             background: Color.Black
             layout: DockLayout {
+            }
+            onTouchCapture: {
+                if (imageViewerSheet.isGif) {
+                    return;
+                }
+                if (event.isDown()) {
+                    if (imageViewerSheet.swipeTracking || zoomScroll.contentScale > 1.02 || imageViewerSheet.zoomScale > 1.02) {
+                        imageViewerSheet.pinchActive = true;
+                        imageViewerSheet.swipeTracking = false;
+                    } else {
+                        imageViewerSheet.pinchActive = false;
+                        imageViewerSheet.swipeTracking = true;
+                        imageViewerSheet.swipeStartX = event.windowX;
+                        imageViewerSheet.swipeStartY = event.windowY;
+                    }
+                } else if (event.isCancel()) {
+                    imageViewerSheet.pinchActive = true;
+                    imageViewerSheet.swipeTracking = false;
+                } else if (event.isUp()) {
+                    var canSwipe = imageViewerSheet.swipeTracking
+                        && !imageViewerSheet.pinchActive
+                        && zoomScroll.contentScale <= 1.02
+                        && imageViewerSheet.zoomScale <= 1.02
+                        && imageViewerSheet.galleryUrls
+                        && imageViewerSheet.galleryUrls.length > 1;
+                    imageViewerSheet.swipeTracking = false;
+                    if (canSwipe) {
+                        var dx = event.windowX - imageViewerSheet.swipeStartX;
+                        var dy = event.windowY - imageViewerSheet.swipeStartY;
+                        if (Math.abs(dx) > 120 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+                            imageViewerSheet.stepGallery(dx > 0 ? -1 : 1);
+                        }
+                    }
+                }
             }
             attachedObjects: [
                 LayoutUpdateHandler {
@@ -106,27 +174,25 @@ Sheet {
                 gestureHandlers: [
                     DoubleTapHandler {
                         onDoubleTapped: {
+                            imageViewerSheet.zoomScale = 1.0;
+                            imageViewerSheet.swipeTracking = false;
+                            imageViewerSheet.pinchActive = false;
                             zoomScroll.resetViewableArea(ScrollAnimation.Default);
                         }
                     }
                 ]
                 onViewableAreaChanging: {
-                    if (typeof xScale !== "undefined") {
-                        imageViewerSheet.zoomScale = xScale;
-                    } else if (typeof scale !== "undefined") {
-                        imageViewerSheet.zoomScale = scale;
+                    imageViewerSheet.zoomScale = contentScale;
+                    if (contentScale > 1.02) {
+                        imageViewerSheet.pinchActive = true;
+                        imageViewerSheet.swipeTracking = false;
                     }
                 }
-                onTouch: {
-                    if (event.isDown()) {
-                        imageViewerSheet.swipeStartX = event.windowX;
-                    } else if (event.isUp() && imageViewerSheet.zoomScale <= 1.05 && imageViewerSheet.galleryUrls && imageViewerSheet.galleryUrls.length > 1) {
-                        var dx = event.windowX - imageViewerSheet.swipeStartX;
-                        if (dx > 120) {
-                            imageViewerSheet.stepGallery(-1);
-                        } else if (dx < -120) {
-                            imageViewerSheet.stepGallery(1);
-                        }
+                onViewableAreaChanged: {
+                    imageViewerSheet.zoomScale = contentScale;
+                    if (contentScale > 1.02) {
+                        imageViewerSheet.pinchActive = true;
+                        imageViewerSheet.swipeTracking = false;
                     }
                 }
 

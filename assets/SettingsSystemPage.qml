@@ -81,6 +81,15 @@ Page {
                 }
 
                 SettingsRow {
+                    iconSource: "asset:///icons/ic_copy.png"
+                    title: backend.i18n.exportLogs
+                    description: "Documents/MessengerX_export_*.log"
+                    onClicked: {
+                        backend.exportCombinedLogs();
+                    }
+                }
+
+                SettingsRow {
                     iconSource: "asset:///icons/ic_unsend.png"
                     title: backend.i18n.mediaCache
                     description: (backend.cacheSizeText.length > 0 ? backend.cacheSizeText : "0 B") + " · " + backend.i18n.tapToClear

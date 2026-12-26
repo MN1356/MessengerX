@@ -101,6 +101,14 @@ func (table *LSTable) WrapMessages() (upsert map[int64]*UpsertMessages, insert [
 		insert[i] = &WrappedMessage{LSInsertMessage: msg}
 		messageMap[msg.MessageId] = insert[i]
 	}
+	for _, msg := range table.LSDeleteThenInsertMessage {
+		if msg == nil || msg.MessageId == "" || messageMap[msg.MessageId] != nil {
+			continue
+		}
+		wrapped := &WrappedMessage{LSInsertMessage: msg.ToInsert()}
+		insert = append(insert, wrapped)
+		messageMap[msg.MessageId] = wrapped
+	}
 	for _, poll := range table.LSAddPollForThread {
 		if msg := messageMap[poll.LastUpdateMessageID]; msg != nil && msg.ThreadKey == poll.ThreadKey {
 			msg.PollID = poll.PollID

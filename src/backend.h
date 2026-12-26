@@ -9,6 +9,7 @@
 #include <bb/cascades/ArrayDataModel>
 #include <bb/cascades/DataModel>
 #include <bb/cascades/Image>
+#include <bb/platform/DeviceLockState>
 #include <bb/platform/NotificationResult>
 #include <bb/system/SystemUiResult>
 #include <QNetworkAccessManager>
@@ -21,6 +22,7 @@
 
 namespace bb {
 namespace platform {
+class HomeScreen;
 class NotificationDialog;
 }
 namespace system {
@@ -107,6 +109,9 @@ class Backend : public QObject
     Q_PROPERTY(bool hasLocalVideo READ hasLocalVideo NOTIFY localVideoChanged)
     Q_PROPERTY(bool lightMode READ lightMode WRITE setLightMode NOTIFY themeChanged)
     Q_PROPERTY(bool compactMode READ compactMode WRITE setCompactMode NOTIFY compactModeChanged)
+    Q_PROPERTY(bool bbmStyle READ bbmStyle WRITE setBbmStyle NOTIFY bbmStyleChanged)
+    Q_PROPERTY(bool bbmSwitching READ bbmSwitching NOTIFY bbmSwitchingChanged)
+    Q_PROPERTY(bool isPassport READ isPassport CONSTANT)
     Q_PROPERTY(bool showNicknames READ showNicknames WRITE setShowNicknames NOTIFY showNicknamesChanged)
     Q_PROPERTY(bool appLockEnabled READ appLockEnabled NOTIFY appLockChanged)
     Q_PROPERTY(bool appLocked READ appLocked NOTIFY appLockChanged)
@@ -292,6 +297,9 @@ public:
     bool hasLocalVideo() const;
     bool lightMode() const;
     bool compactMode() const;
+    bool bbmStyle() const;
+    bool bbmSwitching() const;
+    bool isPassport() const;
     bool showNicknames() const;
     int fontSizeLevel() const;
     double chatFontPt() const;
@@ -454,6 +462,7 @@ public:
     Q_INVOKABLE void clearMediaCache();
     Q_INVOKABLE void setFontSizeLevel(int level);
     Q_INVOKABLE void votePoll(const QString &pollId, const QVariantList &selectedOptionIds);
+    Q_INVOKABLE void votePollWithAdded(const QString &pollId, const QVariantList &selectedOptionIds, const QStringList &addedOptions);
     Q_INVOKABLE void createPoll(const QString &question, const QStringList &options);
     Q_INVOKABLE void createGroup(const QStringList &participantIds, const QString &name);
     Q_INVOKABLE void expandSystemRun(const QString &runKey);
@@ -480,6 +489,8 @@ public:
     Q_INVOKABLE void setLightMode(bool on);
     Q_INVOKABLE void toggleLightMode();
     Q_INVOKABLE void setCompactMode(bool on);
+    Q_INVOKABLE void setBbmStyle(bool on);
+    Q_INVOKABLE void requestBbmStyleSwitch(bool on);
     Q_INVOKABLE void setShowNicknames(bool on);
     bool appLockEnabled() const;
     bool appLocked() const;
@@ -497,6 +508,11 @@ public:
     Q_INVOKABLE void openFile(const QString &path, const QString &fileName, const QString &mimeType);
     Q_INVOKABLE void saveImage(const QString &path);
     Q_INVOKABLE void copyText(const QString &text);
+    Q_INVOKABLE bool copyImageToClipboard(const QString &path);
+    Q_INVOKABLE void openInPicturesCard(const QString &path);
+    Q_INVOKABLE void shareImageExternal(const QString &path);
+    Q_INVOKABLE void shareTextExternal(const QString &text);
+    Q_INVOKABLE void exportCombinedLogs();
     Q_INVOKABLE void clearPendingShare();
     Q_INVOKABLE void sendPendingShareToActiveThread();
     Q_INVOKABLE void startVoiceRecord();
@@ -539,6 +555,8 @@ Q_SIGNALS:
     void localVideoChanged();
     void themeChanged();
     void compactModeChanged();
+    void bbmStyleChanged();
+    void bbmSwitchingChanged();
     void showNicknamesChanged();
     void fontSizeLevelChanged();
     void archivedChanged();
@@ -585,6 +603,7 @@ private Q_SLOTS:
     void flushThreadsModelRebuild();
     void flushDrafts();
     void onThreadsFinished();
+    void completeBbmStyleSwitch();
     void onMoreThreadsFinished();
     void runGlobalSearch();
     void onGlobalSearchFinished();
@@ -626,6 +645,7 @@ private Q_SLOTS:
     void onAppBackgrounded();
     void onAppAsleep();
     void onAppAwake();
+    void onDeviceLockStateChanged(bb::platform::DeviceLockState::Type newState);
     void onInvoked(const bb::system::InvokeRequest &req);
     void onChildCardDone(const bb::system::CardDoneMessage &message);
     void onGeoTimeout();
@@ -692,9 +712,11 @@ private:
     void rebuildMessagesModel();
     void appendOrPrependMessage(const QVariantMap &rawMsg, bool prependIfNew);
     QVariantMap normalizeThread(const QVariantMap &raw) const;
+    QString localizeThreadSnippet(const QString &rawSnip) const;
     QVariantMap normalizeMessage(const QVariantMap &raw) const;
     QString formatTimestamp(qint64 ms, bool dateIfOlder) const;
     QString trKey(const char *key) const;
+    bool isDeviceUnlocked() const;
     QVariant parseJsonReply(QNetworkReply *reply, QString *errorOut) const;
     QNetworkReply *postJson(const QString &path, const QVariantMap &payload);
     QNetworkReply *getRequest(const QString &path);
@@ -754,6 +776,11 @@ private:
     qint64 m_lastSendMs;
     bool m_lightMode;
     bool m_compactMode;
+    bool m_bbmStyle;
+    bool m_bbmSwitching;
+    bool m_bbmTargetStyle;
+    QTimer *m_bbmSwitchTimeoutTimer;
+    bool m_isPassport;
     bool m_showNicknames;
     int m_fontSizeLevel;
     bool m_showArchived;
@@ -853,6 +880,7 @@ private:
     bool m_autoLoginTried;
     bool m_appFullscreen;
     bool m_appAsleep;
+    bb::platform::HomeScreen *m_homeScreen;
     int m_uiFgLockFd;
     int m_uiAliveLockFd;
     int m_healthMissCount;

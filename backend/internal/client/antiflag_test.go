@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -75,5 +76,54 @@ func TestAntiFlagCooldownCircuitBreakerAndBackfillCap(t *testing.T) {
 	mgr3.mu.RUnlock()
 	if resetTried || e2eeStatus == "re-registering" {
 		t.Fatalf("expected no auto re-registration on ConnectFailure, got resetTried=%v status=%q", resetTried, e2eeStatus)
+	}
+}
+
+func TestNetworkDropErrorAndE2EEKickTracking(t *testing.T) {
+	for _, errStr := range []string{
+		"read: software caused connection abort",
+		"dgw: pong timeout",
+		"dial tcp: i/o timeout",
+	} {
+		if !isNetworkDropError(errStr) {
+			t.Fatalf("expected isNetworkDropError(%q) = true", errStr)
+		}
+	}
+	for _, errStr := range []string{
+		"",
+		"dgw: received drain frame (SLB)",
+		"dgw: received drain frame (AppServerPush)",
+	} {
+		if isNetworkDropError(errStr) {
+			t.Fatalf("expected isNetworkDropError(%q) = false", errStr)
+		}
+	}
+
+	mgr := newTestManager(t)
+	mgr.handleEvent(context.Background(), &messagix.TransientDisconnectEvent{Err: errors.New("dgw: received drain frame (SLB)")})
+	mgr.mu.RLock()
+	dropAfterDrain := mgr.lastNetDropAt
+	mgr.mu.RUnlock()
+	if !dropAfterDrain.IsZero() {
+		t.Fatalf("expected drain frame not to set lastNetDropAt, got %v", dropAfterDrain)
+	}
+
+	mgr.handleEvent(context.Background(), &messagix.TransientDisconnectEvent{Err: errors.New("read: software caused connection abort")})
+	mgr.mu.RLock()
+	dropAfterAbort := mgr.lastNetDropAt
+	mgr.mu.RUnlock()
+	if dropAfterAbort.IsZero() {
+		t.Fatal("expected connection abort to set lastNetDropAt")
+	}
+}
+
+func TestSignalRTCWakeNonBlocking(t *testing.T) {
+	mgr := newTestManager(t)
+	mgr.signalRTCWake()
+	mgr.signalRTCWake() // must not block when buffer is already full
+	select {
+	case <-mgr.rtcWake:
+	default:
+		t.Fatal("expected signalRTCWake to enqueue wakeup signal")
 	}
 }

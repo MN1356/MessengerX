@@ -28,11 +28,12 @@ static const char *HUB_ICON_MARK_READ   = "ic_hub_mark_read_bw.png";
 static const char *HUB_ICON_MARK_UNREAD = "ic_hub_mark_unread_bw.png";
 
 // Do NOT change HUB_SERVICE_URL or HUB_INVOKE_TARGET: changing UDS IDs leaves ghost Hub accounts on BB10.
-static const char *HUB_SERVICE_URL   = "com.NhatLee.MessengerX.hub";
-static const char *HUB_INVOKE_TARGET = "com.NhatLee.MessengerX";
-static const char *HUB_MIME_TYPE     = "application/vnd.messengerx.hub.chat";
+static const char *HUB_SERVICE_URL    = "com.NhatLee.MessengerX.hub";
+static const char *HUB_INVOKE_TARGET  = "com.NhatLee.MessengerX";
+static const char *HUB_SERVICE_TARGET = "com.NhatLee.MessengerX.service";
+static const char *HUB_MIME_TYPE      = "application/vnd.messengerx.hub.chat";
 static const long long HUB_CATEGORY_ID = 1;
-static const int HUB_SCHEMA_VERSION  = 10;
+static const int HUB_SCHEMA_VERSION   = 11;
 
 static const unsigned int HUB_CONTEXT_STATE_READ   = 0x01;
 static const unsigned int HUB_CONTEXT_STATE_UNREAD = 0x02;
@@ -266,10 +267,16 @@ bool HubIntegration::initInternal(bool forceRegister)
     uds_account_data_set_type(account, UDS_ACCOUNT_TYPE_IM);
 
     bool rebuiltFresh = false;
-    rc = uds_account_updated(m_udsHandle, account);
-    if (rc != UDS_SUCCESS) {
-        rc = uds_account_added(m_udsHandle, account);
-        rebuiltFresh = (rc == UDS_SUCCESS);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        rc = uds_account_updated(m_udsHandle, account);
+        if (rc != UDS_SUCCESS) {
+            rc = uds_account_added(m_udsHandle, account);
+            rebuiltFresh = (rc == UDS_SUCCESS);
+        }
+        if (rc != 505) { // HUB_ERROR_TIMEOUT
+            break;
+        }
+        ::usleep(250000);
     }
     uds_account_data_destroy(account);
 
@@ -291,11 +298,11 @@ bool HubIntegration::initInternal(bool forceRegister)
     registerItemAction(m_udsHandle, ACCOUNT_ID, ACTION_OPEN, HUB_INVOKE_TARGET,
                        "application", HUB_MIME_TYPE, HUB_ICON_OPEN, "Open in MessengerX",
                        HUB_CONTEXT_STATE_READ | HUB_CONTEXT_STATE_UNREAD, UDS_PLACEMENT_DEFAULT);
-    registerItemAction(m_udsHandle, ACCOUNT_ID, ACTION_MARK_READ, HUB_INVOKE_TARGET,
-                       "application", HUB_MIME_TYPE, HUB_ICON_MARK_READ, "Mark Read",
+    registerItemAction(m_udsHandle, ACCOUNT_ID, ACTION_MARK_READ, HUB_SERVICE_TARGET,
+                       "service", HUB_MIME_TYPE, HUB_ICON_MARK_READ, "Mark Read",
                        HUB_CONTEXT_STATE_UNREAD, UDS_PLACEMENT_DEFAULT);
-    registerItemAction(m_udsHandle, ACCOUNT_ID, ACTION_MARK_UNREAD, HUB_INVOKE_TARGET,
-                       "application", HUB_MIME_TYPE, HUB_ICON_MARK_UNREAD, "Mark Unread",
+    registerItemAction(m_udsHandle, ACCOUNT_ID, ACTION_MARK_UNREAD, HUB_SERVICE_TARGET,
+                       "service", HUB_MIME_TYPE, HUB_ICON_MARK_UNREAD, "Mark Unread",
                        HUB_CONTEXT_STATE_READ, UDS_PLACEMENT_DEFAULT);
 
     if (!rebuiltFresh) {

@@ -50,6 +50,11 @@ Page {
                                 preferredHeight: backend.compactMode ? ui.du(6.8) : ui.du(10.2)
                                 minWidth: backend.compactMode ? ui.du(6.8) : ui.du(10.2)
                                 minHeight: backend.compactMode ? ui.du(6.8) : ui.du(10.2)
+                                leftPadding: backend.bbmStyle ? ui.px(2) : 0
+                                rightPadding: backend.bbmStyle ? ui.px(2) : 0
+                                topPadding: backend.bbmStyle ? ui.px(2) : 0
+                                bottomPadding: backend.bbmStyle ? ui.px(2) : 0
+                                background: backend.bbmStyle ? Color.create(backend.lightMode ? "#9CA3AF" : "#4B5563") : Color.Transparent
                                 verticalAlignment: VerticalAlignment.Center
                                 layout: DockLayout {
                                 }
@@ -58,9 +63,11 @@ Page {
                                     visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     verticalAlignment: VerticalAlignment.Fill
+                                    background: backend.bbmStyle ? Color.create(ListItemData.avatar_bg || "#0084FF") : Color.Transparent
                                     layout: DockLayout {
                                     }
                                     ImageView {
+                                        visible: !backend.bbmStyle
                                         imageSource: "asset:///icons/circle.png"
                                         filterColor: ListItemData.avatar_bg ? Color.create(ListItemData.avatar_bg) : Color.create("#0084FF")
                                         loadEffect: ImageViewLoadEffect.None
@@ -79,17 +86,24 @@ Page {
                                     }
                                 }
 
-                                ImageView {
+                                Container {
                                     visible: ListItemData.avatar_url && ListItemData.avatar_url.length > 0
-                                    imageSource: ListItemData.avatar_url
-                                    loadEffect: ImageViewLoadEffect.None
-                                    scalingMethod: ScalingMethod.AspectFit
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     verticalAlignment: VerticalAlignment.Fill
+                                    clipContentToBounds: backend.bbmStyle
+                                    layout: DockLayout {
+                                    }
+                                    ImageView {
+                                        imageSource: ListItemData.avatar_url
+                                        loadEffect: ImageViewLoadEffect.None
+                                        scalingMethod: backend.bbmStyle ? ScalingMethod.AspectFill : ScalingMethod.AspectFit
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
                                 }
 
                                 ImageView {
-                                    visible: backend.lightMode
+                                    visible: backend.lightMode && !backend.bbmStyle
                                     imageSource: "asset:///icons/avatar_ring.png"
                                     filterColor: Color.create("#D1D5DB")
                                     loadEffect: ImageViewLoadEffect.None

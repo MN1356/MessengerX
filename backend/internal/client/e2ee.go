@@ -376,7 +376,11 @@ func (m *Manager) handleWAEvent(rawEvt any) {
 			Str("id", evt.Info.ID).
 			Type("msg_type", evt.Message).
 			Msg("E2EE FBMessage received")
-		m.ingestWAMessage(evt)
+		if m.waMediaSem != nil && m.enqueueWAEvent(evt, waEventMayDownloadMedia(evt)) {
+			// queued in per-thread FIFO order behind any in-flight media
+		} else {
+			m.ingestWAMessage(evt)
+		}
 	default:
 		if callEvt, ok := rawEvt.(*events.FBCallEvent); ok {
 			m.logWACallEvent(rawEvt)
@@ -689,6 +693,100 @@ func (m *Manager) handleUndecryptableWAMessage(evt *events.UndecryptableMessage)
 	}
 }
 
+func (m *Manager) enqueueWAMediaMessage(evt *events.FBMessage) {
+	m.enqueueWAEvent(evt, true)
+}
+
+func (m *Manager) enqueueWAEvent(evt *events.FBMessage, forceQueue bool) bool {
+	if evt == nil {
+		return false
+	}
+	tid, _ := strconv.ParseInt(evt.Info.Chat.User, 10, 64)
+	m.waMediaMu.Lock()
+	if m.waMediaQueues == nil {
+		m.waMediaQueues = make(map[int64][]*events.FBMessage)
+	}
+	qLen := len(m.waMediaQueues[tid])
+	if !forceQueue && qLen == 0 {
+		m.waMediaMu.Unlock()
+		return false
+	}
+	wasEmpty := qLen == 0
+	m.waMediaQueues[tid] = append(m.waMediaQueues[tid], evt)
+	gen := m.waMediaGen
+	m.waMediaMu.Unlock()
+	if wasEmpty {
+		go m.drainWAMediaQueue(tid, gen)
+	}
+	return true
+}
+
+func (m *Manager) drainWAMediaQueue(tid int64, gen uint64) {
+	for {
+		m.waMediaMu.Lock()
+		if m.waMediaGen != gen {
+			m.waMediaMu.Unlock()
+			return
+		}
+		q := m.waMediaQueues[tid]
+		if len(q) == 0 {
+			delete(m.waMediaQueues, tid)
+			m.waMediaMu.Unlock()
+			return
+		}
+		evt := q[0]
+		m.waMediaMu.Unlock()
+
+		m.waMediaSem <- struct{}{}
+		m.ingestWAMessage(evt)
+		<-m.waMediaSem
+
+		m.waMediaMu.Lock()
+		if m.waMediaGen != gen {
+			m.waMediaMu.Unlock()
+			return
+		}
+		q = m.waMediaQueues[tid]
+		if len(q) <= 1 {
+			delete(m.waMediaQueues, tid)
+			m.waMediaMu.Unlock()
+			return
+		}
+		m.waMediaQueues[tid] = q[1:]
+		m.waMediaMu.Unlock()
+	}
+}
+
+func waEventMayDownloadMedia(evt *events.FBMessage) bool {
+	if evt == nil {
+		return false
+	}
+	ca, ok := evt.Message.(*waConsumerApplication.ConsumerApplication)
+	if !ok {
+		return true
+	}
+	payload := ca.GetPayload()
+	if payload == nil {
+		return false
+	}
+	if appData := payload.GetApplicationData(); appData != nil && appData.GetRevoke() != nil {
+		return false
+	}
+	content := payload.GetContent()
+	if content == nil {
+		return false
+	}
+	switch content.GetContent().(type) {
+	case *waConsumerApplication.ConsumerApplication_Content_MessageText,
+		*waConsumerApplication.ConsumerApplication_Content_StatusTextMessage,
+		*waConsumerApplication.ConsumerApplication_Content_ReactionMessage,
+		*waConsumerApplication.ConsumerApplication_Content_EditMessage:
+		return false
+	default:
+		return true
+	}
+}
+
 func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	if evt == nil {
 		return
@@ -761,6 +859,8 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	m.mu.RLock()
 	cli := m.cli
 	e2ee := m.e2eeCli
+	gen := m.sessionGen
+	expectedUID := m.userID
 	m.mu.RUnlock()
 
 	wa := m.extractWAContent(context.Background(), cli, e2ee, evt, nil, msgID)
@@ -805,13 +905,35 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	}
 
 	m.mu.Lock()
+	if m.sessionGen != gen || m.e2eeCli != e2ee || m.userID != expectedUID {
+		m.mu.Unlock()
+		return
+	}
 	isSelf := evt.Info.IsFromMe || (senderID != 0 && senderID == m.userID)
 	msg.IsSelf = isSelf
 	msg.SenderName = m.resolveSenderNameLocked(senderID, isSelf, evt.Info.PushName)
 	if wa.replyToID != "" {
 		msg.ReplyToID, msg.ReplyToSender, msg.ReplyToText = m.resolveReplyFieldsLocked(threadID, wa.replyToID, wa.replyToSenderID, "", 0, "")
 	}
-	m.upsertThreadLocked(threadID, "", snippet, ts, 0, false, tt, m.contactAvatars[threadID], false)
+	alreadySeen := false
+	if seen := m.msgSeen[threadID]; seen != nil {
+		_, alreadySeen = seen[msg.ID]
+	}
+	var nextUnread int64
+	hasUnread := false
+	if !alreadySeen {
+		if isSelf {
+			nextUnread = 0
+			hasUnread = true
+		} else {
+			nextUnread = 1
+			if th := m.threads[threadID]; th != nil && th.UnreadCount > 0 {
+				nextUnread = th.UnreadCount + 1
+			}
+			hasUnread = true
+		}
+	}
+	m.upsertThreadLocked(threadID, "", snippet, ts, nextUnread, hasUnread, tt, m.contactAvatars[threadID], false)
 	m.upsertMessageLocked(msg, true)
 	m.mu.Unlock()
 	m.logger.Info().
@@ -1515,13 +1637,66 @@ func decodeArmadilloCall(ext *waArmadilloXMA.ExtendedContentMessage) (kind, call
 	return "call", callType, missed, summary
 }
 
+func extractURLFromBlob(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if u := unwrapFBRedirectURL(s); isValidHTTPURL(u) {
+		return u
+	}
+	s = strings.ReplaceAll(s, `\/`, "/")
+	for _, prefix := range []string{"https://", "http://"} {
+		idx := strings.Index(s, prefix)
+		if idx < 0 {
+			continue
+		}
+		tail := s[idx:]
+		end := strings.IndexAny(tail, " \t\r\n\"'<>\\)]}")
+		if end >= 0 {
+			tail = tail[:end]
+		}
+		tail = strings.TrimRight(tail, ".,;:!?")
+		tail = unwrapFBRedirectURL(tail)
+		if isValidHTTPURL(tail) {
+			return tail
+		}
+	}
+	return ""
+}
+
 func extractExtURL(ext *waArmadilloXMA.ExtendedContentMessage) string {
+	if ext == nil {
+		return ""
+	}
 	for _, cta := range ext.GetCtas() {
-		for _, candidate := range []string{cta.GetNativeURL(), cta.GetActionURL()} {
-			candidate = unwrapFBRedirectURL(candidate)
-			if isValidHTTPURL(candidate) {
-				return candidate
+		for _, candidate := range []string{cta.GetNativeURL(), cta.GetActionURL(), cta.GetActionContentBlob()} {
+			if u := extractURLFromBlob(candidate); u != "" {
+				return u
 			}
+		}
+	}
+	for _, candidate := range []string{ext.GetContentRef(), ext.GetXmaDataclass(), ext.GetHeaderSubtitle(), ext.GetSubtitleText()} {
+		if u := extractURLFromBlob(candidate); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
+func extractWrappedXMAURL(xma *table.WrappedXMA) string {
+	if xma == nil {
+		return ""
+	}
+	var ctaAction, ctaNative, ctaBlob string
+	if xma.CTA != nil {
+		ctaAction = xma.CTA.ActionUrl
+		ctaNative = xma.CTA.NativeUrl
+		ctaBlob = xma.CTA.ActionContentBlob
+	}
+	for _, candidate := range []string{xma.ActionUrl, ctaAction, ctaNative, ctaBlob, xma.XmaDataclass, xma.HeaderSubtitleText, xma.SubtitleText} {
+		if u := extractURLFromBlob(candidate); u != "" {
+			return u
 		}
 	}
 	return ""

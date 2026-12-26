@@ -4,7 +4,7 @@ import bb.system 1.2
 TabbedPane {
     id: mainTabs
     showTabsOnActionBar: false
-    property variant emojiStyle: emojiFontDef.style
+    property variant emojiStyle: backend.bbmStyle ? bbmEmojiFontDef.style : emojiFontDef.style
 
     function syncCallsTab() {
         callsTabModel.clear();
@@ -94,6 +94,9 @@ TabbedPane {
             property variant emojiStyle: mainTabs.emojiStyle
 
     onPopTransitionEnded: {
+        if (page == rootPage) {
+            return;
+        }
         if (page.boundThreadId && page.boundThreadId == backend.activeThreadId) {
             backend.closeThread();
         }
@@ -241,7 +244,9 @@ TabbedPane {
         }
 
         function popChat() {
-            nav.pop();
+            if (nav.count() > 1 && nav.top != rootPage) {
+                nav.pop();
+            }
         }
 
         function syncBulkSelectionState() {
@@ -306,7 +311,7 @@ TabbedPane {
             if (rootPage.searchOpen) {
                 rootPage.toggleSearch();
             }
-            if (nav.top != rootPage) {
+            if (nav.count() > 1 && nav.top != rootPage) {
                 if (backend.activeThreadId == "156025504001094") {
                     return;
                 }
@@ -344,7 +349,7 @@ TabbedPane {
                 rootPage.openMetaAI();
                 return;
             }
-            if (nav.top != rootPage) {
+            if (nav.count() > 1 && nav.top != rootPage) {
                 if (backend.activeThreadId == tid) {
                     return;
                 }
@@ -365,10 +370,54 @@ TabbedPane {
                 content: Container {
                     horizontalAlignment: HorizontalAlignment.Fill
                     verticalAlignment: VerticalAlignment.Fill
-                    leftPadding: ui.du(2.0)
+                    leftPadding: backend.bbmStyle ? ui.du(1.4) : ui.du(2.0)
                     rightPadding: ui.du(1.0)
                     layout: StackLayout {
                         orientation: LayoutOrientation.LeftToRight
+                    }
+
+                    Container {
+                        visible: backend.loggedIn && backend.bbmStyle
+                        preferredWidth: ui.du(7.8)
+                        preferredHeight: ui.du(7.8)
+                        rightMargin: ui.du(1.4)
+                        verticalAlignment: VerticalAlignment.Center
+                        leftPadding: ui.px(2)
+                        rightPadding: ui.px(2)
+                        topPadding: ui.px(2)
+                        bottomPadding: ui.px(2)
+                        background: Color.create("#4B5563")
+                        clipContentToBounds: true
+                        layout: DockLayout {
+                        }
+                        Container {
+                            visible: backend.userAvatarUrl.length == 0
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            verticalAlignment: VerticalAlignment.Fill
+                            background: Color.create("#0084FF")
+                            layout: DockLayout {
+                            }
+                            Label {
+                                text: backend.userName.length > 0 ? backend.userName.substring(0, 1).toUpperCase() : "M"
+                                horizontalAlignment: HorizontalAlignment.Center
+                                verticalAlignment: VerticalAlignment.Center
+                                topMargin: 0
+                                bottomMargin: 0
+                                textStyle {
+                                    fontSize: FontSize.Large
+                                    fontWeight: FontWeight.Bold
+                                    color: Color.White
+                                }
+                            }
+                        }
+                        ImageView {
+                            visible: backend.userAvatarUrl.length > 0
+                            imageSource: backend.userAvatarUrl
+                            loadEffect: ImageViewLoadEffect.None
+                            scalingMethod: ScalingMethod.AspectFill
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            verticalAlignment: VerticalAlignment.Fill
+                        }
                     }
 
                     Label {
@@ -381,9 +430,11 @@ TabbedPane {
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
+                            base: nav.emojiStyle
                             fontSize: FontSize.Large
                             fontWeight: FontWeight.Bold
-                            color: Color.create(backend.primaryText)
+                            textAlign: TextAlign.Left
+                            color: Color.create(backend.bbmStyle ? "#FFFFFF" : backend.primaryText)
                         }
                     }
 
@@ -403,7 +454,7 @@ TabbedPane {
                         ]
                         ImageView {
                             imageSource: "asset:///icons/ic_refresh.png"
-                            filterColor: Color.create(backend.primaryText)
+                            filterColor: Color.create(backend.bbmStyle ? "#FFFFFF" : backend.primaryText)
                             loadEffect: ImageViewLoadEffect.None
                             preferredWidth: ui.du(4.6)
                             preferredHeight: ui.du(4.6)
@@ -459,6 +510,9 @@ TabbedPane {
             background: Color.create(backend.pageBg)
             layout: StackLayout {
                 orientation: LayoutOrientation.TopToBottom
+            }
+
+            FocusSink {
             }
 
             Container {
@@ -943,102 +997,6 @@ TabbedPane {
                 }
 
                 Container {
-                    visible: !rootPage.searchOpen && !rootPage.bulkSelectMode && !backend.showArchived && !backend.showRequests && !backend.showUnreadOnly && backend.onlineThreads.length > 0
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.du(11.4)
-                    background: Color.create(backend.pageBg)
-                    leftPadding: ui.du(0.8)
-                    rightPadding: ui.du(0.8)
-                    ListView {
-                        id: onlineList
-                        horizontalAlignment: HorizontalAlignment.Fill
-                        verticalAlignment: VerticalAlignment.Fill
-                        layout: StackListLayout {
-                            orientation: LayoutOrientation.LeftToRight
-                        }
-                        dataModel: onlineModel
-                        function openOnline(tid, name, encrypted) {
-                            rootPage.openThreadFromNotification(tid, name, encrypted);
-                        }
-                        onTriggered: {
-                            var item = dataModel.data(indexPath);
-                            if (item && item.id) {
-                                rootPage.openThreadFromNotification(item.id, item.name, !!item.encrypted);
-                            }
-                        }
-                        listItemComponents: [
-                            ListItemComponent {
-                                type: ""
-                                Container {
-                                    id: onlineRow
-                                    preferredWidth: ui.du(10.0)
-                                    topPadding: ui.du(0.6)
-                                    bottomPadding: ui.du(0.6)
-                                    leftPadding: ui.du(0.6)
-                                    rightPadding: ui.du(0.6)
-                                    layout: StackLayout {
-                                        orientation: LayoutOrientation.TopToBottom
-                                    }
-                                    Container {
-                                        preferredWidth: ui.du(6.6)
-                                        preferredHeight: ui.du(6.6)
-                                        horizontalAlignment: HorizontalAlignment.Center
-                                        layout: DockLayout {
-                                        }
-                                        ImageView {
-                                            visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
-                                            imageSource: "asset:///icons/circle.png"
-                                            filterColor: ListItemData.avatar_bg ? Color.create(ListItemData.avatar_bg) : Color.create("#0084FF")
-                                            loadEffect: ImageViewLoadEffect.None
-                                            horizontalAlignment: HorizontalAlignment.Fill
-                                            verticalAlignment: VerticalAlignment.Fill
-                                        }
-                                        Label {
-                                            visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
-                                            text: ListItemData.initials || "?"
-                                            horizontalAlignment: HorizontalAlignment.Center
-                                            verticalAlignment: VerticalAlignment.Center
-                                            textStyle {
-                                                fontSize: FontSize.Medium
-                                                fontWeight: FontWeight.Bold
-                                                color: Color.White
-                                            }
-                                        }
-                                        ImageView {
-                                            visible: ListItemData.avatar_url && ListItemData.avatar_url.length > 0
-                                            imageSource: ListItemData.avatar_url || ""
-                                            loadEffect: ImageViewLoadEffect.None
-                                            scalingMethod: ScalingMethod.AspectFill
-                                            horizontalAlignment: HorizontalAlignment.Fill
-                                            verticalAlignment: VerticalAlignment.Fill
-                                        }
-                                        ImageView {
-                                            imageSource: "asset:///icons/circle.png"
-                                            filterColor: Color.create("#22C55E")
-                                            loadEffect: ImageViewLoadEffect.None
-                                            preferredWidth: ui.du(1.8)
-                                            preferredHeight: ui.du(1.8)
-                                            horizontalAlignment: HorizontalAlignment.Right
-                                            verticalAlignment: VerticalAlignment.Bottom
-                                        }
-                                    }
-                                    Label {
-                                        topMargin: ui.du(0.4)
-                                        horizontalAlignment: HorizontalAlignment.Center
-                                        text: ListItemData.short_name || ""
-                                        multiline: false
-                                        textStyle {
-                                            fontSize: FontSize.XXSmall
-                                            color: Color.create(backend.primaryText)
-                                        }
-                                    }
-                                }
-                            }
-                        ]
-                    }
-                }
-
-                Container {
                     visible: backend.showArchived
                     horizontalAlignment: HorizontalAlignment.Fill
                     background: Color.create(backend.surfaceBg)
@@ -1386,6 +1344,11 @@ TabbedPane {
                                         preferredHeight: backend.compactMode ? ui.du(6.8) : ui.du(10.2)
                                         minWidth: backend.compactMode ? ui.du(6.8) : ui.du(10.2)
                                         minHeight: backend.compactMode ? ui.du(6.8) : ui.du(10.2)
+                                        leftPadding: backend.bbmStyle ? ui.px(2) : 0
+                                        rightPadding: backend.bbmStyle ? ui.px(2) : 0
+                                        topPadding: backend.bbmStyle ? ui.px(2) : 0
+                                        bottomPadding: backend.bbmStyle ? ui.px(2) : 0
+                                        background: backend.bbmStyle ? Color.create(backend.lightMode ? "#9CA3AF" : "#4B5563") : Color.Transparent
                                         verticalAlignment: VerticalAlignment.Center
                                         layout: DockLayout {
                                         }
@@ -1394,9 +1357,11 @@ TabbedPane {
                                             visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
                                             horizontalAlignment: HorizontalAlignment.Fill
                                             verticalAlignment: VerticalAlignment.Fill
+                                            background: backend.bbmStyle ? Color.create(ListItemData.avatar_bg || "#0084FF") : Color.Transparent
                                             layout: DockLayout {
                                             }
                                             ImageView {
+                                                visible: !backend.bbmStyle
                                                 imageSource: "asset:///icons/circle.png"
                                                 filterColor: ListItemData.avatar_bg ? Color.create(ListItemData.avatar_bg) : Color.create("#0084FF")
                                                 loadEffect: ImageViewLoadEffect.None
@@ -1415,17 +1380,24 @@ TabbedPane {
                                             }
                                         }
 
-                                        ImageView {
+                                        Container {
                                             visible: ListItemData.avatar_url && ListItemData.avatar_url.length > 0
-                                            imageSource: ListItemData.avatar_url
-                                            loadEffect: ImageViewLoadEffect.None
-                                            scalingMethod: ScalingMethod.AspectFit
                                             horizontalAlignment: HorizontalAlignment.Fill
                                             verticalAlignment: VerticalAlignment.Fill
+                                            clipContentToBounds: backend.bbmStyle
+                                            layout: DockLayout {
+                                            }
+                                            ImageView {
+                                                imageSource: ListItemData.avatar_url
+                                                loadEffect: ImageViewLoadEffect.None
+                                                scalingMethod: backend.bbmStyle ? ScalingMethod.AspectFill : ScalingMethod.AspectFit
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                verticalAlignment: VerticalAlignment.Fill
+                                            }
                                         }
 
                                         ImageView {
-                                            visible: backend.lightMode
+                                            visible: backend.lightMode && !backend.bbmStyle
                                             imageSource: "asset:///icons/avatar_ring.png"
                                             filterColor: Color.create("#D1D5DB")
                                             loadEffect: ImageViewLoadEffect.None
@@ -1434,7 +1406,7 @@ TabbedPane {
                                         }
 
                                         Container {
-                                            visible: ListItemData.online
+                                            visible: ListItemData.online && !backend.bbmStyle
                                             horizontalAlignment: HorizontalAlignment.Right
                                             verticalAlignment: VerticalAlignment.Bottom
                                             preferredWidth: backend.compactMode ? ui.du(2.0) : ui.du(2.8)
@@ -1560,6 +1532,47 @@ TabbedPane {
                                                 orientation: LayoutOrientation.LeftToRight
                                             }
 
+                                            // Inline BBM D/R badge before snippet when last message is from me
+                                            Container {
+                                                visible: backend.bbmStyle && !!ListItemData.last_is_self && ListItemData.bbm_receipt_code && ListItemData.bbm_receipt_code.length > 0
+                                                rightMargin: ui.du(0.65)
+                                                verticalAlignment: VerticalAlignment.Center
+                                                minWidth: ui.du(2.3)
+                                                minHeight: ui.du(2.3)
+                                                preferredWidth: ui.du(2.3)
+                                                preferredHeight: ui.du(2.3)
+                                                background: Color.create(ListItemData.bbm_receipt_code === "R" ? "#65B92D" : "#6B7280")
+                                                layout: DockLayout {
+                                                }
+                                                Label {
+                                                    text: ListItemData.bbm_receipt_code || ""
+                                                    horizontalAlignment: HorizontalAlignment.Fill
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                    topMargin: 0
+                                                    bottomMargin: 0
+                                                    leftMargin: 0
+                                                    rightMargin: 0
+                                                    textStyle {
+                                                        fontSize: FontSize.XXSmall
+                                                        fontWeight: FontWeight.Bold
+                                                        textAlign: TextAlign.Center
+                                                        color: Color.White
+                                                    }
+                                                }
+                                            }
+
+                                            // Inline BBM green online dot before snippet when last message is from peer and peer is online
+                                            ImageView {
+                                                visible: backend.bbmStyle && !ListItemData.last_is_self && !!ListItemData.online
+                                                imageSource: "asset:///icons/circle.png"
+                                                filterColor: Color.create("#22C55E")
+                                                loadEffect: ImageViewLoadEffect.None
+                                                preferredWidth: ui.du(1.5)
+                                                preferredHeight: ui.du(1.5)
+                                                rightMargin: ui.du(0.65)
+                                                verticalAlignment: VerticalAlignment.Center
+                                            }
+
                                             Label {
                                                 text: ListItemData.snippet
                                                 multiline: false
@@ -1581,8 +1594,8 @@ TabbedPane {
                                                 visible: ListItemData.unread_label && ListItemData.unread_label.length > 0
                                                 leftMargin: ui.du(0.8)
                                                 verticalAlignment: VerticalAlignment.Center
-                                                preferredWidth: (ListItemData.unread_label && ListItemData.unread_label.length > 1) ? ui.du(4.6) : ui.du(3.6)
-                                                preferredHeight: ui.du(3.6)
+                                                preferredWidth: (ListItemData.unread_label && ListItemData.unread_label.length > 2) ? ui.du(6.0) : ((ListItemData.unread_label && ListItemData.unread_label.length > 1) ? ui.du(5.2) : ui.du(4.2))
+                                                preferredHeight: ui.du(4.2)
                                                 layout: DockLayout {
                                                 }
                                                 ImageView {
@@ -1601,7 +1614,7 @@ TabbedPane {
                                                     leftMargin: 0
                                                     rightMargin: 0
                                                     textStyle {
-                                                        fontSize: FontSize.XXSmall
+                                                        fontSize: FontSize.XSmall
                                                         fontWeight: FontWeight.Bold
                                                         textAlign: TextAlign.Center
                                                         color: Color.White
@@ -1943,14 +1956,21 @@ TabbedPane {
                                                 preferredWidth: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
                                                 preferredHeight: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
                                                 rightMargin: ui.du(1.4 * activeRow.ListItem.view.scaleZ)
+                                                leftPadding: backend.bbmStyle ? ui.px(2) : 0
+                                                rightPadding: backend.bbmStyle ? ui.px(2) : 0
+                                                topPadding: backend.bbmStyle ? ui.px(2) : 0
+                                                bottomPadding: backend.bbmStyle ? ui.px(2) : 0
+                                                background: backend.bbmStyle ? Color.create(backend.lightMode ? "#9CA3AF" : "#4B5563") : Color.Transparent
                                                 verticalAlignment: VerticalAlignment.Center
                                                 layout: DockLayout {}
                                                 Container {
                                                     visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
                                                     horizontalAlignment: HorizontalAlignment.Fill
                                                     verticalAlignment: VerticalAlignment.Fill
+                                                    background: backend.bbmStyle ? Color.create(ListItemData.avatar_bg || "#0084FF") : Color.Transparent
                                                     layout: DockLayout {}
                                                     ImageView {
+                                                        visible: !backend.bbmStyle
                                                         imageSource: "asset:///icons/circle.png"
                                                         filterColor: Color.create(ListItemData.avatar_bg || "#0084FF")
                                                         loadEffect: ImageViewLoadEffect.None
@@ -1965,17 +1985,23 @@ TabbedPane {
                                                         textStyle { fontSize: FontSize.Medium; fontWeight: FontWeight.Bold; color: Color.White }
                                                     }
                                                 }
-                                                ImageView {
+                                                Container {
                                                     visible: ListItemData.avatar_url && ListItemData.avatar_url.length > 0
-                                                    imageSource: ListItemData.avatar_url || ""
-                                                    loadEffect: ImageViewLoadEffect.None
-                                                    scalingMethod: ScalingMethod.AspectFill
-                                                    preferredWidth: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
-                                                    preferredHeight: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
                                                     horizontalAlignment: HorizontalAlignment.Fill
                                                     verticalAlignment: VerticalAlignment.Fill
+                                                    clipContentToBounds: backend.bbmStyle
+                                                    layout: DockLayout {
+                                                    }
+                                                    ImageView {
+                                                        imageSource: ListItemData.avatar_url || ""
+                                                        loadEffect: ImageViewLoadEffect.None
+                                                        scalingMethod: ScalingMethod.AspectFill
+                                                        horizontalAlignment: HorizontalAlignment.Fill
+                                                        verticalAlignment: VerticalAlignment.Fill
+                                                    }
                                                 }
                                                 ImageView {
+                                                    visible: !backend.bbmStyle
                                                     imageSource: "asset:///icons/circle.png"
                                                     filterColor: Color.create("#22C55E")
                                                     loadEffect: ImageViewLoadEffect.None
@@ -2096,14 +2122,21 @@ TabbedPane {
                                                     preferredWidth: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
                                                     preferredHeight: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
                                                     rightMargin: ui.du(1.4 * friendRow.ListItem.view.scaleZ)
+                                                    leftPadding: backend.bbmStyle ? ui.px(2) : 0
+                                                    rightPadding: backend.bbmStyle ? ui.px(2) : 0
+                                                    topPadding: backend.bbmStyle ? ui.px(2) : 0
+                                                    bottomPadding: backend.bbmStyle ? ui.px(2) : 0
+                                                    background: backend.bbmStyle ? Color.create(backend.lightMode ? "#9CA3AF" : "#4B5563") : Color.Transparent
                                                     verticalAlignment: VerticalAlignment.Center
                                                     layout: DockLayout {}
                                                     Container {
                                                         visible: !ListItemData.avatar_url || ListItemData.avatar_url.length == 0
                                                         horizontalAlignment: HorizontalAlignment.Fill
                                                         verticalAlignment: VerticalAlignment.Fill
+                                                        background: backend.bbmStyle ? Color.create(ListItemData.avatar_bg || "#0084FF") : Color.Transparent
                                                         layout: DockLayout {}
                                                         ImageView {
+                                                            visible: !backend.bbmStyle
                                                             imageSource: "asset:///icons/circle.png"
                                                             filterColor: Color.create(ListItemData.avatar_bg || "#0084FF")
                                                             loadEffect: ImageViewLoadEffect.None
@@ -2118,18 +2151,23 @@ TabbedPane {
                                                             textStyle { fontSize: FontSize.Medium; fontWeight: FontWeight.Bold; color: Color.White }
                                                         }
                                                     }
-                                                    ImageView {
+                                                    Container {
                                                         visible: ListItemData.avatar_url && ListItemData.avatar_url.length > 0
-                                                        imageSource: ListItemData.avatar_url || ""
-                                                        loadEffect: ImageViewLoadEffect.None
-                                                        scalingMethod: ScalingMethod.AspectFill
-                                                        preferredWidth: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
-                                                        preferredHeight: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
                                                         horizontalAlignment: HorizontalAlignment.Fill
                                                         verticalAlignment: VerticalAlignment.Fill
+                                                        clipContentToBounds: backend.bbmStyle
+                                                        layout: DockLayout {
+                                                        }
+                                                        ImageView {
+                                                            imageSource: ListItemData.avatar_url || ""
+                                                            loadEffect: ImageViewLoadEffect.None
+                                                            scalingMethod: ScalingMethod.AspectFill
+                                                            horizontalAlignment: HorizontalAlignment.Fill
+                                                            verticalAlignment: VerticalAlignment.Fill
+                                                        }
                                                     }
                                                     ImageView {
-                                                        visible: !!ListItemData.online
+                                                        visible: !!ListItemData.online && !backend.bbmStyle
                                                         imageSource: "asset:///icons/circle.png"
                                                         filterColor: Color.create("#22C55E")
                                                         loadEffect: ImageViewLoadEffect.None
@@ -2358,23 +2396,72 @@ TabbedPane {
                                 rightPadding: ui.du(1.8)
                                 topPadding: ui.du(1.2)
                                 bottomPadding: ui.du(1.2)
-                                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
-                                Label {
-                                    text: ListItemData.thread_name || ""
-                                    textFormat: TextFormat.Plain
-                                    textStyle {
-                                        fontSize: FontSize.Medium
-                                        fontWeight: FontWeight.Bold
-                                        color: Color.create(ListItemData.call_missed ? "#EF4444" : backend.primaryText)
+                                layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                Container {
+                                    preferredWidth: ui.du(5.4)
+                                    preferredHeight: ui.du(5.4)
+                                    minWidth: ui.du(5.4)
+                                    minHeight: ui.du(5.4)
+                                    rightMargin: ui.du(1.4)
+                                    verticalAlignment: VerticalAlignment.Center
+                                    layout: DockLayout {}
+                                    ImageView {
+                                        imageSource: "asset:///icons/circle.png"
+                                        filterColor: Color.create(backend.surfaceBg)
+                                        loadEffect: ImageViewLoadEffect.None
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        verticalAlignment: VerticalAlignment.Fill
+                                    }
+                                    ImageView {
+                                        imageSource: ListItemData.is_self
+                                            ? (ListItemData.call_missed ? "asset:///icons/ic_call_out_missed.png" : "asset:///icons/ic_call_out.png")
+                                            : (ListItemData.call_missed ? "asset:///icons/ic_call_in_missed.png" : "asset:///icons/ic_call_in.png")
+                                        filterColor: Color.create(ListItemData.is_self
+                                            ? (ListItemData.call_missed ? "#F59E0B" : "#22C55E")
+                                            : (ListItemData.call_missed ? "#EF4444" : "#0084FF"))
+                                        loadEffect: ImageViewLoadEffect.None
+                                        scalingMethod: ScalingMethod.AspectFit
+                                        preferredWidth: ui.du(3.6)
+                                        preferredHeight: ui.du(3.6)
+                                        horizontalAlignment: HorizontalAlignment.Center
+                                        verticalAlignment: VerticalAlignment.Center
                                     }
                                 }
-                                Label {
-                                    text: (ListItemData.text || ((ListItemData.call_type === "video") ? "Video" : "Voice")) + (ListItemData.timeLabel ? (" \u00B7 " + ListItemData.timeLabel) : "")
-                                    textFormat: TextFormat.Plain
-                                    textStyle {
-                                        fontSize: FontSize.XSmall
-                                        color: Color.create(ListItemData.call_missed ? "#EF4444" : backend.secondaryText)
+                                Container {
+                                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                    verticalAlignment: VerticalAlignment.Center
+                                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                    Label {
+                                        text: ListItemData.thread_name || ""
+                                        textFormat: TextFormat.Plain
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        textStyle {
+                                            fontSize: FontSize.Medium
+                                            fontWeight: FontWeight.Bold
+                                            color: Color.create(ListItemData.call_missed ? "#EF4444" : backend.primaryText)
+                                        }
                                     }
+                                    Label {
+                                        text: (ListItemData.text || ((ListItemData.call_type === "video") ? "Video" : "Voice")) + (ListItemData.timeLabel ? (" \u00B7 " + ListItemData.timeLabel) : "")
+                                        textFormat: TextFormat.Plain
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        textStyle {
+                                            fontSize: FontSize.XSmall
+                                            color: Color.create(ListItemData.call_missed ? "#EF4444" : backend.secondaryText)
+                                        }
+                                    }
+                                }
+                                ImageView {
+                                    imageSource: ListItemData.call_type === "video" ? "asset:///icons/ic_video_call.png" : "asset:///icons/ic_call.png"
+                                    filterColor: Color.create(backend.secondaryText)
+                                    loadEffect: ImageViewLoadEffect.None
+                                    scalingMethod: ScalingMethod.AspectFit
+                                    preferredWidth: ui.du(3.6)
+                                    preferredHeight: ui.du(3.6)
+                                    leftMargin: ui.du(1.0)
+                                    verticalAlignment: VerticalAlignment.Center
                                 }
                             }
                         }
@@ -2470,6 +2557,14 @@ TabbedPane {
         TextStyleDefinition {
             id: emojiFontDef
             fontFamily: "MessengerEmoji, sans-serif"
+            rules: FontFaceRule {
+                source: "asset:///fonts/MessengerEmoji.ttf"
+                fontFamily: "MessengerEmoji"
+            }
+        },
+        TextStyleDefinition {
+            id: bbmEmojiFontDef
+            fontFamily: "MessengerEmoji, Slate Pro, sans-serif"
             rules: FontFaceRule {
                 source: "asset:///fonts/MessengerEmoji.ttf"
                 fontFamily: "MessengerEmoji"

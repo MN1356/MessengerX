@@ -92,9 +92,6 @@
         <filter>
             <action>bb.action.OPEN</action>
             <action>bb.action.VIEW</action>
-            <action>bb.action.MARKREAD</action>
-            <action>bb.action.MARKUNREAD</action>
-            <action>bb.action.DELETE</action>
             <mime-type>application/vnd.messengerx.hub.chat</mime-type>
             <property var="uris" value="pim:application/vnd.messengerx.hub.chat"/>
         </filter>
@@ -133,6 +130,13 @@
             <action>bb.action.system.STARTED</action>
             <mime-type>application/vnd.blackberry.system.event.STARTED</mime-type>
             <property var="uris" value="data://local"/>
+        </filter>
+        <filter>
+            <action>bb.action.MARKREAD</action>
+            <action>bb.action.MARKUNREAD</action>
+            <action>bb.action.DELETE</action>
+            <mime-type>application/vnd.messengerx.hub.chat</mime-type>
+            <property var="uris" value="pim:application/vnd.messengerx.hub.chat"/>
         </filter>
     </invoke-target>
 

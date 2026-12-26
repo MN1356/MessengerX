@@ -22,6 +22,7 @@ public:
     void stopVideo();
     void switchCamera();
     void setCameraEnabled(bool enabled);
+    void setDisplayActive(bool active);
 
     bool takeLatestFrame(QByteArray &outRgbx, int &outW, int &outH);
     bool takeLatestLocalFrame(QByteArray &outRgbx, int &outW, int &outH);
@@ -42,6 +43,8 @@ private:
     int m_port;
     int m_sockFd;
     volatile bool m_stop;
+    volatile bool m_displayActive;
+    volatile bool m_waitForKey;
 
     QMutex m_frameMu;
     QByteArray m_latestRgbx;

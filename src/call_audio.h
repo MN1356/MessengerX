@@ -31,6 +31,7 @@ public:
     void setMuted(bool muted);
     void setSpeaker(bool speaker);
     void setAudioRoute(int route);
+    void setPassportHeadroom(bool isPassport);
 
     static QStringList availableRoutes();
     static QString effectiveRouteName(int requestedRoute);
@@ -72,6 +73,7 @@ private:
     volatile bool m_muted;
     volatile int m_audioRoute;
     volatile bool m_reopenRequested;
+    volatile bool m_isPassport;
     volatile int m_mode;
 };
 

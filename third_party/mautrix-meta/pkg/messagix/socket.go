@@ -157,6 +157,44 @@ func (c *Client) handleFrame(ctx context.Context, frame []byte) error {
 	} else if tbl, err := prd.Parse(ctx); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to parse table")
 	} else {
+		fields := tbl.NonNilFields()
+		var unmapped []string
+		for _, s := range prd.Sp {
+			if _, known := table.SPTable[s]; !known {
+				unmapped = append(unmapped, s)
+			}
+		}
+		isNoise := len(unmapped) == 0 && len(fields) == 1 && (fields[0] == "LSUpdateTypingIndicator" || fields[0] == "LSUpdateReadReceipt")
+		if !isNoise && (len(fields) > 0 || len(prd.Sp) > 0) {
+			ev := c.Logger.Debug().
+				Int64("req_id", prd.RequestID).
+				Int("target", prd.Target).
+				Strs("sp", prd.Sp).
+				Strs("fields", fields)
+			if blocks := tbl.GetLSExecuteFirstBlockForSyncTransactionV4(); len(blocks) > 0 {
+				b := blocks[0]
+				ev = ev.
+					Int64("db", b.DatabaseID).
+					Int64("sync_status", int64(b.SyncStatus)).
+					Int64("txn_seq", b.CurrentSeqID).
+					Bool("cursor_changed", b.NextCursor != b.CurrentCursor).
+					Bool("send_sync_params", b.SendSyncParams)
+			}
+			if len(tbl.LSUpsertSequenceId) > 0 {
+				ev = ev.Int64("seq_id", tbl.LSUpsertSequenceId[0].LastAppliedMailboxSequenceId)
+			}
+			if len(tbl.LSDisableSyncForSyncGroup) > 0 {
+				sg := make([]int64, 0, len(tbl.LSDisableSyncForSyncGroup))
+				for _, d := range tbl.LSDisableSyncForSyncGroup {
+					sg = append(sg, d.SyncGroup)
+				}
+				ev = ev.Ints64("disable_sg", sg)
+			}
+			if len(unmapped) > 0 {
+				ev = ev.Strs("unmapped_sp", unmapped)
+			}
+			ev.Msg("[MSG_TRACE] LS live frame")
+		}
 		c.HandleEvent(ctx, tbl)
 		c.syncManager.handleLiveSyncResets(ctx, tbl)
 	}

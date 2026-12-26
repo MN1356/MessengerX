@@ -154,6 +154,28 @@ func (m *Manager) updatePollAnchorMessageLocked(ps *pollState, publish bool) {
 	}
 }
 
+func (m *Manager) demoteDuplicatePollMessagesLocked(threadID, pollID int64, keepMsgID string, publish bool) {
+	if threadID <= 0 || pollID == 0 || keepMsgID == "" {
+		return
+	}
+	for _, msg := range m.messages[threadID] {
+		if msg == nil || msg.Kind != "poll" || msg.PollID != pollID || msg.ID == keepMsgID {
+			continue
+		}
+		msg.Kind = "system"
+		msg.PollID = 0
+		msg.PollQuestion = ""
+		msg.PollOptions = nil
+		if strings.TrimSpace(msg.Text) == "" || strings.HasPrefix(msg.Text, "[Poll]") {
+			msg.Text = "[Poll updated]"
+		}
+		if publish {
+			cp := cloneMessage(msg)
+			m.pushEventLocked(Event{Type: "message", ThreadID: threadID, Message: &cp})
+		}
+	}
+}
+
 func (m *Manager) markPollFetchNeededLocked(pollID int64, complete bool) bool {
 	if pollID == 0 || complete || !m.connected || m.cli == nil {
 		return false
@@ -236,6 +258,9 @@ func (m *Manager) ingestPollWrappedMessageLocked(threadID int64, wm *table.Wrapp
 	var outText string
 	var isAnchor bool
 	if ps.MessageID == "" || wm.PollEventType == table.PollEventCreate || ps.MessageID == wm.MessageId {
+		if ps.MessageID != "" && wm.PollEventType == table.PollEventCreate && ps.MessageID != wm.MessageId {
+			m.demoteDuplicatePollMessagesLocked(threadID, wm.PollID, wm.MessageId, !isInitial)
+		}
 		ps.MessageID = wm.MessageId
 		isAnchor = true
 		outText = formatPollText(ps.Question, ps.Options, ps.Votes, m.userID)
@@ -306,6 +331,12 @@ func (m *Manager) applyAdminPollCTALocked(cta *table.LSApplyAdminMessageCTAV2, i
 		}
 		if ps.MessageID == "" && cta.MessageID != "" {
 			ps.MessageID = cta.MessageID
+		} else if ps.MessageID != "" && cta.MessageID != "" && cta.MessageID != ps.MessageID {
+			m.updatePollAnchorMessageLocked(ps, !isInitial)
+			if m.markPollFetchNeededLocked(cta.PollID, ps.Complete) {
+				go m.fetchPollDetails(cta.ThreadKey, threadID, cta.PollID)
+			}
+			return
 		}
 		pollQuestion = ps.Question
 		formatted = formatPollText(ps.Question, ps.Options, ps.Votes, m.userID)
@@ -436,8 +467,8 @@ func (m *Manager) fetchPendingPolls() {
 	}
 }
 
-// VotePoll submits a poll vote selection for pollID on threadID.
-func (m *Manager) VotePoll(ctx context.Context, threadID, pollID int64, selectedOptionIDs []int64) error {
+// VotePoll submits a poll vote selection (and optional newly added options) for pollID on threadID.
+func (m *Manager) VotePoll(ctx context.Context, threadID, pollID int64, selectedOptionIDs []int64, addedOptions ...string) error {
 	if threadID <= 0 || pollID <= 0 {
 		return ErrBadInput
 	}
@@ -493,12 +524,30 @@ func (m *Manager) VotePoll(ctx context.Context, threadID, pollID int64, selected
 	if rawThreadKey == 0 {
 		rawThreadKey = threadID
 	}
+	existingLower := make(map[string]bool, len(ps.Options))
+	for _, opt := range ps.Options {
+		existingLower[strings.ToLower(strings.TrimSpace(opt.Text))] = true
+	}
+	var added []map[string]int
+	for _, raw := range addedOptions {
+		txt := strings.TrimSpace(raw)
+		if txt == "" {
+			continue
+		}
+		low := strings.ToLower(txt)
+		if existingLower[low] {
+			continue
+		}
+		existingLower[low] = true
+		added = append(added, map[string]int{txt: 1})
+	}
 	m.mu.Unlock()
 
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	resp, err := cli.ExecuteTasks(reqCtx, &socket.UpdatePollTask{
 		ThreadKey:       rawThreadKey,
 		PollID:          pollID,
+		AddedOptions:    added,
 		SelectedOptions: selected,
 		SyncGroup:       1,
 	})
@@ -520,6 +569,9 @@ func (m *Manager) VotePoll(ctx context.Context, threadID, pollID int64, selected
 		m.mu.Lock()
 		m.ingestTableLocked(resp, false)
 		m.mu.Unlock()
+	}
+	if len(added) > 0 {
+		go m.fetchPollDetails(rawThreadKey, threadID, pollID)
 	}
 	m.schedulePersistCacheSnapshot()
 	return nil

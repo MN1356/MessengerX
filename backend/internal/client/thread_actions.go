@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -623,10 +622,68 @@ func (m *Manager) SetUserBlockStatus(ctx context.Context, userID int64, block bo
 	return nil
 }
 
+// reportPresenceIfVisible reports LightSpeed foreground/background app state (throttled to 45s).
+func (m *Manager) reportPresenceIfVisible() {
+	m.mu.Lock()
+	if !m.connected || m.cli == nil {
+		m.mu.Unlock()
+		return
+	}
+	if !m.lastPresenceReportAt.IsZero() && time.Since(m.lastPresenceReportAt) < 45*time.Second {
+		m.mu.Unlock()
+		return
+	}
+	m.lastPresenceReportAt = time.Now()
+	visible := m.presenceVisible
+	m.mu.Unlock()
+	if err := m.reportLightSpeedPresence(context.Background(), visible); err != nil {
+		m.mu.Lock()
+		m.lastPresenceReportAt = time.Time{}
+		m.mu.Unlock()
+	}
+}
+
+// reportLightSpeedPresence sends socket.ReportAppStateTask on ls_presence_report_app_state.
+func (m *Manager) reportLightSpeedPresence(ctx context.Context, foreground bool) error {
+	m.mu.RLock()
+	cli := m.cli
+	connected := m.connected
+	m.mu.RUnlock()
+	if cli == nil || !connected {
+		return nil
+	}
+	appState := table.BACKGROUND
+	if foreground {
+		appState = table.FOREGROUND
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	resp, err := cli.ExecuteTasks(reqCtx, &socket.ReportAppStateTask{
+		AppState:  appState,
+		RequestID: strconv.FormatInt(time.Now().UnixMilli(), 10),
+	})
+	if err != nil {
+		m.logger.Warn().Err(err).Bool("foreground", foreground).Msg("LightSpeed ReportAppStateTask failed")
+		return err
+	}
+	pRows := 0
+	tRows := 0
+	if resp != nil {
+		pRows = len(resp.LSDeleteThenInsertContactPresence)
+		tRows = len(resp.LSTruncatePresenceDatabase)
+		m.mu.Lock()
+		m.ingestTableLocked(resp, false)
+		m.mu.Unlock()
+	}
+	m.logger.Info().Bool("foreground", foreground).Int("presence_rows", pRows).Int("truncated", tRows).Msg("LightSpeed ReportAppStateTask sent")
+	return nil
+}
+
 // SetActiveStatus updates whether the user's online/typing presence is shared.
 func (m *Manager) SetActiveStatus(ctx context.Context, visible bool) error {
 	m.mu.Lock()
 	m.presenceVisible = visible
+	m.lastPresenceReportAt = time.Now()
 	e2ee := m.e2eeCli
 	e2eeReady := m.e2eeConnected
 	m.mu.Unlock()
@@ -640,6 +697,14 @@ func (m *Manager) SetActiveStatus(ctx context.Context, visible bool) error {
 			m.logger.Warn().Err(err).Bool("visible", visible).Msg("Send E2EE presence update failed")
 		}
 	}
+	if err := m.reportLightSpeedPresence(ctx, visible); err != nil {
+		m.mu.Lock()
+		if m.presenceVisible == visible {
+			m.lastPresenceReportAt = time.Time{}
+		}
+		m.mu.Unlock()
+	}
+	m.sendPresenceReportingAmendment(ctx, visible)
 	return nil
 }
 
@@ -1052,26 +1117,38 @@ func (m *Manager) RefreshThreadInfo(ctx context.Context, threadID int64) (*Threa
 	return &cp, nil
 }
 
+func dirStatsRecursive(dir string) (int64, int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	var totalBytes int64
+	var fileCount int
+	for _, entry := range entries {
+		full := filepath.Join(dir, entry.Name())
+		info, statErr := os.Stat(full)
+		if statErr != nil {
+			continue
+		}
+		if info.IsDir() {
+			subBytes, subCount := dirStatsRecursive(full)
+			totalBytes += subBytes
+			fileCount += subCount
+			continue
+		}
+		totalBytes += info.Size()
+		fileCount++
+	}
+	return totalBytes, fileCount
+}
+
 // CacheStats returns the total bytes and file count inside the downloaded media cache directory.
 func (m *Manager) CacheStats() (int64, int) {
 	dir := m.mediaDir()
 	if dir == "" {
 		return 0, 0
 	}
-	var totalBytes int64
-	var fileCount int
-	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d == nil || d.IsDir() {
-			return nil
-		}
-		info, infoErr := d.Info()
-		if infoErr == nil {
-			totalBytes += info.Size()
-			fileCount++
-		}
-		return nil
-	})
-	return totalBytes, fileCount
+	return dirStatsRecursive(dir)
 }
 
 // ClearMediaCache deletes downloaded media/avatar cache files and returns freed bytes and file count.
@@ -1092,6 +1169,17 @@ func (m *Manager) ClearMediaCache() (int64, int, error) {
 		_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
 	}
 	m.mu.Lock()
+	savedThreadURLs := make(map[int64]string, len(m.threadAvatarURL))
+	for tid, u := range m.threadAvatarURL {
+		if u != "" {
+			savedThreadURLs[tid] = u
+		}
+	}
+	savedSelfURL := m.userAvatarURL
+	var savedSelfFallback []string
+	if m.userID > 0 {
+		savedSelfFallback = append(savedSelfFallback, m.contactAvatars[m.userID]...)
+	}
 	for _, th := range m.threads {
 		if th != nil {
 			th.AvatarPath = ""
@@ -1109,7 +1197,27 @@ func (m *Manager) ClearMediaCache() (int64, int, error) {
 		}
 	}
 	m.userAvatarPath = ""
+	if savedSelfURL != "" {
+		m.queueSelfAvatarLocked([]string{savedSelfURL})
+	} else if len(savedSelfFallback) > 0 {
+		m.queueSelfAvatarLocked(savedSelfFallback)
+	}
+	for tid, u := range savedThreadURLs {
+		if th := m.threads[tid]; th != nil {
+			m.threadAvatarURL[tid] = u
+			m.queueThreadAvatarLocked(th, []string{u})
+		}
+	}
+	for tid, th := range m.threads {
+		if th != nil && (th.ThreadType == 0 || table.ThreadType(th.ThreadType).IsOneToOne()) && m.threadAvatarURL[tid] == "" {
+			if urls := m.contactAvatars[tid]; len(urls) > 0 {
+				m.queueThreadAvatarLocked(th, urls)
+			}
+		}
+	}
+	m.pushEventLocked(Event{Type: "state"})
 	m.mu.Unlock()
 	m.schedulePersistCacheSnapshot()
+	go m.backfillMissingAvatars(false)
 	return bytesBefore, countBefore, nil
 }

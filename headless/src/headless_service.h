@@ -4,7 +4,13 @@
 #include "call_audio.h"
 #include "hub_integration.h"
 
+#include <bb/platform/DeviceLockState>
+#include <bb/platform/HomeScreen>
+#include <bb/platform/NotificationApplicationSettings>
 #include <bb/platform/NotificationDialog>
+#include <bb/platform/NotificationGlobalSettings>
+#include <bb/platform/NotificationMode>
+#include <bb/platform/NotificationPolicy>
 #include <bb/platform/NotificationResult>
 #include <bb/system/InvokeManager>
 #include <bb/system/InvokeRequest>
@@ -43,10 +49,17 @@ private Q_SLOTS:
     void onInvoked(const bb::system::InvokeRequest &req);
     void onIncomingCallDialogFinished(bb::platform::NotificationResult::Type result);
     void onNetworkChanged();
+    void onNetworkConfigChanged(const QNetworkConfiguration &cfg);
     void sendNetworkReconnect();
     void onRingVibrateTick();
     void onHmemWatchTick();
     void onLockCallActionPoll();
+    void onLedWatchTick();
+    void onCallLedTick();
+    void onDeviceLockStateChanged(bb::platform::DeviceLockState::Type newState);
+    void onNotificationProfileChanged();
+    void onWakeProcessStarted();
+    void onWakeProcessError(QProcess::ProcessError err);
     void onLauncherStartFinished(int exitCode, QProcess::ExitStatus exitStatus);
 
 private:
@@ -55,6 +68,11 @@ private:
     bool isUiAlive() const;
     bool isDeviceUnlocked() const;
     void bringUiToForegroundForVideo();
+    void triggerMessageLed(const QString &threadId = QString());
+    void clearMessageLed();
+    void triggerCallLed();
+    void clearCallLed();
+    void wakeScreenForNotification();
     void postMessageNotification(const QString &threadId, const QVariantMap &msg);
     void showIncomingCallDialog(const QString &callerName, const QString &callType);
     void showActiveLockCallDialog(const QString &callerName);
@@ -76,10 +94,15 @@ private:
     QTimer *m_ringVibrateTimer;
     QTimer *m_hmemWatchTimer;
     QTimer *m_lockCallPollTimer;
+    QTimer *m_ledWatchTimer;
+    QTimer *m_callLedTimer;
     QNetworkReply *m_eventsReply;
     HubIntegration *m_hub;
     CallAudioPlayer *m_callAudio;
     bb::system::InvokeManager *m_invoke;
+    bb::platform::HomeScreen *m_homeScreen;
+    bb::platform::NotificationGlobalSettings *m_notifGlobalSettings;
+    bb::platform::NotificationApplicationSettings *m_notifAppSettings;
     bb::platform::NotificationDialog *m_callNotifDialog;
     bb::system::SystemUiButton *m_callNotifAcceptBtn;
     bb::system::SystemUiButton *m_callNotifDeclineBtn;
@@ -94,6 +117,9 @@ private:
     bool m_pendingVideoOpen;
     bool m_lockMuted;
     bool m_lockSpeaker;
+    bool m_msgLedActive;
+    bool m_callLedActive;
+    qint64 m_msgLedLastBurstMs;
     qint64 m_lockConnectedTs;
     bool m_healthInFlight;
     int m_restartBackoffMs;
@@ -102,13 +128,16 @@ private:
     int m_capMiB;
     int m_hmemTicks;
     int m_hmemRootSeenTicks;
+    int m_msgLedCycles;
     qulonglong m_sinceSeq;
     QString m_baseUrl;
+    QString m_lastActiveNetId;
     QString m_daemonExePath;
     QString m_ringingConference;
     QString m_ringingCallerName;
     QString m_ringingCallType;
     QString m_ringingAvatarPath;
+    QString m_msgLedThreadId;
     QMap<QString, QString> m_threadNames;
 };
 

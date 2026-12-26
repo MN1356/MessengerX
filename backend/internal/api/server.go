@@ -49,13 +49,14 @@ type Service interface {
 	ListAccounts() []store.AccountSummary
 	SwitchAccount(ctx context.Context, userID int64) (*client.Status, error)
 	DeleteAccount(userID int64) error
-	VotePoll(ctx context.Context, threadID, pollID int64, selectedOptionIDs []int64) error
+	VotePoll(ctx context.Context, threadID, pollID int64, selectedOptionIDs []int64, addedOptions ...string) error
 	CreatePoll(ctx context.Context, threadID int64, question string, options []string) error
 	CreateGroup(ctx context.Context, participantIDs []int64, name string) (*client.Thread, error)
 	Unsend(ctx context.Context, threadID int64, messageID string) error
 	SetTyping(ctx context.Context, threadID int64, typing bool) error
 	WaitEvents(ctx context.Context, sinceSeq uint64, timeout time.Duration) (uint64, []client.Event)
 	ReconnectE2EE()
+	ForceReconnect()
 	ForceReconnectAll()
 	RestoreHistoryPIN(ctx context.Context, pin string) error
 	StartCall(ctx context.Context, threadID int64, callType string) (*client.CallEvent, error)
@@ -285,8 +286,21 @@ func (h *handler) reconnectE2EE(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (h *handler) reconnect(w http.ResponseWriter, _ *http.Request) {
-	go h.svc.ForceReconnectAll()
+func (h *handler) reconnect(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Soft bool `json:"soft"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if body.Soft {
+		go h.svc.ForceReconnect()
+	} else {
+		go h.svc.ForceReconnectAll()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -475,6 +489,7 @@ func (h *handler) react(w http.ResponseWriter, r *http.Request) {
 type votePollRequest struct {
 	PollID          string   `json:"poll_id"`
 	SelectedOptions []string `json:"selected_options"`
+	AddedOptions    []string `json:"added_options"`
 }
 
 func (h *handler) votePoll(w http.ResponseWriter, r *http.Request) {
@@ -502,7 +517,7 @@ func (h *handler) votePoll(w http.ResponseWriter, r *http.Request) {
 		}
 		optionIDs = append(optionIDs, oid)
 	}
-	if err := h.svc.VotePoll(r.Context(), threadID, pollID, optionIDs); err != nil {
+	if err := h.svc.VotePoll(r.Context(), threadID, pollID, optionIDs, req.AddedOptions...); err != nil {
 		writeServiceErr(w, err)
 		return
 	}

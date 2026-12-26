@@ -718,6 +718,7 @@ CallAudioPlayer::CallAudioPlayer(QObject *parent)
     , m_muted(false)
     , m_audioRoute(RouteAuto)
     , m_reopenRequested(false)
+    , m_isPassport(false)
     , m_mode(ModeIdle)
 {
 }
@@ -731,6 +732,45 @@ void CallAudioPlayer::setMuted(bool muted)
 {
     m_muted = muted;
 }
+
+void CallAudioPlayer::setPassportHeadroom(bool isPassport)
+{
+    m_isPassport = isPassport;
+}
+
+struct EarpieceWarmEq {
+    float s0z1, s0z2;
+    float s1z1, s1z2;
+
+    EarpieceWarmEq() { reset(); }
+    void reset() { s0z1 = s0z2 = s1z1 = s1z2 = 0.0f; }
+
+    void process(opus_int16 *pcm, int count, bool isPassport) {
+        if (!pcm || count <= 0) return;
+        static const float S0_B0 = 1.04895f, S0_B1 = -1.85938f, S0_B2 = 0.82520f;
+        static const float S0_A1 = -1.85938f, S0_A2 = 0.87421f;
+        static const float S1_B0 = 0.68176f, S1_B1 = -0.01892f, S1_B2 = 0.07782f;
+        static const float S1_A1 = -0.40631f, S1_A2 = 0.14697f;
+        const float outGain = isPassport ? 0.79431f : (0.79431f * 0.65f);
+        for (int i = 0; i < count; ++i) {
+            float x0 = static_cast<float>(pcm[i]);
+            float y0 = S0_B0 * x0 + s0z1;
+            s0z1 = S0_B1 * x0 - S0_A1 * y0 + s0z2;
+            s0z2 = S0_B2 * x0 - S0_A2 * y0;
+
+            float y1 = S1_B0 * y0 + s1z1;
+            s1z1 = S1_B1 * y0 - S1_A1 * y1 + s1z2;
+            s1z2 = S1_B2 * y0 - S1_A2 * y1;
+
+            float w = y1 * outGain;
+            if (w > 24000.0f) w = 24000.0f + (w - 24000.0f) * 0.25f;
+            else if (w < -24000.0f) w = -24000.0f + (w + 24000.0f) * 0.25f;
+            if (w > 32767.0f) w = 32767.0f;
+            else if (w < -32768.0f) w = -32768.0f;
+            pcm[i] = static_cast<opus_int16>(w);
+        }
+    }
+};
 
 void CallAudioPlayer::setSpeaker(bool speaker)
 {
@@ -1179,6 +1219,7 @@ void CallAudioPlayer::run()
 
         int audioRoute = m_audioRoute;
         bool useSpeaker = (pickPreferredCallOutput(audioRoute) == AUDIO_DEVICE_SPEAKER);
+        EarpieceWarmEq earpieceEq;
         opus_decoder_ctl(dec, OPUS_SET_GAIN(0));
         opus_encoder_ctl(enc, OPUS_SET_BITRATE(28000));
         opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
@@ -1560,17 +1601,21 @@ void CallAudioPlayer::run()
                     rxFrameBytes = decodedBytes;
                 }
                 floorPadRun = 0;
-                const float playGain = useSpeaker ? 1.4f : 1.25f;
-                for (int i = 0; i < samples; ++i) {
-                    float w = static_cast<float>(decPcmBuf[i]) * playGain;
-                    if (w > 16000.0f) {
-                        w = 16000.0f + (w - 16000.0f) * 0.25f;
-                    } else if (w < -16000.0f) {
-                        w = -16000.0f + (w + 16000.0f) * 0.25f;
+                if (useSpeaker) {
+                    const float playGain = 1.4f;
+                    for (int i = 0; i < samples; ++i) {
+                        float w = static_cast<float>(decPcmBuf[i]) * playGain;
+                        if (w > 16000.0f) {
+                            w = 16000.0f + (w - 16000.0f) * 0.25f;
+                        } else if (w < -16000.0f) {
+                            w = -16000.0f + (w + 16000.0f) * 0.25f;
+                        }
+                        if (w > 26000.0f) w = 26000.0f;
+                        else if (w < -26000.0f) w = -26000.0f;
+                        decPcmBuf[i] = static_cast<opus_int16>(w);
                     }
-                    if (w > 26000.0f) w = 26000.0f;
-                    else if (w < -26000.0f) w = -26000.0f;
-                    decPcmBuf[i] = static_cast<opus_int16>(w);
+                } else {
+                    earpieceEq.process(decPcmBuf, samples, m_isPassport);
                 }
                 int peakAbs = 0;
                 for (int i = 0; i < samples; ++i) {

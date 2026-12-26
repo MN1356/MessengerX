@@ -788,6 +788,8 @@ CallVideoPlayer::CallVideoPlayer(QObject *parent)
     , m_port(18080)
     , m_sockFd(-1)
     , m_stop(false)
+    , m_displayActive(true)
+    , m_waitForKey(false)
     , m_latestW(0)
     , m_latestH(0)
     , m_framePending(false)
@@ -931,6 +933,43 @@ void CallVideoPlayer::setCameraEnabled(bool enabled)
     }
 }
 
+void CallVideoPlayer::setDisplayActive(bool active)
+{
+    if (!active) {
+        m_displayActive = false;
+        m_waitForKey = true;
+        QMutexLocker fLock(&m_frameMu);
+        m_latestRgbx.clear();
+        m_latestW = 0;
+        m_latestH = 0;
+        m_framePending = false;
+    } else {
+        m_displayActive = true;
+    }
+}
+
+static bool hasH264Keyframe(const unsigned char *data, int len)
+{
+    for (int i = 0; i + 4 < len; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            int hdr = -1;
+            if (data[i + 2] == 1) {
+                hdr = i + 3;
+            } else if (data[i + 2] == 0 && data[i + 3] == 1 && i + 4 < len) {
+                hdr = i + 4;
+            }
+            if (hdr > 0) {
+                const int nal = data[hdr] & 0x1F;
+                if (nal == 5 || nal == 7) {
+                    return true;
+                }
+                i = hdr;
+            }
+        }
+    }
+    return false;
+}
+
 void CallVideoPlayer::postLocalFrame(const QByteArray &rgbx, int w, int h)
 {
     bool shouldEmit = false;
@@ -1058,6 +1097,7 @@ void CallVideoPlayer::run()
         qint64 lastUiMs = 0;
         unsigned int rxCount = 0;
         unsigned int decCount = 0;
+        unsigned int skippedSinceResume = 0;
         unsigned char lenBuf[4];
 
         while (!m_stop) {
@@ -1077,6 +1117,19 @@ void CallVideoPlayer::run()
                 break;
             }
             rxCount++;
+            if (!m_displayActive) {
+                continue;
+            }
+            if (m_waitForKey) {
+                const unsigned char *raw = reinterpret_cast<const unsigned char *>(h264.constData());
+                if (hasH264Keyframe(raw, h264.size()) || skippedSinceResume >= 60) {
+                    m_waitForKey = false;
+                    skippedSinceResume = 0;
+                } else {
+                    skippedSinceResume++;
+                    continue;
+                }
+            }
 
             int w = 0;
             int h = 0;

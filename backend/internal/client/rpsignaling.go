@@ -143,6 +143,9 @@ func (m *Manager) runRPSignalingLoop(ctx context.Context, sock *dgw.Socket) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-m.rtcWake:
+			backoff = 1 * time.Second
+			continue
 		case <-time.After(backoff):
 		}
 		if backoff < 6*time.Second {
