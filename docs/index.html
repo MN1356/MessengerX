@@ -87,6 +87,14 @@
           "@type": "Answer",
           "text": "Yes. MessengerX is completely free and open source under the AGPL-3.0 license, and runs natively on BlackBerry 10 without needing the Android runtime."
         }
+      },
+      {
+        "@type": "Question",
+        "name": "Does it support BlackBerry Hub and Lock Screen previews?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. A lightweight background service delivers new messages directly to BlackBerry Hub with native Lock Screen fade-in previews, media labels, Active Frame updates, and incoming call alerts."
+        }
       }
     ]
   }
@@ -605,23 +613,23 @@
       <div class="feature-grid">
         <div class="feature-item">
           <h3>Everyday messaging</h3>
-          <p>Send texts, replies, emoji reactions, polls, and chat with Meta AI in both regular and encrypted chats.</p>
+          <p>Send texts, replies, emoji reactions, polls, link &amp; Reels previews, and chat with Meta AI in both regular and end-to-end encrypted chats.</p>
         </div>
         <div class="feature-item">
           <h3>Voice &amp; video calls</h3>
-          <p>Make and receive clear voice and video calls right from your phone, with front and back camera switching.</p>
+          <p>Make and receive clear voice and video calls with front/back camera switching, swappable picture-in-picture, and lock-screen call alerts.</p>
         </div>
         <div class="feature-item">
           <h3>Photos, videos &amp; voice notes</h3>
-          <p>Share photos, videos, voice messages, your location, or files up to 25 MB, and watch videos inside the app.</p>
+          <p>Share photos, videos, GIFs, voice messages, your location, or files up to 25 MB, and watch videos right inside the app.</p>
         </div>
         <div class="feature-item">
-          <h3>BlackBerry Hub integration</h3>
-          <p>See new messages in BlackBerry Hub and on your Active Frame while the app runs quietly in the background.</p>
+          <h3>BlackBerry Hub &amp; Lock Screen</h3>
+          <p>Get native Lock Screen fade-in previews and rich BlackBerry Hub alerts for messages, photos, and Reels, plus Active Frame and system Share support.</p>
         </div>
         <div class="feature-item">
           <h3>Built for BB10 screens &amp; keys</h3>
-          <p>Tuned for physical keyboards as well as full-touch screens, with Dark and Light themes in 12 languages.</p>
+          <p>Tuned for physical keyboards, Classic trackpad, and touch screens — with Dark, Light, Compact, and BBM Modes, App Lock PIN, and 12 languages.</p>
         </div>
         <div class="feature-item">
           <h3>Fast &amp; easy on battery</h3>
@@ -646,7 +654,7 @@
           <span class="step-num">01</span>
           <div>
             <h3>Download the file</h3>
-            <p>Download <code>MessengerX-release.bar</code> from <a href="https://github.com/MN1356/MessengerX/releases/latest">GitHub Releases</a>, or install directly using <strong>BAR Installer</strong> on your phone.</p>
+            <p>Download <code>MessengerX-release.bar</code> from <a href="https://github.com/MN1356/MessengerX/releases/latest">GitHub Releases</a>, or install directly using <a href="https://barinstaller.online/download/Messengers/MessengerX-release.bar">BAR Installer</a> on your phone.</p>
           </div>
         </li>
         <li>
@@ -660,7 +668,7 @@
           <span class="step-num">03</span>
           <div>
             <h3>Sign in and chat</h3>
-            <p>Open MessengerX and sign in to Facebook. If prompted for encrypted chats, enter your 6-digit Messenger PIN to restore history.</p>
+            <p>Open MessengerX and sign in to Facebook (or import browser cookies). If prompted for encrypted chats, enter your 6-digit Messenger PIN to restore history.</p>
           </div>
         </li>
       </ol>
@@ -685,13 +693,17 @@
           <summary>Is MessengerX free and safe to use?</summary>
           <p>Yes. MessengerX is completely free and open source under the AGPL-3.0 license, and runs natively on BlackBerry 10 without needing the Android runtime.</p>
         </details>
+        <details>
+          <summary>Does it support BlackBerry Hub and Lock Screen previews?</summary>
+          <p>Yes. A lightweight background service delivers new messages directly to BlackBerry Hub with native Lock Screen fade-in previews, media labels, Active Frame updates, and incoming call alerts.</p>
+        </details>
       </div>
     </section>
   </main>
 
   <footer class="container">
     <p class="tech-note">
-      Under the hood: built natively with BlackBerry Cascades (Qt 4.8) and an embedded Go daemon (<code>messagix</code> + <code>whatsmeow</code>) on QNX ARMv7. Open source under AGPL-3.0.
+      Under the hood: built natively with BlackBerry Cascades (Qt 4.8) and an embedded Go daemon (<code>messagix</code> + <code>whatsmeow</code> + <code>pion/webrtc</code>) on QNX ARMv7. Open source under AGPL-3.0.
     </p>
     <div class="footer-links">
       <a href="https://github.com/MN1356/MessengerX">GitHub</a>
