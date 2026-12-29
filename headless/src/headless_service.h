@@ -42,6 +42,7 @@ private Q_SLOTS:
     void onHealthFinished();
     void pollEvents();
     void onEventsFinished();
+    void onNotificationClaimFinished();
     void restartDaemonLater();
     void onDaemonOutput();
     void onDaemonError(QProcess::ProcessError err);
@@ -60,7 +61,12 @@ private Q_SLOTS:
     void onNotificationProfileChanged();
     void onWakeProcessStarted();
     void onWakeProcessError(QProcess::ProcessError err);
+    void onLauncherStartStarted();
+    void onLauncherStartError(QProcess::ProcessError err);
     void onLauncherStartFinished(int exitCode, QProcess::ExitStatus exitStatus);
+    void onLockOverlayStarted();
+    void onLockOverlayError(QProcess::ProcessError err);
+    void onLockOverlayFinished(int exitCode, QProcess::ExitStatus exitStatus);
 
 private:
     void startDaemon();
@@ -73,7 +79,7 @@ private:
     void triggerCallLed();
     void clearCallLed();
     void wakeScreenForNotification();
-    void postMessageNotification(const QString &threadId, const QVariantMap &msg);
+    void postMessageNotification(const QString &threadId, const QVariantMap &msg, qulonglong traceSeq);
     void showIncomingCallDialog(const QString &callerName, const QString &callType);
     void showActiveLockCallDialog(const QString &callerName);
     void dismissIncomingCallDialog();
@@ -130,6 +136,7 @@ private:
     int m_hmemRootSeenTicks;
     int m_msgLedCycles;
     qulonglong m_sinceSeq;
+    QString m_eventStreamId;
     QString m_baseUrl;
     QString m_lastActiveNetId;
     QString m_daemonExePath;

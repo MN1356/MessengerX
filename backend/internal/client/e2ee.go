@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,6 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/whatsmeow"
 	armadillo "go.mau.fi/whatsmeow/proto"
-	"go.mau.fi/whatsmeow/proto/armadilloutil"
 	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
 	"go.mau.fi/whatsmeow/proto/waArmadilloXMA"
 	"go.mau.fi/whatsmeow/proto/waCommon"
@@ -53,7 +53,7 @@ func isRetryableE2EESendErr(parentCtx context.Context, err error) bool {
 	return false
 }
 
-func (m *Manager) waitForE2EE(ctx context.Context, timeout time.Duration) (*whatsmeow.Client, error) {
+func (m *Manager) waitForE2EE(ctx context.Context, gen uint64, timeout time.Duration) (*whatsmeow.Client, error) {
 	deadline := time.After(timeout)
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
@@ -61,6 +61,10 @@ func (m *Manager) waitForE2EE(ctx context.Context, timeout time.Duration) (*what
 	triggeredConnect := false
 	for {
 		m.mu.RLock()
+		if m.sessionGen != gen || !m.loggedIn {
+			m.mu.RUnlock()
+			return nil, ErrNotLoggedIn
+		}
 		e2ee := m.e2eeCli
 		ready := m.e2eeConnected
 		status := m.e2eeStatus
@@ -81,7 +85,7 @@ func (m *Manager) waitForE2EE(ctx context.Context, timeout time.Duration) (*what
 				status != "registering" &&
 				status != "re-registering" {
 				triggeredConnect = true
-				go m.ReconnectE2EE()
+				go m.reconnectE2EEForSession(gen)
 			}
 		}
 
@@ -102,7 +106,21 @@ func (m *Manager) sendFBMessageWithRetry(
 	appMeta *waMsgApplication.MessageApplication_Metadata,
 	extra whatsmeow.SendRequestExtra,
 ) (whatsmeow.SendResponse, error) {
-	e2ee, err := m.waitForE2EE(ctx, 8*time.Second)
+	m.mu.RLock()
+	gen := m.sessionGen
+	m.mu.RUnlock()
+	return m.sendFBMessageForSession(ctx, gen, chatJID, waMsg, appMeta, extra)
+}
+
+func (m *Manager) sendFBMessageForSession(
+	ctx context.Context,
+	gen uint64,
+	chatJID waTypes.JID,
+	waMsg armadillo.RealMessageApplicationSub,
+	appMeta *waMsgApplication.MessageApplication_Metadata,
+	extra whatsmeow.SendRequestExtra,
+) (whatsmeow.SendResponse, error) {
+	e2ee, err := m.waitForE2EE(ctx, gen, 8*time.Second)
 	if err != nil {
 		return whatsmeow.SendResponse{}, err
 	}
@@ -118,15 +136,28 @@ func (m *Manager) sendFBMessageWithRetry(
 		Stringer("chat_jid", chatJID).
 		Str("msg_id", extra.ID).
 		Msg("E2EE send timed out or disconnected, reconnecting and retrying once")
-	m.ReconnectE2EE()
+	m.reconnectE2EEForSession(gen)
 
-	e2ee2, waitErr := m.waitForE2EE(ctx, 12*time.Second)
+	e2ee2, waitErr := m.waitForE2EE(ctx, gen, 12*time.Second)
 	if waitErr != nil {
 		return whatsmeow.SendResponse{}, sendErr
 	}
 	retryCtx, cancel2 := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel2()
 	return e2ee2.SendFBMessage(retryCtx, chatJID, waMsg, appMeta, extra)
+}
+
+// Messenger Armadillo stanza IDs reserve bits 17..21 for the sender platform;
+// Web E2EE devices must leave them zero or Messenger Android can fail with
+// "Waiting for this message" while iOS/Web still decrypt normally.
+const webStanzaIDPlatformBits int64 = 0x1f << 17
+
+func makeWAMessageID(otid int64) string {
+	return strconv.FormatInt(otid&^webStanzaIDPlatformBits, 10)
+}
+
+func newWAMessageID() string {
+	return makeWAMessageID(methods.GenerateEpochID())
 }
 
 func (m *Manager) sendE2EE(
@@ -148,7 +179,7 @@ func (m *Manager) sendE2EE(
 		User:   strconv.FormatInt(th.ID, 10),
 		Server: server,
 	}
-	msgID := strconv.FormatInt(methods.GenerateEpochID(), 10)
+	msgID := newWAMessageID()
 	waMsg := &waConsumerApplication.ConsumerApplication{
 		Payload: &waConsumerApplication.ConsumerApplication_Payload{
 			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
@@ -218,13 +249,42 @@ func (m *Manager) setE2EEState(connected bool, status string) {
 	m.publishStatusLockedOut()
 }
 
+func (m *Manager) setE2EEStateForSession(gen uint64, connected bool, status string) {
+	m.mu.Lock()
+	if m.sessionGen != gen || !m.loggedIn {
+		m.mu.Unlock()
+		return
+	}
+	m.e2eeConnected = connected
+	m.e2eeStatus = status
+	m.mu.Unlock()
+	m.publishStatusLockedOut()
+}
+
 // ReconnectE2EE disconnects any existing E2EE client and restarts E2EE registration/connection.
 func (m *Manager) ReconnectE2EE() {
+	m.mu.RLock()
+	gen := m.sessionGen
+	m.mu.RUnlock()
+	m.reconnectE2EEForSession(gen)
+}
+
+func (m *Manager) reconnectE2EEForSession(gen uint64) {
 	m.mu.Lock()
+	if m.sessionGen != gen || !m.loggedIn {
+		m.mu.Unlock()
+		return
+	}
 	e2ee := m.e2eeCli
 	m.e2eeCli = nil
 	m.e2eeConnected = false
 	m.e2eeStatus = "reconnecting"
+	m.waMediaMu.Lock()
+	m.waMediaGen++
+	m.waMediaQueues = make(map[int64][]*events.FBMessage)
+	m.waJournalPaths = nil
+	m.waJournalQueued = nil
+	m.waMediaMu.Unlock()
 	m.mu.Unlock()
 	if e2ee != nil {
 		e2ee.Disconnect()
@@ -238,14 +298,19 @@ func (m *Manager) connectE2EE() {
 	defer m.e2eeMu.Unlock()
 
 	m.mu.RLock()
+	gen := m.sessionGen
 	cli := m.cli
 	userID := m.userID
 	existing := m.e2eeCli
 	loggedIn := m.loggedIn
+	baseCtx := m.connCtx
 	m.mu.RUnlock()
 
 	if !loggedIn || cli == nil || existing != nil || userID == 0 {
 		return
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
 
 	ctx := context.Background()
@@ -253,7 +318,7 @@ func (m *Manager) connectE2EE() {
 	dev, isNew, err := m.waStore.LoadOrCreateDevice(waLogger)
 	if err != nil {
 		m.logger.Err(err).Msg("Failed to load or create E2EE device")
-		m.setE2EEState(false, "error: store: "+err.Error())
+		m.setE2EEStateForSession(gen, false, "error: store: "+err.Error())
 		return
 	}
 	if dev.FacebookUUID == uuid.Nil {
@@ -263,18 +328,24 @@ func (m *Manager) connectE2EE() {
 
 	if isNew || dev.ID == nil || dev.ID.IsEmpty() {
 		m.logger.Info().Msg("Registering new E2EE device")
-		m.setE2EEState(false, "registering")
-		regCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		m.setE2EEStateForSession(gen, false, "registering")
+		regCtx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 		err = cli.RegisterE2EE(regCtx, userID)
 		cancel()
 		if err != nil {
 			m.logger.Err(err).Msg("Failed to register E2EE device")
-			m.setE2EEState(false, "error: register: "+err.Error())
+			m.setE2EEStateForSession(gen, false, "error: register: "+err.Error())
+			return
+		}
+		m.mu.RLock()
+		stillCurrent := m.sessionGen == gen && m.cli == cli && m.loggedIn
+		m.mu.RUnlock()
+		if !stillCurrent {
 			return
 		}
 		if err = dev.Save(ctx); err != nil {
 			m.logger.Err(err).Msg("Failed to save E2EE device")
-			m.setE2EEState(false, "error: save device: "+err.Error())
+			m.setE2EEStateForSession(gen, false, "error: save device: "+err.Error())
 			return
 		}
 	}
@@ -283,16 +354,32 @@ func (m *Manager) connectE2EE() {
 	e2eeCli, err := cli.PrepareE2EEClient()
 	if err != nil {
 		m.logger.Err(err).Msg("Failed to prepare E2EE client")
-		m.setE2EEState(false, "error: prepare: "+err.Error())
+		m.setE2EEStateForSession(gen, false, "error: prepare: "+err.Error())
 		return
 	}
+	e2eeCli.SetMediaHTTPClient(progressHTTPClient())
 	e2eeCli.UseRetryMessageStore = true
 	e2eeCli.SynchronousAck = true
 	e2eeCli.EnableDecryptedEventBuffer = true
-	e2eeCli.AddEventHandler(m.handleWAEvent)
+	e2eeCli.AddEventHandlerWithSuccessStatus(func(raw any) bool {
+		if evt, ok := raw.(*events.FBMessage); ok {
+			return m.acceptWAJournal(evt, e2eeCli)
+		}
+		m.mu.RLock()
+		current := m.e2eeCli == e2eeCli && m.loggedIn
+		m.mu.RUnlock()
+		if !current {
+			return false
+		}
+		if _, ok := raw.(*events.Connected); ok {
+			m.replayWAJournal(e2eeCli)
+		}
+		m.handleWAEvent(raw)
+		return true
+	})
 
 	m.mu.Lock()
-	if m.cli != cli || !m.loggedIn {
+	if m.sessionGen != gen || m.cli != cli || !m.loggedIn {
 		m.mu.Unlock()
 		return
 	}
@@ -304,15 +391,24 @@ func (m *Manager) connectE2EE() {
 	if err = e2eeCli.Connect(); err != nil {
 		m.logger.Err(err).Msg("Failed to connect E2EE socket")
 		m.mu.Lock()
-		m.e2eeCli = nil
+		if m.e2eeCli == e2eeCli && m.sessionGen == gen {
+			m.e2eeCli = nil
+		}
 		m.mu.Unlock()
-		m.setE2EEState(false, "error: connect: "+err.Error())
+		m.setE2EEStateForSession(gen, false, "error: connect: "+err.Error())
 	}
 }
 
 var presenceSubscribeDelay = 250 * time.Millisecond
 
 func (m *Manager) handleWAEvent(rawEvt any) {
+	if SyncTraceEnabled() {
+		ev := m.logger.Info().Type("event", rawEvt)
+		if p, ok := rawEvt.(*events.OfflineSyncPreview); ok {
+			ev.Int("total", p.Total).Int("messages", p.Messages).Int("receipts", p.Receipts).Int("notifications", p.Notifications)
+		}
+		ev.Msg("[SYNC_TRACE] WA dispatch")
+	}
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		m.mu.Lock()
@@ -326,6 +422,15 @@ func (m *Manager) handleWAEvent(rawEvt any) {
 		m.logger.Info().Bool("visible", visible).Msg("E2EE socket connected, syncing presence")
 		if e2ee != nil {
 			go func(vis bool) {
+				m.presenceReportMu.Lock()
+				defer m.presenceReportMu.Unlock()
+				m.mu.RLock()
+				if m.e2eeCli != e2ee || !m.loggedIn {
+					m.mu.RUnlock()
+					return
+				}
+				vis = m.presenceVisible
+				m.mu.RUnlock()
 				pres := waTypes.PresenceAvailable
 				if !vis {
 					pres = waTypes.PresenceUnavailable
@@ -670,6 +775,7 @@ func (m *Manager) handleUndecryptableWAMessage(evt *events.UndecryptableMessage)
 		}
 	}
 	hasHistoryDev := (m.historyDevice != nil && m.historyDevice.ID != "")
+	gen := m.sessionGen
 	m.mu.Unlock()
 	m.logger.Info().
 		Int64("raw_tid", rawThreadID).
@@ -686,6 +792,10 @@ func (m *Manager) handleUndecryptableWAMessage(evt *events.UndecryptableMessage)
 	if shouldRecover {
 		time.AfterFunc(4*time.Second, func() {
 			m.mu.Lock()
+			if m.sessionGen != gen || !m.loggedIn {
+				m.mu.Unlock()
+				return
+			}
 			delete(m.e2eeRecoveryPending, threadID)
 			m.mu.Unlock()
 			m.refreshEncryptedLatest(threadID)
@@ -735,10 +845,57 @@ func (m *Manager) drainWAMediaQueue(tid int64, gen uint64) {
 			return
 		}
 		evt := q[0]
+		path := m.waJournalPaths[evt]
 		m.waMediaMu.Unlock()
 
 		m.waMediaSem <- struct{}{}
-		m.ingestWAMessage(evt)
+		m.mu.RLock()
+		m.waMediaMu.Lock()
+		current := m.waMediaGen == gen && m.loggedIn
+		session, uid, e2ee, cli := m.sessionGen, m.userID, m.e2eeCli, m.cli
+		m.waMediaMu.Unlock()
+		m.mu.RUnlock()
+		if !current {
+			<-m.waMediaSem
+			return
+		}
+		var started time.Time
+		if SyncTraceEnabled() {
+			started = time.Now()
+			m.logger.Info().Str("ref", syncRef(evt.Info.ID)).Uint64("session", session).Bool("journal", path != "").Msg("[SYNC_TRACE] WA processing")
+		}
+		decoded := evt
+		if path != "" {
+			raw, err := os.ReadFile(path)
+			if err == nil {
+				decoded, err = decodeWAJournal(raw)
+			}
+			if err != nil {
+				m.logger.Warn().Msg("Pending E2EE record could not be decoded; retaining on disk")
+				decoded = nil
+			}
+		}
+		processed := decoded != nil && (path == "" || e2ee != nil || cli == nil) && m.ingestWAMessageForSession(decoded, session, uid, e2ee)
+		if SyncTraceEnabled() {
+			m.logger.Info().Str("ref", syncRef(evt.Info.ID)).Bool("decoded", decoded != nil).Bool("processed", processed).
+				Int64("elapsed_ms", time.Since(started).Milliseconds()).Msg("[SYNC_TRACE] WA processing end")
+		}
+		if processed && path != "" {
+			flush := false
+			m.mu.Lock()
+			if m.sessionGen == session && m.userID == uid && m.loggedIn {
+				if m.waJournalDone == nil {
+					m.waJournalDone = make(map[string]struct{})
+				}
+				m.waJournalDone[path] = struct{}{}
+				flush = len(m.waJournalDone)%32 == 0
+			}
+			m.mu.Unlock()
+			m.schedulePersistCacheSnapshot()
+			if flush {
+				go m.persistCacheSnapshot()
+			}
+		}
 		<-m.waMediaSem
 
 		m.waMediaMu.Lock()
@@ -746,14 +903,25 @@ func (m *Manager) drainWAMediaQueue(tid int64, gen uint64) {
 			m.waMediaMu.Unlock()
 			return
 		}
+		delete(m.waJournalPaths, evt)
+		if path != "" {
+			delete(m.waJournalQueued, path)
+		}
 		q = m.waMediaQueues[tid]
 		if len(q) <= 1 {
 			delete(m.waMediaQueues, tid)
 			m.waMediaMu.Unlock()
+			if path != "" && decoded != nil && !processed {
+				m.retryWAJournalAfterReconnect(session, uid, e2ee)
+			}
 			return
 		}
+		q[0] = nil
 		m.waMediaQueues[tid] = q[1:]
 		m.waMediaMu.Unlock()
+		if path != "" && decoded != nil && !processed {
+			m.retryWAJournalAfterReconnect(session, uid, e2ee)
+		}
 	}
 }
 
@@ -788,15 +956,27 @@ func waEventMayDownloadMedia(evt *events.FBMessage) bool {
 }
 
 func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
+	m.mu.RLock()
+	gen, uid, e2ee := m.sessionGen, m.userID, m.e2eeCli
+	m.mu.RUnlock()
+	m.ingestWAMessageForSession(evt, gen, uid, e2ee)
+}
+
+func (m *Manager) ingestWAMessageForSession(evt *events.FBMessage, gen uint64, expectedUID int64, e2ee *whatsmeow.Client) bool {
+	valid := func() bool { return m.sessionGen == gen && m.userID == expectedUID && m.e2eeCli == e2ee && m.loggedIn }
 	if evt == nil {
-		return
+		return false
 	}
 	rawThreadID, err := strconv.ParseInt(evt.Info.Chat.User, 10, 64)
 	if err != nil || rawThreadID <= 0 {
 		m.logger.Warn().Stringer("chat", evt.Info.Chat).Str("msg_id", evt.Info.ID).Msg("[MSG_TRACE] E2EE skipped: invalid chat")
-		return
+		return true
 	}
 	m.mu.RLock()
+	if !valid() {
+		m.mu.RUnlock()
+		return false
+	}
 	threadID := m.mapThreadKeyLocked(rawThreadID)
 	m.mu.RUnlock()
 	senderID, _ := strconv.ParseInt(evt.Info.Sender.User, 10, 64)
@@ -806,13 +986,17 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 			targetID := appData.GetRevoke().GetKey().GetID()
 			if targetID != "" {
 				m.mu.Lock()
+				if !valid() {
+					m.mu.Unlock()
+					return false
+				}
 				changed := m.markMessageUnsentLocked(threadID, targetID, true)
 				m.mu.Unlock()
 				if changed {
 					m.schedulePersistCacheSnapshot()
 				}
 			}
-			return
+			return true
 		}
 		if content := ca.GetPayload().GetContent(); content != nil {
 			if reaction := content.GetReactionMessage(); reaction != nil {
@@ -823,26 +1007,38 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 						actor = strconv.FormatInt(senderID, 10)
 					}
 					m.mu.Lock()
+					if !valid() {
+						m.mu.Unlock()
+						return false
+					}
 					changed := m.applyReactionLocked(threadID, targetID, actor, reaction.GetText(), true)
 					m.mu.Unlock()
 					if changed {
 						m.schedulePersistCacheSnapshot()
 					}
 				}
-				return
+				return true
 			}
 			if edit := content.GetEditMessage(); edit != nil {
 				targetID := edit.GetKey().GetID()
 				newText := strings.TrimSpace(edit.GetMessage().GetText())
 				if targetID != "" && newText != "" {
 					m.mu.Lock()
-					changed := m.applyMessageEditLocked(threadID, targetID, newText, true)
+					if !valid() {
+						m.mu.Unlock()
+						return false
+					}
+					editedAtMs := edit.GetTimestampMS()
+					if editedAtMs <= 0 {
+						editedAtMs = evt.Info.Timestamp.UnixMilli()
+					}
+					changed := m.applyMessageEditLocked(threadID, targetID, newText, 0, editedAtMs, true)
 					m.mu.Unlock()
 					if changed {
 						m.schedulePersistCacheSnapshot()
 					}
 				}
-				return
+				return true
 			}
 		}
 	}
@@ -857,13 +1053,15 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	}
 
 	m.mu.RLock()
+	if !valid() {
+		m.mu.RUnlock()
+		return false
+	}
 	cli := m.cli
-	e2ee := m.e2eeCli
-	gen := m.sessionGen
-	expectedUID := m.userID
 	m.mu.RUnlock()
 
-	wa := m.extractWAContent(context.Background(), cli, e2ee, evt, nil, msgID)
+	ctx := m.downloadContext(context.Background(), gen, threadID, msgID)
+	wa := m.extractWAContent(ctx, cli, e2ee, evt, nil, msgID)
 	if wa.isEmpty() {
 		m.logger.Warn().
 			Int64("raw_tid", rawThreadID).
@@ -874,7 +1072,7 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 			Bool("is_from_me", evt.Info.IsFromMe).
 			Int64("ts_ms", ts).
 			Msg("[MSG_TRACE] E2EE dropped empty content")
-		return
+		return true
 	}
 
 	msg := &Message{
@@ -905,9 +1103,9 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	}
 
 	m.mu.Lock()
-	if m.sessionGen != gen || m.e2eeCli != e2ee || m.userID != expectedUID {
+	if !valid() {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	isSelf := evt.Info.IsFromMe || (senderID != 0 && senderID == m.userID)
 	msg.IsSelf = isSelf
@@ -921,11 +1119,15 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 	}
 	var nextUnread int64
 	hasUnread := false
+	notify := !alreadySeen
+	if th := m.threads[threadID]; th != nil && !isSelf {
+		notify = notify && ts > th.SelfReadWatermarkMs && ts > th.EvictedMessageThroughMs
+	}
 	if !alreadySeen {
 		if isSelf {
 			nextUnread = 0
 			hasUnread = true
-		} else {
+		} else if notify {
 			nextUnread = 1
 			if th := m.threads[threadID]; th != nil && th.UnreadCount > 0 {
 				nextUnread = th.UnreadCount + 1
@@ -934,7 +1136,13 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 		}
 	}
 	m.upsertThreadLocked(threadID, "", snippet, ts, nextUnread, hasUnread, tt, m.contactAvatars[threadID], false)
-	m.upsertMessageLocked(msg, true)
+	if SyncTraceEnabled() {
+		m.logger.Info().Str("ref", syncRef(evt.Info.ID)).Str("message_ref", syncRef(msg.ID)).
+			Str("chat_ref", syncRef(strconv.FormatInt(threadID, 10))).Bool("group", tt == table.ENCRYPTED_OVER_WA_GROUP).
+			Bool("self", isSelf).Bool("seen", alreadySeen).Bool("notify", notify).
+			Int64("age_ms", time.Now().UnixMilli()-ts).Msg("[SYNC_TRACE] WA delivery decision")
+	}
+	m.upsertMessageLocked(msg, true, notify)
 	m.mu.Unlock()
 	m.logger.Info().
 		Int64("raw_tid", rawThreadID).
@@ -949,6 +1157,7 @@ func (m *Manager) ingestWAMessage(evt *events.FBMessage) {
 		Bool("has_link", msg.LinkURL != "").
 		Msg("[MSG_TRACE] E2EE ingested")
 	m.schedulePersistCacheSnapshot()
+	return true
 }
 
 type ravenImageDecoder interface {
@@ -971,6 +1180,49 @@ func (m *Manager) downloadImageTransport(
 	}
 	tr := imgT.GetIntegral().GetTransport()
 	return m.downloadWAMedia(ctx, e2ee, tr, archivePaths, tr.GetAncillary().GetMimetype(), cacheKey)
+}
+
+func (m *Manager) extractExtPreviewImage(
+	ctx context.Context,
+	e2ee *whatsmeow.Client,
+	ext *waArmadilloXMA.ExtendedContentMessage,
+	archivePaths map[string]string,
+	msgID string,
+) string {
+	if ext == nil {
+		return ""
+	}
+	candidates := make([]*waCommon.SubProtocol, 0, len(ext.GetPreviews())+1)
+	candidates = append(candidates, ext.GetPreviews()...)
+	if hdr := ext.GetHeaderImage(); hdr != nil {
+		candidates = append(candidates, hdr)
+	}
+	for _, rawPreview := range candidates {
+		if rawPreview == nil || len(rawPreview.GetPayload()) == 0 {
+			continue
+		}
+		var imgT waMediaTransport.ImageTransport
+		if err := proto.Unmarshal(rawPreview.GetPayload(), &imgT); err == nil {
+			if p := m.downloadImageTransport(ctx, e2ee, &imgT, archivePaths, "wa-xma-"+msgID); p != "" {
+				return p
+			}
+		}
+		var vidT waMediaTransport.VideoTransport
+		if err := proto.Unmarshal(rawPreview.GetPayload(), &vidT); err == nil {
+			if tr := vidT.GetIntegral().GetTransport(); tr != nil {
+				if th := tr.GetAncillary().GetThumbnail(); th != nil && len(th.GetJPEGThumbnail()) > 0 {
+					thumbKey := "wa-xma-thumb-" + msgID
+					if cached := findCachedMedia(m.mediaDir(), thumbKey); cached != "" {
+						return cached
+					}
+					if saved, sErr := writeMediaAtomic(m.mediaDir(), mediaFileBase(thumbKey)+".jpg", th.GetJPEGThumbnail()); sErr == nil {
+						return saved
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (m *Manager) extractWAContent(
@@ -1128,6 +1380,9 @@ func (m *Manager) extractWAContent(
 		case *waConsumerApplication.ConsumerApplication_Content_AudioMessage:
 			if c.AudioMessage != nil {
 				res.kind = "audio"
+				if c.AudioMessage.GetPTT() {
+					res.kind = "voice"
+				}
 				if audT, err := c.AudioMessage.Decode(); err == nil && audT != nil {
 					tr := audT.GetIntegral().GetTransport()
 					res.fileMime = tr.GetAncillary().GetMimetype()
@@ -1210,7 +1465,10 @@ func (m *Manager) extractWAContent(
 						})
 					}
 				}
-				res.text = formatPollText(c.PollCreationMessage.GetName(), opts, nil, m.userID)
+				m.mu.RLock()
+				uid := m.userID
+				m.mu.RUnlock()
+				res.text = formatPollText(c.PollCreationMessage.GetName(), opts, nil, uid)
 			} else {
 				res.text = "[Poll]"
 			}
@@ -1253,25 +1511,32 @@ func (m *Manager) extractWAContent(
 					Str("msg_id", msgID).
 					Str("target_type", ext.GetTargetType().String()).
 					Str("target_id", ext.GetTargetID()).
-					Str("title", res.linkTitle).
+					Int("title_len", len(res.linkTitle)).
 					Int("cta_count", len(ext.GetCtas())).
-					Str("cta_action", firstAction).
-					Str("cta_native", firstNative).
+					Bool("has_cta_action", firstAction != "").
+					Bool("has_cta_native", firstNative != "").
 					Msg("E2EE XMA share preview missing HTTP link URL")
 			}
-			for _, rawPreview := range ext.GetPreviews() {
-				imgT, err := armadilloutil.Unmarshal(&waMediaTransport.ImageTransport{}, rawPreview, 2)
-				if err != nil {
-					continue
+			if p := m.extractExtPreviewImage(ctx, e2ee, ext, archivePaths, msgID); p != "" {
+				if res.linkURL == "" && res.linkTitle == "" {
+					res.imagePath = p
+				} else {
+					res.linkImgPath = p
 				}
-				if p := m.downloadImageTransport(ctx, e2ee, imgT, archivePaths, "wa-xma-"+msgID); p != "" {
-					if res.linkURL == "" && res.linkTitle == "" {
-						res.imagePath = p
-					} else {
-						res.linkImgPath = p
+			} else if res.linkTitle != "" && res.linkImgPath == "" && res.imagePath == "" {
+				var versions []int32
+				for _, rp := range ext.GetPreviews() {
+					if rp != nil {
+						versions = append(versions, rp.GetVersion())
 					}
-					break
 				}
+				m.logger.Info().
+					Str("msg_id", msgID).
+					Str("target_type", ext.GetTargetType().String()).
+					Int("preview_count", len(ext.GetPreviews())).
+					Bool("has_header_image", ext.GetHeaderImage() != nil).
+					Ints32("preview_versions", versions).
+					Msg("E2EE XMA share preview missing image")
 			}
 			if res.isEmpty() {
 				res.text = "[E2EE attachment]"
@@ -1354,6 +1619,12 @@ func (m *Manager) extractWAContent(
 					return res
 				}
 			}
+			res.text = "[View-once media]"
+			return res
+		}
+		if content.GetRavenActionNotifMessage() != nil {
+			// View-once action receipt (opened/replayed/screenshot) — not a chat message bubble.
+			return res
 		}
 		if content.GetBumpExistingMessage() != nil {
 			res.text = "Bumped a message"
@@ -1860,4 +2131,3 @@ func (m *Manager) resolveSenderNameLocked(senderID int64, isSelf bool, fallback 
 	}
 	return ""
 }
-

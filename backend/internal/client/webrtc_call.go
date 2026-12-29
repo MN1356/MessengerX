@@ -1506,6 +1506,7 @@ func encryptAnnexBVideoNALs(txSFrame *sframeKeyRing, kid uint64, nextCtr func() 
 			nal = webrtcRewriteSPS(nal)
 		}
 		if (nt == 1 || nt == 5) && len(nal) >= 3 && txSFrame != nil {
+			nal = normalizeH264SliceHeader(nal)
 			ctr := nextCtr()
 			aadPrefix := make([]byte, 0, 64)
 			for _, pre := range preNALs {
@@ -1908,6 +1909,12 @@ func decryptMetaVideoNAL(sframe *sframeKeyRing, nal []byte, preNALs [][]byte) ([
 		return nal, "", true
 	}
 	nalType := nal[0] & 0x1f
+	if !sframe.HasKey() {
+		if nalType == 1 || nalType == 5 {
+			return nil, "", false
+		}
+		return nal, "", true
+	}
 	if nalType == 1 {
 		if plain, _, _, err := sframe.decryptFrameAdvanced(nal, 2, 8, 7, false); err == nil {
 			return plain, "", true
@@ -1930,11 +1937,54 @@ func decryptMetaVideoNAL(sframe *sframeKeyRing, nal []byte, preNALs [][]byte) ([
 		if plain, _, _, err := sframe.decryptFrameAdvanced(nal, 2, 8, 7, true); err == nil {
 			return plain, "idr:p2_aad7_unesc", true
 		}
+		type preparedCandidate struct {
+			prefix []byte
+			body   []byte
+			unesc  bool
+			entry  *sframeKeyEntry
+			kid    uint64
+			ctr    uint64
+			tlen   int
+		}
+		prepareBodies := func(pLen int) []preparedCandidate {
+			if pLen < 0 || pLen >= len(nal) {
+				return nil
+			}
+			prefix := nal[:pLen]
+			rawBody := nal[pLen:]
+			var out []preparedCandidate
+			tryBody := func(body []byte, unesc bool) {
+				kid, ctr, tlen, err := parseSFrameTrailer(body)
+				if err != nil {
+					return
+				}
+				entry, err := sframe.getEntry(kid)
+				if err != nil {
+					return
+				}
+				out = append(out, preparedCandidate{
+					prefix: prefix,
+					body:   body,
+					unesc:  unesc,
+					entry:  entry,
+					kid:    kid,
+					ctr:    ctr,
+					tlen:   tlen,
+				})
+			}
+			tryBody(rawBody, false)
+			unescBody := unescapeH264RBSP(rawBody)
+			if len(unescBody) != len(rawBody) {
+				tryBody(unescBody, true)
+			}
+			return out
+		}
 		if len(preNALs) > 0 {
 			sc3 := []byte{0x00, 0x00, 0x01}
 			sc4 := []byte{0x00, 0x00, 0x00, 0x01}
 			for _, pLen := range []int{2, 1, 3, 4} {
-				if pLen >= len(nal) {
+				cands := prepareBodies(pLen)
+				if len(cands) == 0 {
 					continue
 				}
 				var p3, p4, pMix []byte
@@ -1954,10 +2004,10 @@ func decryptMetaVideoNAL(sframe *sframeKeyRing, nal []byte, preNALs [][]byte) ([
 				pMix = append(pMix, nal[:pLen]...)
 				for idx, aadPrefix := range [][]byte{p3, p4, pMix} {
 					for _, tf := range []bool{true, false} {
-						for _, unesc := range []bool{false, true} {
+						for _, cand := range cands {
 							for _, tl := range []int{8, 10, 16} {
-								if plain, _, _, err := sframe.decryptFrameWithPrefixAAD(nal, pLen, tl, aadPrefix, tf, unesc); err == nil {
-									return plain, fmt.Sprintf("idr:au%d_p%d_tl%d_tf%v_u%v", idx, pLen, tl, tf, unesc), true
+								if plain, _, _, err := decryptPreparedWithPrefixAAD(cand.prefix, cand.body, cand.entry, cand.kid, cand.ctr, cand.tlen, tl, aadPrefix, tf); err == nil {
+									return plain, fmt.Sprintf("idr:au%d_p%d_tl%d_tf%v_u%v", idx, pLen, tl, tf, cand.unesc), true
 								}
 							}
 						}
@@ -1965,18 +2015,16 @@ func decryptMetaVideoNAL(sframe *sframeKeyRing, nal []byte, preNALs [][]byte) ([
 				}
 			}
 		}
-		for _, unesc := range []bool{false, true} {
-			for _, pLen := range []int{0, 1, 2, 3, 4, 5, 6} {
-				if pLen >= len(nal) {
-					continue
-				}
+		for _, pLen := range []int{0, 1, 2, 3, 4, 5, 6} {
+			cands := prepareBodies(pLen)
+			for _, cand := range cands {
 				for _, tl := range []int{8, 10, 16} {
 					for _, am := range []int{7, 5, 4, 6, 8, 9, 10, 11, 12, 0, 1, 2, 3} {
 						if pLen == 0 && (am == 1 || am == 2 || am == 9) {
 							continue
 						}
-						if plain, _, _, err := sframe.decryptFrameAdvanced(nal, pLen, tl, am, unesc); err == nil {
-							return plain, fmt.Sprintf("idr:p%d_tl%d_am%d_u%v", pLen, tl, am, unesc), true
+						if plain, _, _, err := decryptPreparedAdvanced(cand.prefix, cand.body, cand.entry, cand.kid, cand.ctr, cand.tlen, tl, am); err == nil {
+							return plain, fmt.Sprintf("idr:p%d_tl%d_am%d_u%v", pLen, tl, am, cand.unesc), true
 						}
 					}
 				}

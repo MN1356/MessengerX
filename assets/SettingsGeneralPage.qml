@@ -53,67 +53,21 @@ Page {
                         }
                     }
                 }
-            }
-
-            Container {
-                horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.4)
-                rightPadding: ui.du(2.4)
-                Container {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.px(1)
-                    background: Color.create(backend.dividerColor)
-                }
-            }
-
-            Container {
-                horizontalAlignment: HorizontalAlignment.Fill
-                topPadding: ui.du(1.4)
-                bottomPadding: ui.du(1.6)
-                leftPadding: ui.du(2.4)
-                rightPadding: ui.du(2.4)
-                layout: StackLayout {
-                    orientation: LayoutOrientation.TopToBottom
-                }
-
-                DropDown {
-                    id: fontDropDown
-                    title: backend.i18n.fontSize
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    Option { text: backend.i18n.fontSmall; value: 0; selected: backend.fontSizeLevel == 0 }
-                    Option { text: backend.i18n.fontNormal; value: 1; selected: backend.fontSizeLevel == 1 }
-                    Option { text: backend.i18n.fontMedium; value: 2; selected: backend.fontSizeLevel == 2 }
-                    Option { text: backend.i18n.fontLarge; value: 3; selected: backend.fontSizeLevel == 3 }
-                    Option { text: backend.i18n.fontXLarge; value: 4; selected: backend.fontSizeLevel == 4 }
-                    onSelectedValueChanged: {
-                        if (generalPage.ready && selectedValue !== undefined && selectedValue !== backend.fontSizeLevel) {
-                            backend.setFontSizeLevel(selectedValue);
-                        }
-                    }
-                }
 
                 Label {
-                    topMargin: ui.du(0.8)
-                    text: backend.i18n.fontPreview
-                    textFormat: TextFormat.Plain
+                    text: backend.i18n.appLanguageDesc
                     multiline: true
+                    topMargin: ui.du(0.35)
+                    bottomMargin: 0
                     textStyle {
-                        fontSize: backend.fontSizeLevel == 0 ? FontSize.Small : (backend.fontSizeLevel == 2 ? FontSize.Large : (backend.fontSizeLevel == 3 ? FontSize.XLarge : (backend.fontSizeLevel == 4 ? FontSize.XXLarge : FontSize.Medium)))
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.75
                         color: Color.create(backend.secondaryText)
                     }
                 }
             }
 
-            Container {
-                horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.4)
-                rightPadding: ui.du(2.4)
-                Container {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.px(1)
-                    background: Color.create(backend.dividerColor)
-                }
-            }
+            SettingsSectionDivider {}
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
@@ -143,10 +97,12 @@ Page {
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
                     Label {
                         text: backend.i18n.lightMode
+                        multiline: true
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.Medium
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent
                             fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
@@ -157,7 +113,8 @@ Page {
                         topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -174,16 +131,33 @@ Page {
                 }
             }
 
-            Container {
-                horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.4)
-                rightPadding: ui.du(2.4)
-                Container {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.px(1)
-                    background: Color.create(backend.dividerColor)
-                }
+            SettingsSectionDivider {}
+
+            SettingsFontPicker {
+                title: backend.i18n.menuFontSize
+                description: backend.i18n.menuFontSizeDesc
+                sampleText: backend.i18n.menuFontPreview
+                selectedLevel: backend.menuFontSizeLevel
+                samplePercent: backend.menuFontPercent
+                ready: generalPage.ready
+                onLevelSelected: { backend.setMenuFontSizeLevel(level); }
             }
+
+            SettingsSectionDivider {}
+
+            SettingsFontPicker {
+                title: backend.i18n.fontSize
+                description: backend.i18n.messageFontSizeDesc
+                sampleText: backend.i18n.fontPreview
+                sampleStyle: generalPage.sheet ? generalPage.sheet.emojiStyle : SystemDefaults.TextStyles.BodyText
+                selectedLevel: backend.fontSizeLevel
+                samplePercent: backend.messageFontPercent
+                bubbleSample: true
+                ready: generalPage.ready
+                onLevelSelected: { backend.setFontSizeLevel(level); }
+            }
+
+            SettingsSectionDivider {}
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
@@ -213,10 +187,12 @@ Page {
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
                     Label {
                         text: backend.i18n.compactMode
+                        multiline: true
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.Medium
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent
                             fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
@@ -227,7 +203,8 @@ Page {
                         topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -244,16 +221,88 @@ Page {
                 }
             }
 
+            SettingsSectionDivider {}
+
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
                 leftPadding: ui.du(2.4)
                 rightPadding: ui.du(2.4)
+                topPadding: ui.du(1.4)
+                bottomPadding: ui.du(1.4)
+                layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+
+                ImageView {
+                    imageSource: "asset:///icons/ic_call_chat.png"
+                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
+                    loadEffect: ImageViewLoadEffect.None
+                    scalingMethod: ScalingMethod.AspectFit
+                    preferredWidth: ui.du(5.2)
+                    preferredHeight: ui.du(5.2)
+                    rightMargin: ui.du(1.8)
+                    verticalAlignment: VerticalAlignment.Center
+                }
+
                 Container {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.px(1)
-                    background: Color.create(backend.dividerColor)
+                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    verticalAlignment: VerticalAlignment.Center
+                    rightPadding: ui.du(1.2)
+                    layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    Label {
+                        text: backend.i18n.bbmStyle
+                        multiline: true
+                        topMargin: 0
+                        bottomMargin: 0
+                        textStyle {
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent
+                            fontWeight: FontWeight.Normal
+                            color: Color.create(backend.primaryText)
+                        }
+                    }
+                    Label {
+                        text: backend.i18n.bbmStyleDesc
+                        multiline: true
+                        topMargin: ui.du(0.15)
+                        bottomMargin: 0
+                        textStyle {
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
+                            color: Color.create(backend.secondaryText)
+                        }
+                    }
+                }
+
+                ActivityIndicator {
+                    visible: backend.bbmSwitching
+                    running: backend.bbmSwitching
+                    preferredWidth: ui.du(5.2)
+                    preferredHeight: ui.du(5.2)
+                    rightMargin: ui.du(1.0)
+                    verticalAlignment: VerticalAlignment.Center
+                }
+
+                ToggleButton {
+                    id: bbmModeToggle
+                    property bool bbmSync: backend.bbmStyle
+                    verticalAlignment: VerticalAlignment.Center
+                    enabled: !backend.bbmSwitching
+                    checked: backend.bbmStyle
+                    onBbmSyncChanged: {
+                        if (bbmModeToggle.checked != bbmSync) {
+                            bbmModeToggle.checked = bbmSync;
+                        }
+                    }
+                    onCheckedChanged: {
+                        if (generalPage.ready && !backend.bbmSwitching && checked != backend.bbmStyle) {
+                            var target = checked;
+                            bbmModeToggle.checked = backend.bbmStyle;
+                            backend.requestBbmStyleSwitch(target);
+                        }
+                    }
                 }
             }
+
+            SettingsSectionDivider {}
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
@@ -283,10 +332,12 @@ Page {
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
                     Label {
                         text: backend.i18n.showNicknames
+                        multiline: true
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.Medium
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent
                             fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
@@ -297,7 +348,8 @@ Page {
                         topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -314,16 +366,7 @@ Page {
                 }
             }
 
-            Container {
-                horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.4)
-                rightPadding: ui.du(2.4)
-                Container {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.px(1)
-                    background: Color.create(backend.dividerColor)
-                }
-            }
+            SettingsSectionDivider {}
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
@@ -353,10 +396,12 @@ Page {
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
                     Label {
                         text: backend.i18n.compressPhotos
+                        multiline: true
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.Medium
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent
                             fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
@@ -367,7 +412,8 @@ Page {
                         topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -384,16 +430,7 @@ Page {
                 }
             }
 
-            Container {
-                horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.4)
-                rightPadding: ui.du(2.4)
-                Container {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.px(1)
-                    background: Color.create(backend.dividerColor)
-                }
-            }
+            SettingsSectionDivider {}
 
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
@@ -423,10 +460,12 @@ Page {
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
                     Label {
                         text: backend.i18n.vibrateOnRing
+                        multiline: true
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.Medium
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent
                             fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
@@ -437,7 +476,8 @@ Page {
                         topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -449,70 +489,6 @@ Page {
                     onCheckedChanged: {
                         if (generalPage.ready && checked != backend.vibrateOnRing) {
                             backend.setVibrateOnRing(checked);
-                        }
-                    }
-                }
-            }
-
-            Container {
-                horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.4)
-                rightPadding: ui.du(2.4)
-                Container {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    preferredHeight: ui.px(1)
-                    background: Color.create(backend.dividerColor)
-                }
-            }
-
-            Container {
-                horizontalAlignment: HorizontalAlignment.Fill
-                leftPadding: ui.du(2.4)
-                rightPadding: ui.du(2.4)
-                topPadding: ui.du(1.6)
-                bottomPadding: ui.du(1.4)
-                layout: StackLayout {
-                    orientation: LayoutOrientation.TopToBottom
-                }
-                Label {
-                    text: backend.i18n.giphyApiKey
-                    topMargin: 0
-                    bottomMargin: 0
-                    textStyle {
-                        fontSize: FontSize.Medium
-                        fontWeight: FontWeight.Normal
-                        color: Color.create(backend.primaryText)
-                    }
-                }
-                Label {
-                    text: backend.i18n.giphyApiKeyDesc
-                    multiline: true
-                    topMargin: ui.du(0.15)
-                    bottomMargin: ui.du(0.9)
-                    textStyle {
-                        fontSize: FontSize.XSmall
-                        color: Color.create(backend.secondaryText)
-                    }
-                }
-                Container {
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    layout: StackLayout {
-                        orientation: LayoutOrientation.LeftToRight
-                    }
-                    TextField {
-                        id: giphyKeyField
-                        text: backend.giphyApiKey
-                        hintText: "GIPHY API key"
-                        inputMode: TextFieldInputMode.Password
-                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
-                    }
-                    Button {
-                        leftMargin: ui.du(0.8)
-                        text: backend.i18n.save
-                        appearance: ControlAppearance.Primary
-                        focusPolicy: FocusPolicy.None
-                        onClicked: {
-                            backend.setGiphyApiKey(giphyKeyField.text);
                         }
                     }
                 }

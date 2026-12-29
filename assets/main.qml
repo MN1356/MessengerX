@@ -161,6 +161,7 @@ TabbedPane {
 
         function openSettings() {
             var sheet = settingsSheetDef.createObject();
+            sheet.mainNavigation = nav;
             sheet.openLoginRequested.connect(rootPage.openNativeLoginShortcut);
             sheet.openPinRequested.connect(rootPage.openPin);
             sheet.openLogsRequested.connect(rootPage.openLogs);
@@ -203,12 +204,6 @@ TabbedPane {
 
         function openInfo() {
             var sheet = aboutSheetDef.createObject();
-            sheet.open();
-        }
-
-        function openCalls() {
-            backend.fetchCallHistory();
-            var sheet = callsSheetDef.createObject();
             sheet.open();
         }
 
@@ -308,6 +303,7 @@ TabbedPane {
         }
 
         function openMetaAI() {
+            mainTabs.activeTab = chatsTab;
             if (rootPage.searchOpen) {
                 rootPage.toggleSearch();
             }
@@ -345,6 +341,7 @@ TabbedPane {
             if (!tid || tid.length == 0) {
                 return;
             }
+            mainTabs.activeTab = chatsTab;
             if (tid == "156025504001094") {
                 rootPage.openMetaAI();
                 return;
@@ -1215,6 +1212,15 @@ TabbedPane {
                 ListView {
                     id: threadList
                     property variant emojiStyle: nav.emojiStyle
+
+                    function previewFontWeight(text, emphasized) {
+                        if (!emphasized)
+                            return FontWeight.Normal;
+                        // MessengerEmoji ships only a regular face. Bold can drop
+                        // color glyphs in unread previews, including reactions.
+                        var hasEmoji = /[\uD83C-\uD83E][\uDC00-\uDFFF]|[\u203C\u2049\u20E3\u2122\u2139\u2194-\u2199\u21A9\u21AA\u2300-\u27BF\u2B00-\u2BFF\u3030\u303D\u3297\u3299\uFE0F]/;
+                        return hasEmoji.test(text || "") ? FontWeight.Normal : FontWeight.Bold;
+                    }
                     property bool bulkSelectMode: rootPage.bulkSelectMode
                     scrollRole: ScrollRole.Main
                     horizontalAlignment: HorizontalAlignment.Fill
@@ -1269,7 +1275,6 @@ TabbedPane {
                             Container {
                                 id: threadRow
                                 horizontalAlignment: HorizontalAlignment.Fill
-                                preferredHeight: backend.compactMode ? ui.du(9.4) : ui.du(15.6)
                                 minHeight: backend.compactMode ? ui.du(9.4) : ui.du(15.6)
                                 background: (threadRow.ListItem.view && threadRow.ListItem.view.bulkSelectMode && threadRow.ListItem.selected) ? Color.create(backend.lightMode ? "#DBEAFE" : "#172554") : Color.Transparent
                                 layout: DockLayout {
@@ -1459,8 +1464,9 @@ TabbedPane {
                                                     spaceQuota: 1
                                                 }
                                                 textStyle {
-                                                    base: threadRow.ListItem.view.emojiStyle
-                                                    fontSize: backend.compactMode ? FontSize.Small : FontSize.Default
+                                                    base: threadRow.ListItem.view ? threadRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                    fontSize: FontSize.PercentageValue
+                                                    fontSizeValue: backend.menuFontPercent * (backend.compactMode ? 0.85 : 1)
                                                     fontWeight: ListItemData.unread_count > 0 ? FontWeight.Bold : FontWeight.Normal
                                                     color: Color.create(backend.primaryText)
                                                 }
@@ -1575,6 +1581,7 @@ TabbedPane {
 
                                             Label {
                                                 text: ListItemData.snippet
+                                                textFormat: TextFormat.Plain
                                                 multiline: false
                                                 topMargin: 0
                                                 bottomMargin: 0
@@ -1583,9 +1590,10 @@ TabbedPane {
                                                     spaceQuota: 1
                                                 }
                                                 textStyle {
-                                                    base: threadRow.ListItem.view.emojiStyle
-                                                    fontSize: backend.compactMode ? FontSize.XSmall : FontSize.Small
-                                                    fontWeight: (ListItemData.unread_count > 0 || !!ListItemData.has_draft) ? FontWeight.Bold : FontWeight.Normal
+                                                    base: threadRow.ListItem.view ? threadRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                    fontSize: FontSize.PercentageValue
+                                                    fontSizeValue: backend.menuFontPercent * (backend.compactMode ? 0.75 : 0.85)
+                                                    fontWeight: threadRow.ListItem.view.previewFontWeight(ListItemData.snippet, ListItemData.unread_count > 0 || !!ListItemData.has_draft)
                                                     color: ListItemData.has_draft ? Color.create("#EF4444") : (ListItemData.unread_count > 0 ? Color.create(backend.primaryText) : Color.create(backend.secondaryText))
                                                 }
                                             }
@@ -1947,15 +1955,15 @@ TabbedPane {
                                         layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
                                         Container {
                                             horizontalAlignment: HorizontalAlignment.Fill
-                                            leftPadding: ui.du(1.8 * activeRow.ListItem.view.scaleZ)
-                                            rightPadding: ui.du(1.8 * activeRow.ListItem.view.scaleZ)
-                                            topPadding: ui.du(1.0 * activeRow.ListItem.view.scaleZ)
-                                            bottomPadding: ui.du(1.0 * activeRow.ListItem.view.scaleZ)
+                                            leftPadding: ui.du(1.8 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
+                                            rightPadding: ui.du(1.8 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
+                                            topPadding: ui.du(1.0 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
+                                            bottomPadding: ui.du(1.0 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
                                             layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
                                             Container {
-                                                preferredWidth: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
-                                                preferredHeight: ui.du(6.0 * activeRow.ListItem.view.scaleZ)
-                                                rightMargin: ui.du(1.4 * activeRow.ListItem.view.scaleZ)
+                                                preferredWidth: ui.du(6.0 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
+                                                preferredHeight: ui.du(6.0 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
+                                                rightMargin: ui.du(1.4 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
                                                 leftPadding: backend.bbmStyle ? ui.px(2) : 0
                                                 rightPadding: backend.bbmStyle ? ui.px(2) : 0
                                                 topPadding: backend.bbmStyle ? ui.px(2) : 0
@@ -2005,8 +2013,8 @@ TabbedPane {
                                                     imageSource: "asset:///icons/circle.png"
                                                     filterColor: Color.create("#22C55E")
                                                     loadEffect: ImageViewLoadEffect.None
-                                                    preferredWidth: ui.du(1.8 * activeRow.ListItem.view.scaleZ)
-                                                    preferredHeight: ui.du(1.8 * activeRow.ListItem.view.scaleZ)
+                                                    preferredWidth: ui.du(1.8 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
+                                                    preferredHeight: ui.du(1.8 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
                                                     horizontalAlignment: HorizontalAlignment.Right
                                                     verticalAlignment: VerticalAlignment.Bottom
                                                 }
@@ -2038,7 +2046,7 @@ TabbedPane {
                                         }
                                         Container {
                                             horizontalAlignment: HorizontalAlignment.Fill
-                                            leftPadding: ui.du(9.2 * activeRow.ListItem.view.scaleZ)
+                                            leftPadding: ui.du(9.2 * (activeRow.ListItem.view ? activeRow.ListItem.view.scaleZ : 1.0))
                                             Container {
                                                 horizontalAlignment: HorizontalAlignment.Fill
                                                 preferredHeight: ui.px(1)
@@ -2113,15 +2121,15 @@ TabbedPane {
                                             layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
                                             Container {
                                                 horizontalAlignment: HorizontalAlignment.Fill
-                                                leftPadding: ui.du(1.8 * friendRow.ListItem.view.scaleZ)
-                                                rightPadding: ui.du(1.8 * friendRow.ListItem.view.scaleZ)
-                                                topPadding: ui.du(1.0 * friendRow.ListItem.view.scaleZ)
-                                                bottomPadding: ui.du(1.0 * friendRow.ListItem.view.scaleZ)
+                                                leftPadding: ui.du(1.8 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
+                                                rightPadding: ui.du(1.8 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
+                                                topPadding: ui.du(1.0 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
+                                                bottomPadding: ui.du(1.0 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
                                                 layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
                                                 Container {
-                                                    preferredWidth: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
-                                                    preferredHeight: ui.du(6.0 * friendRow.ListItem.view.scaleZ)
-                                                    rightMargin: ui.du(1.4 * friendRow.ListItem.view.scaleZ)
+                                                    preferredWidth: ui.du(6.0 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
+                                                    preferredHeight: ui.du(6.0 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
+                                                    rightMargin: ui.du(1.4 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
                                                     leftPadding: backend.bbmStyle ? ui.px(2) : 0
                                                     rightPadding: backend.bbmStyle ? ui.px(2) : 0
                                                     topPadding: backend.bbmStyle ? ui.px(2) : 0
@@ -2171,8 +2179,8 @@ TabbedPane {
                                                         imageSource: "asset:///icons/circle.png"
                                                         filterColor: Color.create("#22C55E")
                                                         loadEffect: ImageViewLoadEffect.None
-                                                        preferredWidth: ui.du(1.8 * friendRow.ListItem.view.scaleZ)
-                                                        preferredHeight: ui.du(1.8 * friendRow.ListItem.view.scaleZ)
+                                                        preferredWidth: ui.du(1.8 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
+                                                        preferredHeight: ui.du(1.8 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
                                                         horizontalAlignment: HorizontalAlignment.Right
                                                         verticalAlignment: VerticalAlignment.Bottom
                                                     }
@@ -2205,7 +2213,7 @@ TabbedPane {
                                             }
                                             Container {
                                                 horizontalAlignment: HorizontalAlignment.Fill
-                                                leftPadding: ui.du(9.2 * friendRow.ListItem.view.scaleZ)
+                                                leftPadding: ui.du(9.2 * (friendRow.ListItem.view ? friendRow.ListItem.view.scaleZ : 1.0))
                                                 Container {
                                                     horizontalAlignment: HorizontalAlignment.Fill
                                                     preferredHeight: ui.px(1)
@@ -2320,8 +2328,10 @@ TabbedPane {
                                 layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
                                 Label {
                                     text: ListItemData.name || ""
+                                    multiline: true
                                     textStyle {
-                                        fontSize: FontSize.Medium
+                                        fontSize: FontSize.PercentageValue
+                                        fontSizeValue: backend.menuFontPercent
                                         fontWeight: ListItemData.unread ? FontWeight.Bold : FontWeight.Normal
                                         color: Color.create(backend.primaryText)
                                     }
@@ -2331,7 +2341,8 @@ TabbedPane {
                                     text: ListItemData.snippet || ""
                                     multiline: false
                                     textStyle {
-                                        fontSize: FontSize.XSmall
+                                        fontSize: FontSize.PercentageValue
+                                        fontSizeValue: backend.menuFontPercent * 0.85
                                         color: Color.create(backend.secondaryText)
                                     }
                                 }
@@ -2513,10 +2524,6 @@ TabbedPane {
         ComponentDefinition {
             id: callSheetDef
             source: "CallSheet.qml"
-        },
-        ComponentDefinition {
-            id: callsSheetDef
-            source: "CallsSheet.qml"
         },
         ComponentDefinition {
             id: loginSheetDef

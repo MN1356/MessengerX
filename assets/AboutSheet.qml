@@ -3,37 +3,20 @@ import bb.cascades 1.4
 Sheet {
     id: aboutSheet
 
-    property real z: (backend.deviceModel.indexOf("Passport") >= 0 ? 1.18 : 1.0)
-    property string fgPrimary: backend.lightMode ? "#111111" : "#F0F0F0"
-    property string fgSecondary: backend.lightMode ? "#5E5E5E" : "#969696"
-    property string fgTertiary: backend.lightMode ? "#828282" : "#7D7D7D"
-    property string hairlineColor: backend.lightMode ? "#E6E6E6" : "#242424"
-    property string accentInfo: backend.lightMode ? "#087099" : "#00A8DF"
+    property bool creditsExpanded: false
+    property bool librariesExpanded: false
+    property string pageBackground: backend.lightMode ? "#FFFFFF" : "#000000"
+    property string actionColor: backend.lightMode ? "#214EAC" : "#9EC0FF"
+    property variant metaCredit: creditParts(backend.i18n.aboutCreditMeta)
+    property variant qnxCredit: creditParts(backend.i18n.aboutCreditGoQnx)
+    property variant communityCredit: creditParts(backend.i18n.aboutCreditCommunity)
 
-    function creditTitle(s) {
-        if (!s) {
-            return "";
-        }
-        var clean = s.replace(/^[\u2022\-\s]+/, "");
-        var idx = clean.indexOf(":");
-        var idxFull = clean.indexOf("\uFF1A");
-        if (idxFull >= 0 && (idx < 0 || idxFull < idx)) {
-            idx = idxFull;
-        }
-        return idx > 0 ? clean.substring(0, idx).replace(/\s+$/, "") : clean;
-    }
-
-    function creditBody(s) {
-        if (!s) {
-            return "";
-        }
-        var clean = s.replace(/^[\u2022\-\s]+/, "");
-        var idx = clean.indexOf(":");
-        var idxFull = clean.indexOf("\uFF1A");
-        if (idxFull >= 0 && (idx < 0 || idxFull < idx)) {
-            idx = idxFull;
-        }
-        return idx > 0 ? clean.substring(idx + 1).replace(/^\s+/, "") : "";
+    function creditParts(text) {
+        var clean = (text || "").replace(/^[\u2022\-\s]+/, "");
+        var separator = clean.search(/[:\uFF1A]/);
+        if (separator < 0)
+            return [clean, ""];
+        return [clean.substring(0, separator).trim(), clean.substring(separator + 1).trim()];
     }
 
     onClosed: {
@@ -42,702 +25,279 @@ Sheet {
 
     Page {
         titleBar: TitleBar {
-            title: backend.i18n.aboutTitle
+            title: backend.i18n.about
+            appearance: TitleBarAppearance.Plain
+            scrollBehavior: TitleBarScrollBehavior.Sticky
             dismissAction: ActionItem {
                 title: backend.i18n.close
-                onTriggered: {
-                    aboutSheet.close();
-                }
+                onTriggered: aboutSheet.close()
             }
         }
 
         Container {
             horizontalAlignment: HorizontalAlignment.Fill
             verticalAlignment: VerticalAlignment.Fill
-            background: Color.create(backend.pageBg)
+            background: Color.create(aboutSheet.pageBackground)
+            layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
 
             ScrollView {
                 scrollRole: ScrollRole.Main
                 scrollViewProperties.scrollMode: ScrollMode.Vertical
                 horizontalAlignment: HorizontalAlignment.Fill
                 verticalAlignment: VerticalAlignment.Fill
+                layoutProperties: StackLayoutProperties { spaceQuota: 1 }
 
                 Container {
                     horizontalAlignment: HorizontalAlignment.Fill
-                    bottomPadding: ui.du(3.5 * aboutSheet.z)
+                    topPadding: ui.du(2.2)
+                    bottomPadding: ui.du(3.0)
 
-                    // ── Editorial App Masthead ───────────────────────────
                     Container {
                         horizontalAlignment: HorizontalAlignment.Fill
-                        leftPadding: ui.du(2.5 * aboutSheet.z)
-                        rightPadding: ui.du(2.5 * aboutSheet.z)
-                        topPadding: ui.du(2.6 * aboutSheet.z)
-                        bottomPadding: ui.du(1.6 * aboutSheet.z)
-                        layout: StackLayout {
-                            orientation: LayoutOrientation.LeftToRight
-                        }
-
-                        ImageView {
-                            imageSource: "asset:///icons/logo.png"
-                            preferredWidth: ui.du(10.0 * aboutSheet.z)
-                            preferredHeight: ui.du(10.0 * aboutSheet.z)
-                            scalingMethod: ScalingMethod.AspectFit
-                            loadEffect: ImageViewLoadEffect.None
-                            verticalAlignment: VerticalAlignment.Center
-                        }
+                        leftMargin: ui.du(2.4)
+                        rightMargin: ui.du(2.4)
 
                         Container {
-                            layoutProperties: StackLayoutProperties {
-                                spaceQuota: 1
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            topPadding: ui.du(2.3)
+                            bottomPadding: ui.du(2.3)
+                            leftPadding: ui.du(1.6)
+                            rightPadding: ui.du(1.6)
+
+                            ImageView {
+                                imageSource: "asset:///icons/logo.png"
+                                preferredWidth: ui.du(10.25)
+                                preferredHeight: ui.du(10.25)
+                                scalingMethod: ScalingMethod.AspectFit
+                                loadEffect: ImageViewLoadEffect.None
+                                horizontalAlignment: HorizontalAlignment.Center
                             }
-                            leftPadding: ui.du(2.0 * aboutSheet.z)
-                            verticalAlignment: VerticalAlignment.Center
 
                             Label {
                                 text: "MessengerX"
-                                topMargin: 0
+                                topMargin: ui.du(0.6)
                                 bottomMargin: 0
+                                horizontalAlignment: HorizontalAlignment.Fill
                                 textStyle {
-                                    base: SystemDefaults.TextStyles.BigText
+                                    textAlign: TextAlign.Center
+                                    fontSize: FontSize.XXLarge
                                     fontWeight: FontWeight.Bold
-                                    color: Color.create(aboutSheet.fgPrimary)
+                                    color: Color.create(backend.primaryText)
                                 }
                             }
 
                             Label {
-                                text: "v" + backend.appVersion + "  \u00B7  " + backend.deviceModel
-                                multiline: true
+                                visible: backend.appVersion.length > 0
+                                text: backend.i18n.aboutVersionPrefix + backend.appVersion
                                 topMargin: ui.du(0.2)
                                 bottomMargin: 0
+                                horizontalAlignment: HorizontalAlignment.Fill
                                 textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
+                                    textAlign: TextAlign.Center
+                                    fontSize: FontSize.Small
+                                    fontWeight: FontWeight.Bold
+                                    color: Color.create(aboutSheet.actionColor)
                                 }
                             }
 
                             Label {
-                                text: "GNU AGPLv3"
-                                topMargin: ui.du(0.15)
+                                text: backend.deviceModel.length > 0 ? backend.deviceModel : "BlackBerry 10"
+                                topMargin: ui.du(0.25)
                                 bottomMargin: 0
+                                multiline: true
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                textFormat: TextFormat.Plain
                                 textStyle {
-                                    base: SystemDefaults.TextStyles.SmallText
-                                    color: Color.create(aboutSheet.accentInfo)
+                                    textAlign: TextAlign.Center
+                                    fontSize: FontSize.XSmall
+                                    color: Color.create(backend.secondaryText)
                                 }
                             }
                         }
+                    }
+
+                    Label {
+                        text: backend.i18n.aboutDesc
+                        textFormat: TextFormat.Plain
+                        multiline: true
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        leftMargin: ui.du(2.7)
+                        rightMargin: ui.du(2.7)
+                        topMargin: ui.du(1.7)
+                        bottomMargin: ui.du(1.6)
+                        textStyle {
+                            fontSize: FontSize.Small
+                            color: Color.create(backend.primaryText)
+                        }
+                    }
+
+                    SettingsRow {
+                        iconSource: "asset:///icons/ic_refresh.png"
+                        title: backend.i18n.checkUpdates
+                        rowEnabled: !backend.updateChecking
+                        compact: true
+                        onClicked: backend.checkForUpdates(true)
                     }
 
                     Container {
+                        visible: backend.updateChecking || backend.updateStatusText.length > 0
                         horizontalAlignment: HorizontalAlignment.Fill
-                        leftPadding: ui.du(2.5 * aboutSheet.z)
-                        rightPadding: ui.du(2.5 * aboutSheet.z)
-                        bottomPadding: ui.du(2.2 * aboutSheet.z)
-
-                        Label {
-                            text: backend.i18n.aboutDesc
-                            multiline: true
-                            topMargin: 0
-                            bottomMargin: 0
+                        leftPadding: ui.du(2.4)
+                        rightPadding: ui.du(2.4)
+                        bottomPadding: ui.du(0.8)
+                        Container {
                             horizontalAlignment: HorizontalAlignment.Fill
-                            textStyle {
-                                base: SystemDefaults.TextStyles.BodyText
-                                color: Color.create(aboutSheet.fgSecondary)
+                            leftPadding: ui.du(0.35)
+                            rightPadding: ui.du(0.35)
+                            topPadding: ui.du(0.45)
+                            bottomPadding: ui.du(0.45)
+                            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+
+                            ActivityIndicator {
+                                visible: backend.updateChecking
+                                running: visible
+                                preferredWidth: ui.du(2.5)
+                                preferredHeight: ui.du(2.5)
+                                rightMargin: ui.du(0.7)
+                                verticalAlignment: VerticalAlignment.Center
                             }
-                        }
 
-                        Label {
-                            visible: backend.updateStatusText.length > 0
-                            text: backend.updateStatusText
-                            multiline: true
-                            topMargin: ui.du(0.9 * aboutSheet.z)
-                            bottomMargin: 0
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            textStyle {
-                                base: SystemDefaults.TextStyles.SmallText
-                                color: Color.create(aboutSheet.accentInfo)
+                            Label {
+                                visible: backend.updateStatusText.length > 0
+                                text: backend.updateStatusText
+                                textFormat: TextFormat.Plain
+                                multiline: true
+                                topMargin: 0
+                                bottomMargin: 0
+                                verticalAlignment: VerticalAlignment.Center
+                                layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                textStyle {
+                                    fontSize: FontSize.XSmall
+                                    color: Color.create(aboutSheet.actionColor)
+                                }
                             }
                         }
                     }
 
-                    // ── Section 1: Credits & Contributors ────────────────
-                    Header {
+                    SettingsRow {
+                        visible: backend.updateAvailable && backend.updateReleaseUrl.length > 0
+                        iconSource: "asset:///icons/ic_info.png"
+                        title: backend.i18n.updateOpenRelease
+                        showChevron: true
+                        compact: true
+                        onClicked: backend.openUrl(backend.updateReleaseUrl)
+                    }
+
+                    SettingsRow {
+                        iconSource: "asset:///icons/ic_info.png"
+                        title: backend.i18n.aboutWebsite
+                        showChevron: true
+                        compact: true
+                        onClicked: backend.openUrl("https://mn1356.github.io/MessengerX/")
+                    }
+
+                    SettingsRow {
+                        iconSource: "asset:///icons/ic_link.png"
+                        title: backend.i18n.aboutSourceCode
+                        description: "GitHub"
+                        showChevron: true
+                        compact: true
+                        onClicked: backend.openUrl("https://github.com/MN1356/MessengerX")
+                    }
+
+                    SettingsRow {
+                        iconSource: "asset:///icons/ic_info.png"
                         title: backend.i18n.aboutCreditsTitle
+                        badgeText: aboutSheet.creditsExpanded ? "\u2212" : "+"
+                        showDivider: !aboutSheet.creditsExpanded
+                        compact: true
+                        onClicked: aboutSheet.creditsExpanded = !aboutSheet.creditsExpanded
                     }
 
                     Container {
+                        visible: aboutSheet.creditsExpanded
                         horizontalAlignment: HorizontalAlignment.Fill
-                        leftPadding: ui.du(2.5 * aboutSheet.z)
-                        rightPadding: ui.du(2.5 * aboutSheet.z)
-                        bottomPadding: ui.du(1.0 * aboutSheet.z)
-
-                        // Credit 1: Meta / mautrix / whatsmeow
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.5 * aboutSheet.z)
-                            bottomPadding: ui.du(1.5 * aboutSheet.z)
-
-                            Label {
-                                text: aboutSheet.creditTitle(backend.i18n.aboutCreditMeta)
-                                multiline: true
-                                topMargin: 0
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.BodyText
-                                    fontWeight: FontWeight.Bold
-                                    color: Color.create(aboutSheet.fgPrimary)
-                                }
-                            }
-
-                            Label {
-                                text: aboutSheet.creditBody(backend.i18n.aboutCreditMeta)
-                                multiline: true
-                                topMargin: ui.du(0.3)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
+                        AboutDetailRow {
+                            title: aboutSheet.metaCredit[0]
+                            detail: aboutSheet.metaCredit[1]
                         }
-
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
+                        AboutDetailRow {
+                            title: aboutSheet.qnxCredit[0]
+                            detail: aboutSheet.qnxCredit[1]
                         }
-
-                        // Credit 2: XIAZY (go-qnx)
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.5 * aboutSheet.z)
-                            bottomPadding: ui.du(1.5 * aboutSheet.z)
-
-                            Label {
-                                text: aboutSheet.creditTitle(backend.i18n.aboutCreditGoQnx)
-                                multiline: true
-                                topMargin: 0
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.BodyText
-                                    fontWeight: FontWeight.Bold
-                                    color: Color.create(aboutSheet.fgPrimary)
-                                }
-                            }
-
-                            Label {
-                                text: aboutSheet.creditBody(backend.i18n.aboutCreditGoQnx)
-                                multiline: true
-                                topMargin: ui.du(0.3)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
-                        }
-
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
-                        }
-
-                        // Credit 3: BB10 Community
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.5 * aboutSheet.z)
-                            bottomPadding: ui.du(1.5 * aboutSheet.z)
-
-                            Label {
-                                text: aboutSheet.creditTitle(backend.i18n.aboutCreditCommunity)
-                                multiline: true
-                                topMargin: 0
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.BodyText
-                                    fontWeight: FontWeight.Bold
-                                    color: Color.create(aboutSheet.fgPrimary)
-                                }
-                            }
-
-                            Label {
-                                text: aboutSheet.creditBody(backend.i18n.aboutCreditCommunity)
-                                multiline: true
-                                topMargin: ui.du(0.3)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
+                        AboutDetailRow {
+                            title: aboutSheet.communityCredit[0]
+                            detail: aboutSheet.communityCredit[1]
                         }
                     }
 
-                    // ── Section 2: Open-Source Libraries ─────────────────
-                    Header {
+                    SettingsRow {
+                        iconSource: "asset:///icons/ic_copy.png"
                         title: backend.i18n.aboutLibrariesTitle
+                        description: "GNU AGPLv3"
+                        badgeText: aboutSheet.librariesExpanded ? "\u2212" : "+"
+                        showDivider: !aboutSheet.librariesExpanded
+                        compact: true
+                        onClicked: aboutSheet.librariesExpanded = !aboutSheet.librariesExpanded
                     }
 
                     Container {
+                        visible: aboutSheet.librariesExpanded
                         horizontalAlignment: HorizontalAlignment.Fill
-                        leftPadding: ui.du(2.5 * aboutSheet.z)
-                        rightPadding: ui.du(2.5 * aboutSheet.z)
 
-                        // 1. mautrix-meta
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.4 * aboutSheet.z)
-                            bottomPadding: ui.du(1.4 * aboutSheet.z)
-
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.LeftToRight
-                                }
-
-                                Label {
-                                    text: "mautrix-meta"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layoutProperties: StackLayoutProperties {
-                                        spaceQuota: 1
-                                    }
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.BodyText
-                                        color: Color.create(aboutSheet.fgPrimary)
-                                    }
-                                }
-
-                                Label {
-                                    text: "AGPLv3"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.SmallText
-                                        color: Color.create(aboutSheet.fgTertiary)
-                                    }
-                                }
-                            }
-
-                            Label {
-                                text: "tulir  \u00B7  Meta Messenger protocol & E2EE Armadillo"
-                                multiline: true
-                                topMargin: ui.du(0.2)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
+                        AboutDetailRow {
+                            title: "mautrix-meta"
+                            detail: "tulir · " + backend.i18n.aboutLibraryMeta
+                            license: "AGPLv3"
                         }
-
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
+                        AboutDetailRow {
+                            title: "whatsmeow"
+                            detail: "tulir · " + backend.i18n.aboutLibraryWhatsmeow
+                            license: "MPL-2.0"
                         }
-
-                        // 2. whatsmeow
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.4 * aboutSheet.z)
-                            bottomPadding: ui.du(1.4 * aboutSheet.z)
-
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.LeftToRight
-                                }
-
-                                Label {
-                                    text: "whatsmeow"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layoutProperties: StackLayoutProperties {
-                                        spaceQuota: 1
-                                    }
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.BodyText
-                                        color: Color.create(aboutSheet.fgPrimary)
-                                    }
-                                }
-
-                                Label {
-                                    text: "MPL-2.0"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.SmallText
-                                        color: Color.create(aboutSheet.fgTertiary)
-                                    }
-                                }
-                            }
-
-                            Label {
-                                text: "tulir  \u00B7  Signal Protocol (libsignal) cryptographic store"
-                                multiline: true
-                                topMargin: ui.du(0.2)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
+                        AboutDetailRow {
+                            title: "Pion WebRTC"
+                            detail: backend.i18n.aboutLibraryWebRTC
+                            license: "MIT"
                         }
-
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
+                        AboutDetailRow {
+                            title: "libopus & SpeexDSP"
+                            detail: backend.i18n.aboutLibraryAudio
+                            license: "BSD-3-Clause"
                         }
-
-                        // 3. Pion WebRTC
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.4 * aboutSheet.z)
-                            bottomPadding: ui.du(1.4 * aboutSheet.z)
-
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.LeftToRight
-                                }
-
-                                Label {
-                                    text: "Pion WebRTC"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layoutProperties: StackLayoutProperties {
-                                        spaceQuota: 1
-                                    }
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.BodyText
-                                        color: Color.create(aboutSheet.fgPrimary)
-                                    }
-                                }
-
-                                Label {
-                                    text: "MIT"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.SmallText
-                                        color: Color.create(aboutSheet.fgTertiary)
-                                    }
-                                }
-                            }
-
-                            Label {
-                                text: "Peer-to-peer voice & video call engine"
-                                multiline: true
-                                topMargin: ui.du(0.2)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
+                        AboutDetailRow {
+                            title: "FFmpeg / libq10video"
+                            detail: backend.i18n.aboutLibraryVideo
+                            license: "LGPL-2.1"
                         }
-
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
+                        AboutDetailRow {
+                            title: "XIAZY/go-qnx"
+                            detail: backend.i18n.aboutLibraryGoQnx
+                            license: "BSD-3-Clause"
                         }
-
-                        // 4. libopus & SpeexDSP
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.4 * aboutSheet.z)
-                            bottomPadding: ui.du(1.4 * aboutSheet.z)
-
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.LeftToRight
-                                }
-
-                                Label {
-                                    text: "libopus & SpeexDSP"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layoutProperties: StackLayoutProperties {
-                                        spaceQuota: 1
-                                    }
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.BodyText
-                                        color: Color.create(aboutSheet.fgPrimary)
-                                    }
-                                }
-
-                                Label {
-                                    text: "BSD-3-Clause"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.SmallText
-                                        color: Color.create(aboutSheet.fgTertiary)
-                                    }
-                                }
-                            }
-
-                            Label {
-                                text: "Audio codec & acoustic echo cancellation"
-                                multiline: true
-                                topMargin: ui.du(0.2)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
+                        AboutDetailRow {
+                            title: "BBerryLife/zalo10 & Cascades SDK"
+                            detail: backend.i18n.aboutLibraryCascades
+                            license: "BB10 NDK"
                         }
+                    }
 
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
-                        }
-
-                        // 5. FFmpeg / libq10video
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.4 * aboutSheet.z)
-                            bottomPadding: ui.du(1.4 * aboutSheet.z)
-
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.LeftToRight
-                                }
-
-                                Label {
-                                    text: "FFmpeg / libq10video"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layoutProperties: StackLayoutProperties {
-                                        spaceQuota: 1
-                                    }
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.BodyText
-                                        color: Color.create(aboutSheet.fgPrimary)
-                                    }
-                                }
-
-                                Label {
-                                    text: "LGPL-2.1"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.SmallText
-                                        color: Color.create(aboutSheet.fgTertiary)
-                                    }
-                                }
-                            }
-
-                            Label {
-                                text: "H.264 & VP8 video codecs"
-                                multiline: true
-                                topMargin: ui.du(0.2)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
-                        }
-
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
-                        }
-
-                        // 6. XIAZY/go-qnx
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.4 * aboutSheet.z)
-                            bottomPadding: ui.du(1.4 * aboutSheet.z)
-
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.LeftToRight
-                                }
-
-                                Label {
-                                    text: "XIAZY/go-qnx"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layoutProperties: StackLayoutProperties {
-                                        spaceQuota: 1
-                                    }
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.BodyText
-                                        color: Color.create(aboutSheet.fgPrimary)
-                                    }
-                                }
-
-                                Label {
-                                    text: "BSD-3-Clause"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.SmallText
-                                        color: Color.create(aboutSheet.fgTertiary)
-                                    }
-                                }
-                            }
-
-                            Label {
-                                text: "Go ARMv7 compiler & runtime for QNX 6.6"
-                                multiline: true
-                                topMargin: ui.du(0.2)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
-                        }
-
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
-                        }
-
-                        // 7. BBerryLife/zalo10 & BB10 Cascades SDK
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.4 * aboutSheet.z)
-                            bottomPadding: ui.du(1.8 * aboutSheet.z)
-
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.LeftToRight
-                                }
-
-                                Label {
-                                    text: "BBerryLife/zalo10 & Cascades SDK"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layoutProperties: StackLayoutProperties {
-                                        spaceQuota: 1
-                                    }
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.BodyText
-                                        color: Color.create(aboutSheet.fgPrimary)
-                                    }
-                                }
-
-                                Label {
-                                    text: "BB10 NDK"
-                                    topMargin: 0
-                                    bottomMargin: 0
-                                    verticalAlignment: VerticalAlignment.Center
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.SmallText
-                                        color: Color.create(aboutSheet.fgTertiary)
-                                    }
-                                }
-                            }
-
-                            Label {
-                                text: "UI patterns & native BlackBerry 10 Qt 4.8 framework"
-                                multiline: true
-                                topMargin: ui.du(0.2)
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SubtitleText
-                                    color: Color.create(aboutSheet.fgSecondary)
-                                }
-                            }
-                        }
-
-                        Container {
-                            preferredHeight: ui.px(2)
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            background: Color.create(aboutSheet.hairlineColor)
-                        }
-
-                        // ── Disclaimer Footer ────────────────────────────
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            topPadding: ui.du(1.8 * aboutSheet.z)
-
-                            Label {
-                                text: backend.i18n.aboutDisclaimer
-                                multiline: true
-                                topMargin: 0
-                                bottomMargin: 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SmallText
-                                    color: Color.create(aboutSheet.fgTertiary)
-                                }
-                            }
+                    Label {
+                        text: backend.i18n.aboutDisclaimer
+                        textFormat: TextFormat.Plain
+                        multiline: true
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        topMargin: ui.du(1.7)
+                        bottomMargin: 0
+                        leftMargin: ui.du(2.7)
+                        rightMargin: ui.du(2.7)
+                        textStyle {
+                            fontSize: FontSize.XSmall
+                            color: Color.create(backend.secondaryText)
                         }
                     }
                 }
             }
         }
-
-        actions: [
-            ActionItem {
-                title: "Website"
-                imageSource: "asset:///icons/ic_info.png"
-                ActionBar.placement: ActionBarPlacement.OnBar
-                onTriggered: {
-                    backend.openUrl("https://mn1356.github.io/MessengerX/");
-                }
-            },
-            ActionItem {
-                title: "GitHub"
-                imageSource: "asset:///icons/ic_link.png"
-                ActionBar.placement: ActionBarPlacement.Signature
-                onTriggered: {
-                    backend.openUrl("https://github.com/MN1356/MessengerX");
-                }
-            },
-            ActionItem {
-                title: backend.i18n.checkUpdates
-                imageSource: "asset:///icons/ic_refresh.png"
-                enabled: !backend.updateChecking
-                ActionBar.placement: ActionBarPlacement.OnBar
-                onTriggered: {
-                    if (!backend.updateChecking) {
-                        backend.checkForUpdates(true);
-                    }
-                }
-            }
-        ]
     }
 }

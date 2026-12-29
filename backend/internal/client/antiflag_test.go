@@ -36,7 +36,7 @@ func TestAntiFlagCooldownCircuitBreakerAndBackfillCap(t *testing.T) {
 	mgr.mu.RUnlock()
 
 	// 2. PermanentErrorEvent(ErrCheckpointRequired) trips authBlocked circuit breaker.
-	mgr.handleEvent(context.Background(), &messagix.PermanentErrorEvent{Err: httpclient.ErrCheckpointRequired})
+	mgr.handleEvent(context.Background(), nil, &messagix.PermanentErrorEvent{Err: httpclient.ErrCheckpointRequired})
 	mgr.mu.RLock()
 	blocked := mgr.authBlocked
 	loggedIn := mgr.loggedIn
@@ -100,7 +100,7 @@ func TestNetworkDropErrorAndE2EEKickTracking(t *testing.T) {
 	}
 
 	mgr := newTestManager(t)
-	mgr.handleEvent(context.Background(), &messagix.TransientDisconnectEvent{Err: errors.New("dgw: received drain frame (SLB)")})
+	mgr.handleEvent(context.Background(), nil, &messagix.TransientDisconnectEvent{Err: errors.New("dgw: received drain frame (SLB)")})
 	mgr.mu.RLock()
 	dropAfterDrain := mgr.lastNetDropAt
 	mgr.mu.RUnlock()
@@ -108,7 +108,7 @@ func TestNetworkDropErrorAndE2EEKickTracking(t *testing.T) {
 		t.Fatalf("expected drain frame not to set lastNetDropAt, got %v", dropAfterDrain)
 	}
 
-	mgr.handleEvent(context.Background(), &messagix.TransientDisconnectEvent{Err: errors.New("read: software caused connection abort")})
+	mgr.handleEvent(context.Background(), nil, &messagix.TransientDisconnectEvent{Err: errors.New("read: software caused connection abort")})
 	mgr.mu.RLock()
 	dropAfterAbort := mgr.lastNetDropAt
 	mgr.mu.RUnlock()

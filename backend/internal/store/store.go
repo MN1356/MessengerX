@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,20 +111,28 @@ func writeAtomicJSON(path string, v any, indent bool) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir data dir: %w", err)
 	}
-	var (
-		data []byte
-		err  error
-	)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("open temp file: %w", err)
+	}
+	tmp := f.Name()
+	bw := bufio.NewWriterSize(f, 32*1024)
+	enc := json.NewEncoder(bw)
 	if indent {
-		data, err = json.MarshalIndent(v, "", "  ")
-	} else {
-		data, err = json.Marshal(v)
+		enc.SetIndent("", "  ")
+	}
+	err = enc.Encode(v)
+	if err == nil {
+		err = bw.Flush()
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
-		return fmt.Errorf("encode json: %w", err)
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write temp file: %w", err)
 	}
 	if err := os.Chmod(tmp, 0o600); err != nil {
@@ -133,6 +142,10 @@ func writeAtomicJSON(path string, v any, indent bool) error {
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename file: %w", err)
+	}
+	if d, openErr := os.Open(dir); openErr == nil {
+		_ = d.Sync() // directory fsync is unsupported on some QNX filesystems
+		_ = d.Close()
 	}
 	return nil
 }

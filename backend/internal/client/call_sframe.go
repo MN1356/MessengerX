@@ -20,10 +20,69 @@ const (
 	sframeMaxRatchet   = 32
 )
 
+type ghashFieldElem struct {
+	hi uint64
+	lo uint64
+}
+
+var ghashRed [256]uint64
+
+func init() {
+	for i := 0; i < 256; i++ {
+		var hi uint64
+		lo := uint64(i)
+		for b := 0; b < 8; b++ {
+			lsb := lo & 1
+			lo = (lo >> 1) | (hi << 63)
+			hi >>= 1
+			if lsb != 0 {
+				hi ^= 0xe100000000000000
+			}
+		}
+		ghashRed[i] = hi
+	}
+}
+
+func ghashDouble(e ghashFieldElem) ghashFieldElem {
+	lsb := e.lo & 1
+	e.lo = (e.lo >> 1) | (e.hi << 63)
+	e.hi >>= 1
+	if lsb != 0 {
+		e.hi ^= 0xe100000000000000
+	}
+	return e
+}
+
+func makeGHashTable(h [16]byte) [256]ghashFieldElem {
+	var tbl [256]ghashFieldElem
+	v := ghashFieldElem{
+		hi: binary.BigEndian.Uint64(h[0:8]),
+		lo: binary.BigEndian.Uint64(h[8:16]),
+	}
+	// tbl[0x80] = H, tbl[0x40] = H*x, ..., tbl[0x01] = H*x^7.
+	for bit := uint(7); ; bit-- {
+		tbl[1<<bit] = v
+		if bit == 0 {
+			break
+		}
+		v = ghashDouble(v)
+	}
+	for b := 1; b < 256; b++ {
+		low := b & -b
+		if low != b {
+			prev := tbl[b^low]
+			cur := tbl[low]
+			tbl[b] = ghashFieldElem{hi: prev.hi ^ cur.hi, lo: prev.lo ^ cur.lo}
+		}
+	}
+	return tbl
+}
+
 type sframeKeyEntry struct {
 	blk          cipher.Block
 	salt         [sframeSaltLen]byte
 	nextChainKey [sframeChainKeyLen]byte
+	ghashTbl     [256]ghashFieldElem
 }
 
 // sframeKeyRing maintains Meta SFrame AES-128-GCM-64 keys indexed by key ID.
@@ -38,6 +97,17 @@ func newSFrameKeyRing() *sframeKeyRing {
 	return &sframeKeyRing{
 		keys: make(map[uint64]*sframeKeyEntry),
 	}
+}
+
+// HasKey reports whether at least one SFrame key has been installed.
+func (r *sframeKeyRing) HasKey() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	ok := r.hasKey
+	r.mu.Unlock()
+	return ok
 }
 
 // SetChainKey derives and stores AES-128-GCM key, 12-byte salt, and next ratchet key for kid.
@@ -71,7 +141,12 @@ func (r *sframeKeyRing) setChainKeyLocked(kid uint64, chainKey []byte) error {
 	if err != nil {
 		return err
 	}
-	entry := &sframeKeyEntry{blk: blk}
+	var h, zero [16]byte
+	blk.Encrypt(h[:], zero[:])
+	entry := &sframeKeyEntry{
+		blk:      blk,
+		ghashTbl: makeGHashTable(h),
+	}
 	copy(entry.salt[:], okm[sframeAES128KeyLen:sframeAES128KeyLen+sframeSaltLen])
 	copy(entry.nextChainKey[:], okm[sframeAES128KeyLen+sframeSaltLen:])
 	r.keys[kid] = entry
@@ -149,8 +224,8 @@ func (r *sframeKeyRing) DecryptFrameWithOptions(pkt []byte, prefixLen int, aadWi
 }
 
 func (r *sframeKeyRing) decryptFrameAdvanced(pkt []byte, prefixLen, tagLen, aadMode int, unescapeRBSP bool) ([]byte, uint64, uint64, error) {
-	if tagLen <= 0 {
-		tagLen = sframeTagLen
+	if !r.HasKey() {
+		return nil, 0, 0, errors.New("sframe keyring empty")
 	}
 	if prefixLen < 0 || prefixLen >= len(pkt) {
 		return nil, 0, 0, errors.New("sframe invalid prefix length")
@@ -168,6 +243,14 @@ func (r *sframeKeyRing) decryptFrameAdvanced(pkt []byte, prefixLen, tagLen, aadM
 	if err != nil {
 		return nil, kid, ctr, err
 	}
+	return decryptPreparedAdvanced(prefix, body, entry, kid, ctr, tlen, tagLen, aadMode)
+}
+
+func decryptPreparedAdvanced(prefix, body []byte, entry *sframeKeyEntry, kid, ctr uint64, tlen, tagLen, aadMode int) ([]byte, uint64, uint64, error) {
+	if tagLen <= 0 {
+		tagLen = sframeTagLen
+	}
+	prefixLen := len(prefix)
 	ctAndTag := body[:len(body)-tlen]
 	if len(ctAndTag) < tagLen {
 		return nil, kid, ctr, errors.New("sframe frame shorter than tag")
@@ -232,7 +315,7 @@ func (r *sframeKeyRing) decryptFrameAdvanced(pkt []byte, prefixLen, tagLen, aadM
 	}
 
 	nonce := sframeNonce(entry.salt, ctr)
-	expected := gcmTag(entry.blk, nonce[:], aad, ct)
+	expected := entry.gcmTag(nonce[:], aad, ct)
 	if subtle.ConstantTimeCompare(expected[:tagLen], tag) != 1 {
 		return nil, kid, ctr, errors.New("sframe authentication failed")
 	}
@@ -247,8 +330,8 @@ func (r *sframeKeyRing) decryptFrameAdvanced(pkt []byte, prefixLen, tagLen, aadM
 }
 
 func (r *sframeKeyRing) decryptFrameWithPrefixAAD(pkt []byte, prefixLen, tagLen int, aadPrefix []byte, trailerFirst, unescapeRBSP bool) ([]byte, uint64, uint64, error) {
-	if tagLen <= 0 {
-		tagLen = sframeTagLen
+	if !r.HasKey() {
+		return nil, 0, 0, errors.New("sframe keyring empty")
 	}
 	if prefixLen < 0 || prefixLen >= len(pkt) {
 		return nil, 0, 0, errors.New("sframe invalid prefix length")
@@ -266,6 +349,14 @@ func (r *sframeKeyRing) decryptFrameWithPrefixAAD(pkt []byte, prefixLen, tagLen 
 	if err != nil {
 		return nil, kid, ctr, err
 	}
+	return decryptPreparedWithPrefixAAD(prefix, body, entry, kid, ctr, tlen, tagLen, aadPrefix, trailerFirst)
+}
+
+func decryptPreparedWithPrefixAAD(prefix, body []byte, entry *sframeKeyEntry, kid, ctr uint64, tlen, tagLen int, aadPrefix []byte, trailerFirst bool) ([]byte, uint64, uint64, error) {
+	if tagLen <= 0 {
+		tagLen = sframeTagLen
+	}
+	prefixLen := len(prefix)
 	ctAndTag := body[:len(body)-tlen]
 	if len(ctAndTag) < tagLen {
 		return nil, kid, ctr, errors.New("sframe frame shorter than tag")
@@ -284,7 +375,7 @@ func (r *sframeKeyRing) decryptFrameWithPrefixAAD(pkt []byte, prefixLen, tagLen 
 	}
 
 	nonce := sframeNonce(entry.salt, ctr)
-	expected := gcmTag(entry.blk, nonce[:], aad, ct)
+	expected := entry.gcmTag(nonce[:], aad, ct)
 	if subtle.ConstantTimeCompare(expected[:tagLen], tag) != 1 {
 		return nil, kid, ctr, errors.New("sframe authentication failed")
 	}
@@ -314,7 +405,7 @@ func (r *sframeKeyRing) EncryptFrame(plaintext []byte, kid uint64, ctr uint64) (
 	out := make([]byte, len(plaintext)+sframeTagLen+len(trailer))
 	ct := out[:len(plaintext)]
 	cipher.NewCTR(entry.blk, ctrBlk[:]).XORKeyStream(ct, plaintext)
-	tag := gcmTag(entry.blk, nonce[:], trailer, ct)
+	tag := entry.gcmTag(nonce[:], trailer, ct)
 	copy(out[len(plaintext):len(plaintext)+sframeTagLen], tag[:sframeTagLen])
 	copy(out[len(plaintext)+sframeTagLen:], trailer)
 	return out, nil
@@ -345,7 +436,7 @@ func (r *sframeKeyRing) EncryptFrameWithPrefixAAD(pkt []byte, prefixLen int, aad
 	copy(out[:prefixLen], pkt[:prefixLen])
 	ct := out[prefixLen : prefixLen+len(plain)]
 	cipher.NewCTR(entry.blk, ctrBlk[:]).XORKeyStream(ct, plain)
-	tag := gcmTag(entry.blk, nonce[:], aad, ct)
+	tag := entry.gcmTag(nonce[:], aad, ct)
 	copy(out[prefixLen+len(plain):prefixLen+len(plain)+sframeTagLen], tag[:sframeTagLen])
 	copy(out[prefixLen+len(plain)+sframeTagLen:], trailer)
 	return out, nil
@@ -429,6 +520,64 @@ func hkdfExpand(prk, info []byte, n int) []byte {
 		out = append(out, t...)
 	}
 	return out[:n]
+}
+
+// gcmTag computes the full 16-byte NIST SP 800-38D GCM authentication tag using the cached GHASH table.
+func (e *sframeKeyEntry) gcmTag(nonce, aad, ct []byte) [16]byte {
+	var j0, mask [16]byte
+	copy(j0[:sframeSaltLen], nonce)
+	binary.BigEndian.PutUint32(j0[sframeSaltLen:], 1)
+	e.blk.Encrypt(mask[:], j0[:])
+
+	s := ghashWithTable(&e.ghashTbl, aad, ct)
+	var tag [16]byte
+	for i := 0; i < 16; i++ {
+		tag[i] = s[i] ^ mask[i]
+	}
+	return tag
+}
+
+func ghashMulTable(tbl *[256]ghashFieldElem, y ghashFieldElem) ghashFieldElem {
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[0:8], y.hi)
+	binary.BigEndian.PutUint64(b[8:16], y.lo)
+	var z ghashFieldElem
+	for i := 15; i >= 0; i-- {
+		rem := z.lo & 0xff
+		z.lo = (z.lo >> 8) | (z.hi << 56)
+		z.hi = (z.hi >> 8) ^ ghashRed[rem]
+		t := tbl[b[i]]
+		z.hi ^= t.hi
+		z.lo ^= t.lo
+	}
+	return z
+}
+
+func ghashWithTable(tbl *[256]ghashFieldElem, aad, ct []byte) [16]byte {
+	var y ghashFieldElem
+	feed := func(data []byte) {
+		for len(data) > 0 {
+			var blk [16]byte
+			copy(blk[:], data)
+			y.hi ^= binary.BigEndian.Uint64(blk[0:8])
+			y.lo ^= binary.BigEndian.Uint64(blk[8:16])
+			y = ghashMulTable(tbl, y)
+			if len(data) < 16 {
+				break
+			}
+			data = data[16:]
+		}
+	}
+	feed(aad)
+	feed(ct)
+	var lenBlk [16]byte
+	binary.BigEndian.PutUint64(lenBlk[0:8], uint64(len(aad))*8)
+	binary.BigEndian.PutUint64(lenBlk[8:16], uint64(len(ct))*8)
+	feed(lenBlk[:])
+	var out [16]byte
+	binary.BigEndian.PutUint64(out[0:8], y.hi)
+	binary.BigEndian.PutUint64(out[8:16], y.lo)
+	return out
 }
 
 // gcmTag computes the full 16-byte NIST SP 800-38D GCM authentication tag.

@@ -12,6 +12,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <netinet/in.h>
+#ifdef __QNXNTO__
+#include <sched.h>
+#endif
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -43,24 +46,17 @@ const int kMaxTxFrameBytes = 512 * 1024;
 const int kMaxRgbxBytes = 1280 * 720 * 4;
 
 QMutex g_videoDecMu;
+void *g_videoLibHandle = 0;
 
 void *safeDlopenVideo()
 {
-    QMutexLocker lock(&g_videoDecMu);
-    void *lib = dlopen("app/native/lib/libq10video.so", RTLD_NOW);
-    if (!lib) {
-        lib = dlopen("libq10video.so", RTLD_NOW);
-    }
-    return lib;
+    return q10VideoLibraryHandle();
 }
 
-void safeDlcloseVideo(void *lib)
+void safeDlcloseVideo(void *)
 {
-    if (!lib) {
-        return;
-    }
-    QMutexLocker lock(&g_videoDecMu);
-    dlclose(lib);
+    // Kept loaded for process lifetime so concurrent decoders (CallVideoPlayer + Mp4GifWorker)
+    // never dlclose libq10video.so out from under each other.
 }
 
 void *safeDecOpen(FnDecOpen fn)
@@ -782,6 +778,23 @@ private:
     bool m_txStreamEnabled;
 };
 
+QMutex *q10VideoLibraryMutex()
+{
+    return &g_videoDecMu;
+}
+
+void *q10VideoLibraryHandle()
+{
+    QMutexLocker lock(&g_videoDecMu);
+    if (!g_videoLibHandle) {
+        g_videoLibHandle = dlopen("app/native/lib/libq10video.so", RTLD_NOW);
+        if (!g_videoLibHandle) {
+            g_videoLibHandle = dlopen("libq10video.so", RTLD_NOW);
+        }
+    }
+    return g_videoLibHandle;
+}
+
 CallVideoPlayer::CallVideoPlayer(QObject *parent)
     : QThread(parent)
     , m_host("127.0.0.1")
@@ -1018,6 +1031,17 @@ bool CallVideoPlayer::takeLatestLocalFrame(QByteArray &outRgbx, int &outW, int &
 
 void CallVideoPlayer::run()
 {
+#ifdef __QNXNTO__
+    int curPrio = getprio(0);
+    if (curPrio > 2) {
+        int targetPrio = curPrio - 4;
+        if (targetPrio < 2) {
+            targetPrio = 2;
+        }
+        int rc = setprio(0, targetPrio);
+        qDebug() << "[CallVideo] lowered QNX decode prio" << curPrio << "->" << targetPrio << "rc=" << rc;
+    }
+#endif
     qDebug() << "[CallVideo] rx worker started";
     void *videoLib = safeDlopenVideo();
     if (!videoLib) {
@@ -1139,13 +1163,13 @@ void CallVideoPlayer::run()
                 qDebug() << "[CallVideo] rx h264 frame=" << rxCount << "len=" << frameLen
                          << "decBytes=" << nbytes << "size=" << w << "x" << h;
             }
-            if (nbytes > 0 && w > 0 && h > 0 && nbytes == w * h * 4) {
+            if (nbytes > 0 && nbytes <= kMaxRgbxBytes && w > 0 && h > 0 && nbytes == w * h * 4) {
                 decCount++;
                 if (decCount == 1 || (decCount % 100) == 0) {
                     qDebug() << "[CallVideo] decoded frame=" << decCount << "size=" << w << "x" << h;
                 }
                 qint64 nowMs = videoMonotonicMs();
-                if ((nowMs - lastUiMs) >= 50 || decCount == 1) {
+                if ((nowMs - lastUiMs) >= 125 || decCount == 1) {
                     lastUiMs = nowMs;
                     bool shouldEmit = false;
                     {

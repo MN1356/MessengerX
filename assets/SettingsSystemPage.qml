@@ -1,9 +1,23 @@
 import bb.cascades 1.4
 import bb.system 1.2
+import Messenger 1.0
 
 Page {
     id: systemPage
     property variant sheet
+    property bool canInstallPatch: !memoryPatch.busy && memoryPatch.rootAvailable && !memoryPatch.installed && !memoryPatch.active
+    property bool canCloseForPatch: !memoryPatch.busy && memoryPatch.installed && !memoryPatch.active
+
+    function patchStatusText() {
+        if (memoryPatch.busy)
+            return backend.i18n.headlessPatchInstalling;
+        if (memoryPatch.active)
+            return backend.i18n.headlessPatchActive;
+        if (memoryPatch.installed)
+            return backend.i18n.headlessPatchInstalled;
+        var info = backend.i18n.headlessPatchStock;
+        return memoryPatch.rootAvailable ? info : info + "\n" + backend.i18n.headlessPatchNoRoot;
+    }
 
     titleBar: TitleBar {
         title: backend.i18n.secSystem
@@ -12,6 +26,11 @@ Page {
     onCreationCompleted: {
         backend.refreshCacheStats();
         memoryPatch.refreshStatus();
+        patchStatusTimer.start();
+    }
+
+    function cleanup() {
+        patchStatusTimer.stop();
     }
 
     ScrollView {
@@ -29,43 +48,6 @@ Page {
                 horizontalAlignment: HorizontalAlignment.Fill
                 topMargin: ui.du(0.8)
                 layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
-
-                SettingsRow {
-                    iconSource: "asset:///icons/ic_settings.png"
-                    title: backend.i18n.headlessPatchTitle
-                    description: memoryPatch.busy
-                        ? backend.i18n.headlessPatchInstalling
-                        : (memoryPatch.headline.length > 0
-                            ? memoryPatch.headline
-                            : ((memoryPatch.installed
-                                ? backend.i18n.headlessPatchInstalled
-                                : (memoryPatch.rootAvailable
-                                    ? backend.i18n.headlessPatchStock
-                                    : backend.i18n.headlessPatchNoRoot))
-                                + (memoryPatch.headlessLimitMiB > 0 ? (" · " + memoryPatch.headlessLimitMiB + " MiB") : "")))
-                    rowEnabled: !memoryPatch.busy
-                    onClicked: {
-                        if (!memoryPatch.busy) {
-                            memoryPatch.install();
-                        }
-                    }
-                }
-
-                Container {
-                    visible: memoryPatch.installed && memoryPatch.rootAvailable && !memoryPatch.busy
-                    horizontalAlignment: HorizontalAlignment.Fill
-                    topPadding: ui.du(1.0)
-                    bottomPadding: ui.du(1.0)
-                    leftPadding: ui.du(2.4)
-                    rightPadding: ui.du(2.4)
-                    Button {
-                        text: backend.i18n.closeToApply
-                        horizontalAlignment: HorizontalAlignment.Fill
-                        onClicked: {
-                            memoryPatch.closeAll();
-                        }
-                    }
-                }
 
                 SettingsRow {
                     iconSource: "asset:///icons/ic_logs.png"
@@ -139,7 +121,8 @@ Page {
                     multiline: true
                     bottomMargin: ui.du(1.0)
                     textStyle {
-                        fontSize: FontSize.XSmall
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.75
                         color: Color.create(backend.secondaryText)
                     }
                 }
@@ -175,10 +158,145 @@ Page {
                     }
                 }
             }
+
+            SettingsSectionDivider {}
+
+            SettingsRow {
+                iconSource: "asset:///icons/ic_settings.png"
+                title: backend.i18n.headlessPatchTitle
+                description: systemPage.patchStatusText()
+                badgeText: memoryPatch.headlessLimitMiB > 0 ? (memoryPatch.headlessLimitMiB + " MiB") : ""
+                showDivider: false
+            }
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                visible: memoryPatch.busy || memoryPatch.errorKey.length > 0 || systemPage.canInstallPatch || systemPage.canCloseForPatch
+                bottomPadding: ui.du(1.0)
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+
+                Label {
+                    visible: !memoryPatch.busy && memoryPatch.errorKey.length > 0
+                    text: backend.i18n[memoryPatch.errorKey] || ""
+                    textFormat: TextFormat.Plain
+                    multiline: true
+                    textStyle {
+                        fontSize: FontSize.Small
+                        color: Color.create("#E15759")
+                    }
+                }
+
+                ActivityIndicator {
+                    visible: memoryPatch.busy
+                    running: memoryPatch.busy
+                    horizontalAlignment: HorizontalAlignment.Center
+                }
+
+                Button {
+                    visible: systemPage.canInstallPatch
+                    text: memoryPatch.errorKey.length > 0 ? backend.i18n.retry : backend.i18n.headlessPatchInstall
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    onClicked: installPatchDialog.show()
+                }
+
+                Button {
+                    visible: systemPage.canCloseForPatch
+                    text: backend.i18n.headlessPatchCloseApp
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    onClicked: closeForPatchDialog.show()
+                }
+            }
+
+            SettingsSectionDivider {}
+
+            Container {
+                horizontalAlignment: HorizontalAlignment.Fill
+                leftPadding: ui.du(2.4)
+                rightPadding: ui.du(2.4)
+                topPadding: ui.du(1.6)
+                bottomPadding: ui.du(1.4)
+                layout: StackLayout {
+                    orientation: LayoutOrientation.TopToBottom
+                }
+                Label {
+                    text: backend.i18n.giphyApiKey
+                    multiline: true
+                    topMargin: 0
+                    bottomMargin: 0
+                    textStyle {
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent
+                        fontWeight: FontWeight.Normal
+                        color: Color.create(backend.primaryText)
+                    }
+                }
+                Label {
+                    text: backend.i18n.giphyApiKeyDesc
+                    multiline: true
+                    topMargin: ui.du(0.15)
+                    bottomMargin: ui.du(0.9)
+                    textStyle {
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.75
+                        color: Color.create(backend.secondaryText)
+                    }
+                }
+                Container {
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    layout: StackLayout {
+                        orientation: LayoutOrientation.LeftToRight
+                    }
+                    TextField {
+                        id: giphyKeyField
+                        text: backend.giphyApiKey
+                        hintText: backend.i18n.giphyApiKey
+                        inputMode: TextFieldInputMode.Password
+                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                    }
+                    Button {
+                        leftMargin: ui.du(0.8)
+                        text: backend.i18n.save
+                        appearance: ControlAppearance.Primary
+                        focusPolicy: FocusPolicy.None
+                        onClicked: {
+                            backend.setGiphyApiKey(giphyKeyField.text);
+                        }
+                    }
+                }
+            }
         }
     }
 
     attachedObjects: [
+        QTimer {
+            id: patchStatusTimer
+            interval: 2000
+            onTimeout: memoryPatch.refreshStatus()
+        },
+        SystemDialog {
+            id: installPatchDialog
+            title: backend.i18n.headlessPatchInstall
+            body: backend.i18n.headlessPatchStock
+            confirmButton.label: backend.i18n.headlessPatchInstall
+            cancelButton.label: backend.i18n.cancel
+            onFinished: {
+                if (result == SystemUiResult.ConfirmButtonSelection && systemPage.canInstallPatch)
+                    memoryPatch.install();
+            }
+        },
+        SystemDialog {
+            id: closeForPatchDialog
+            title: backend.i18n.headlessPatchCloseApp
+            body: backend.i18n.headlessPatchClosePrompt
+            confirmButton.label: backend.i18n.close
+            cancelButton.label: backend.i18n.cancel
+            onFinished: {
+                if (result == SystemUiResult.ConfirmButtonSelection)
+                    memoryPatch.closeApp();
+            }
+        },
         SystemDialog {
             id: clearCacheDialog
             title: backend.i18n.mediaCache

@@ -1,4 +1,5 @@
 #include "gif_animator.h"
+#include "call_video.h"
 
 #include <bb/ImageData>
 #include <bb/PixelFormat>
@@ -47,7 +48,6 @@ QHash<QString, CachedGifData> g_gifCache;
 QStringList g_gifOrder;
 
 QMutex g_mp4Mu;
-QMutex g_mp4DecMu;
 QHash<QString, QList<GifAnimator *> > g_mp4InFlight;
 QHash<QString, PendingMp4Result> g_mp4Pending;
 
@@ -540,22 +540,22 @@ protected:
         res.height = 0;
         res.delayMs = 100;
 
-        QMutexLocker decLock(&g_mp4DecMu);
         QFile f(m_key);
         if (f.open(QIODevice::ReadOnly) && f.size() > 0 && f.size() <= 12 * 1024 * 1024) {
             QByteArray data = f.readAll();
             f.close();
             Mp4VideoTrack tr = parseMp4VideoTrack(data);
             if (tr.valid) {
-                void *lib = dlopen("app/native/lib/libq10video.so", RTLD_NOW);
-                if (!lib) {
-                    lib = dlopen("libq10video.so", RTLD_NOW);
-                }
+                void *lib = q10VideoLibraryHandle();
                 if (lib) {
                     FnGifDecOpen fnOpen = reinterpret_cast<FnGifDecOpen>(dlsym(lib, "q10_decoder_open"));
                     FnGifDecClose fnClose = reinterpret_cast<FnGifDecClose>(dlsym(lib, "q10_decoder_close"));
                     FnGifDecFrame fnFrame = reinterpret_cast<FnGifDecFrame>(dlsym(lib, "q10_decoder_frame"));
-                    void *dec = (fnOpen && fnClose && fnFrame) ? fnOpen() : 0;
+                    void *dec = 0;
+                    if (fnOpen && fnClose && fnFrame) {
+                        QMutexLocker decLock(q10VideoLibraryMutex());
+                        dec = fnOpen();
+                    }
                     if (dec) {
                         const int maxRgbx = 1280 * 720 * 4;
                         QByteArray rgbx(maxRgbx, 0);
@@ -566,15 +566,15 @@ protected:
                         const int maxKeep = 18;
                         int step = (total > maxKeep) ? ((total + maxKeep - 1) / maxKeep) : 1;
                         const unsigned char *base = reinterpret_cast<const unsigned char *>(data.constData());
-                        qint64 dataLen = data.size();
+                        const quint64 dataLen = static_cast<quint64>(data.size());
                         int decodedCount = 0;
                         for (int i = 0; i < total; ++i) {
-                            qint64 off = static_cast<qint64>(tr.sampleOffsets[i]);
-                            int sz = static_cast<int>(tr.sampleSizes[i]);
-                            if (sz <= 0 || off + sz > dataLen) {
+                            const quint64 off = tr.sampleOffsets[i];
+                            const quint32 sz = tr.sampleSizes[i];
+                            if (sz == 0 || off > dataLen || static_cast<quint64>(sz) > dataLen - off) {
                                 continue;
                             }
-                            QByteArray annex = avccToAnnexB(base + off, sz, tr, i == 0);
+                            QByteArray annex = avccToAnnexB(base + off, static_cast<int>(sz), tr, i == 0);
                             if (annex.isEmpty()) {
                                 continue;
                             }
@@ -602,9 +602,11 @@ protected:
                         if (dms < 60) dms = 60;
                         if (dms > 200) dms = 200;
                         res.delayMs = dms;
-                        fnClose(dec);
+                        {
+                            QMutexLocker decLock(q10VideoLibraryMutex());
+                            fnClose(dec);
+                        }
                     }
-                    dlclose(lib);
                 }
             }
         }
@@ -617,7 +619,6 @@ protected:
         for (int i = 0; i < targets.size(); ++i) {
             QMetaObject::invokeMethod(targets.at(i), "onMp4Ready", Qt::QueuedConnection, Q_ARG(QString, m_key));
         }
-        deleteLater();
     }
 
 private:
@@ -782,6 +783,7 @@ void GifAnimator::loadIfNeeded()
         }
         if (startWorker) {
             Mp4GifWorker *worker = new Mp4GifWorker(clean);
+            QObject::connect(worker, SIGNAL(finished()), worker, SLOT(deleteLater()));
             worker->start();
         }
         return;

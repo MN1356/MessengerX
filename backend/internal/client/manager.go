@@ -49,7 +49,7 @@ var (
 
 const (
 	maxBufferedEvents         = 512
-	maxMessagesPerChat        = 500
+	maxMessagesPerChat        = 1000
 	maxHistoryMessagesPerChat = 2500
 	connectWaitTimeout        = 15 * time.Second
 	fetchMessagesWait         = 8 * time.Second
@@ -140,6 +140,8 @@ type Thread struct {
 	PinnedMessageText    string `json:"pinned_message_text,omitempty"`
 	PinnedMessageSender  string `json:"pinned_message_sender,omitempty"`
 	ReadWatermarkMs      int64  `json:"read_watermark_ms,omitempty"`
+	SelfReadWatermarkMs  int64  `json:"self_read_watermark_ms,omitempty"`
+	EvictedMessageThroughMs int64 `json:"evicted_message_through_ms,omitempty"`
 	DeliveredWatermarkMs int64  `json:"delivered_watermark_ms,omitempty"`
 	CustomEmoji          string `json:"custom_emoji,omitempty"`
 	ThemeFbid            int64  `json:"theme_fbid,omitempty"`
@@ -176,6 +178,8 @@ type Message struct {
 	SenderName     string            `json:"sender_name"`
 	SenderNickname string            `json:"sender_nickname,omitempty"`
 	Text           string            `json:"text"`
+	EditCount      int64             `json:"edit_count,omitempty"`
+	EditedAtMs     int64             `json:"edited_at_ms,omitempty"`
 	Kind          string            `json:"kind,omitempty"`
 	CallType      string            `json:"call_type,omitempty"`
 	CallMissed    bool              `json:"call_missed,omitempty"`
@@ -199,6 +203,7 @@ type Message struct {
 	Reactions     map[string]string `json:"reactions,omitempty"`
 	TimestampMs   int64             `json:"timestamp_ms"`
 	IsSelf        bool              `json:"is_self"`
+	AwaitingLightspeedPush bool      `json:"awaiting_lightspeed_push,omitempty"`
 }
 
 func cloneMessage(msg *Message) Message {
@@ -219,6 +224,8 @@ type TypingEvent struct {
 
 // Event represents an incremental update delivered via long-poll.
 type Event struct {
+	Notify       bool                 `json:"notify,omitempty"`
+	notificationClaimed bool
 	Seq          uint64               `json:"seq"`
 	Type         string               `json:"type"`
 	ThreadID     int64                `json:"thread_id,omitempty"`
@@ -247,6 +254,9 @@ type persistedCache struct {
 
 // Manager owns the messagix client, whatsmeow E2EE client, local cache, and event stream.
 type Manager struct {
+	downloads map[*progressBody]int
+	lastDownloadWake time.Time
+	downloadWakePending bool
 	store   *store.Store
 	waStore *wastore.FileStore
 	logger  zerolog.Logger
@@ -263,6 +273,7 @@ type Manager struct {
 	presenceCancel     context.CancelFunc
 	presenceLoopCancel context.CancelFunc
 	presenceSendMu     sync.Mutex
+	presenceReportMu   sync.Mutex
 	presenceSock       *dgw.Socket
 	presenceStream     *dgw.PersistentStream
 	presenceSeq        atomic.Uint64
@@ -272,6 +283,7 @@ type Manager struct {
 	rtcJoinWaiters map[string]chan *RTCMessage
 	activeCall     *activeCallState
 	recentCallDurations map[int64]recentCallDuration
+	connCtx        context.Context
 	connCancel     context.CancelFunc
 	loggedIn           bool
 	connected          bool
@@ -313,6 +325,8 @@ type Manager struct {
 	communityMembersTried map[int64]bool
 	communityFoldersTried map[int64]bool
 	historyCap            map[int64]int
+	historyBrowse         map[int64]msgRange
+	historyFetch          map[int64]*historyPage
 	contactOnline         map[int64]bool
 	contactLastActive  map[int64]int64
 	presenceSubscribed map[int64]bool
@@ -325,6 +339,7 @@ type Manager struct {
 	threadReadMs       map[int64]map[int64]int64
 	threadDeliveredMs  map[int64]map[int64]int64
 	threadCustomPic    map[int64]bool
+	lastCommunityRepair map[int64]time.Time
 	lastUnencRefresh   map[int64]time.Time
 	presenceVisible    bool
 	sendReadReceipts   bool
@@ -341,6 +356,10 @@ type Manager struct {
 	waMediaMu            sync.Mutex
 	waMediaQueues        map[int64][]*events.FBMessage
 	waMediaGen           uint64
+	waJournalMu          sync.Mutex // lock order: waJournalMu -> mu -> waMediaMu
+	waJournalPaths       map[*events.FBMessage]string // guarded by waMediaMu
+	waJournalQueued      map[string]struct{}          // guarded by waMediaMu
+	waJournalDone        map[string]struct{}          // guarded by mu
 	sessionGen           uint64
 	snippetBackfillMu    sync.Mutex
 	snippetBackfillTried map[int64]bool
@@ -364,6 +383,7 @@ type Manager struct {
 
 	events []Event
 	seq    uint64
+	eventStreamID string
 	notify chan struct{}
 
 	updateMu          sync.Mutex
@@ -382,6 +402,7 @@ func NewManager(st *store.Store, logger zerolog.Logger, logs *logbuf.RingWriter)
 		waStore:        wastore.New(st.Dir()),
 		logger:         logger,
 		logs:           logs,
+		eventStreamID:  uuid.NewString(),
 		contacts:              make(map[int64]string),
 		contactFetchTried:     make(map[int64]bool),
 		communityMembersTried: make(map[int64]bool),
@@ -624,6 +645,18 @@ func (m *Manager) loadCacheIntoMemory() {
 				clean = append(clean, msg)
 			}
 		}
+		if len(clean) > maxHistoryMessagesPerChat {
+			for _, msg := range clean[:len(clean)-maxHistoryMessagesPerChat] {
+				delete(seen, msg.ID)
+			}
+			clean = clean[len(clean)-maxHistoryMessagesPerChat:]
+		}
+		if len(clean) > maxMessagesPerChat {
+			if m.historyCap == nil {
+				m.historyCap = make(map[int64]int)
+			}
+			m.historyCap[tid] = len(clean)
+		}
 		m.messages[tid] = clean
 		m.msgSeen[tid] = seen
 	}
@@ -695,10 +728,36 @@ func (m *Manager) persistCacheSnapshot() {
 		}
 		pc.Messages[tid] = cpList
 	}
+	journalDone := make([]string, 0, len(m.waJournalDone))
+	for path := range m.waJournalDone {
+		journalDone = append(journalDone, path)
+	}
+	sort.Strings(journalDone) // remove earlier records first; a crash leaves a replayable suffix
+	gen := m.sessionGen
 	m.mu.RUnlock()
 
+	if SyncTraceEnabled() {
+		m.logger.Info().Uint64("session", gen).Int("chats", len(pc.Messages)).Int("journal", len(journalDone)).Msg("[SYNC_TRACE] snapshot start")
+	}
 	if err := m.store.SaveCache(&pc); err != nil {
 		m.logger.Warn().Err(err).Msg("Failed to persist message cache")
+		m.schedulePersistCacheSnapshot()
+	} else {
+		m.mu.Lock()
+		if m.sessionGen == gen {
+			for _, path := range journalDone {
+				if err := os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
+					delete(m.waJournalDone, path)
+				} else {
+					break
+				}
+			}
+		}
+		if SyncTraceEnabled() {
+			m.logger.Info().Uint64("session", gen).Bool("current", m.sessionGen == gen).
+				Int("awaiting_commit", len(m.waJournalDone)).Msg("[SYNC_TRACE] snapshot saved")
+		}
+		m.mu.Unlock()
 	}
 	m.syncCookiesIfChanged()
 }
@@ -884,7 +943,9 @@ func (m *Manager) loginWithSession(
 	m.disconnectCurrent()
 
 	cli := messagix.NewClient(c, m.logger.With().Str("component", "messagix").Logger(), &messagix.Config{})
-	cli.SetEventHandler(m.handleEvent)
+	cli.SetEventHandler(func(eventCtx context.Context, evt any) {
+		m.handleEvent(eventCtx, cli, evt)
+	})
 	if loginDevice != nil && loginDevice.USDID != "" && cli.GetHTTP() != nil {
 		cli.GetHTTP().USDID = loginDevice.USDID
 	}
@@ -937,6 +998,7 @@ func (m *Manager) loginWithSession(
 
 	m.mu.Lock()
 	m.cli = cli
+	m.connCtx = connCtx
 	m.connCancel = cancel
 	m.loggedIn = true
 	m.connected = false
@@ -972,6 +1034,8 @@ func (m *Manager) loginWithSession(
 		m.msgSeen = make(map[int64]map[string]struct{})
 		m.ranges = make(map[int64]*msgRange)
 		m.historyCap = make(map[int64]int)
+		m.historyBrowse = nil
+		m.historyFetch = nil
 		m.waThreadMap = make(map[int64]int64)
 		m.hybridKeyAttempted = make(map[int64]bool)
 		m.historyTried = make(map[int64]bool)
@@ -983,6 +1047,9 @@ func (m *Manager) loginWithSession(
 		m.ingestTableLocked(initialTable, true)
 	}
 	m.mu.Unlock()
+	if resetCache {
+		m.resetLinkPreviews()
+	}
 
 	m.publishStatusLockedOut()
 	m.schedulePersistCacheSnapshot()
@@ -1104,8 +1171,13 @@ func (m *Manager) resolveCommunityFolders() {
 
 // Logout disconnects both clients and clears saved credentials, E2EE device, and cache.
 func (m *Manager) Logout() error {
+	return m.logout(true)
+}
+
+func (m *Manager) logout(clearJournal bool) error {
 	m.disconnectCurrent()
 	m.mu.Lock()
+	uid := m.userID
 	m.loggedIn = false
 	m.connected = false
 	m.pendingSavedState = nil
@@ -1148,21 +1220,21 @@ func (m *Manager) Logout() error {
 	m.msgSeen = make(map[int64]map[string]struct{})
 	m.ranges = make(map[int64]*msgRange)
 	m.historyCap = make(map[int64]int)
+	m.historyBrowse = nil
+	m.historyFetch = nil
 	m.waThreadMap = make(map[int64]int64)
 	m.hybridKeyAttempted = make(map[int64]bool)
 	m.historyTried = make(map[int64]bool)
 	m.e2eeCursors = make(map[int64]int64)
 	m.e2eeHasMore = make(map[int64]bool)
 	m.e2eeRecoveryPending = make(map[int64]bool)
-	m.linkPreviewCache = make(map[string]*linkPreviewData)
-	m.linkPreviewInFlight = make(map[string]bool)
-	m.linkPreviewWaiters = make(map[string][]linkPreviewTarget)
 	m.polls = make(map[int64]*pollState)
 	m.pollFetchTried = make(map[int64]bool)
 	m.recentCallDurations = nil
 	m.historyWaiters = make(map[int64][]chan struct{})
 	m.events = nil
 	m.mu.Unlock()
+	m.resetLinkPreviews()
 	m.publishStatusLockedOut()
 	m.persistTimerMu.Lock()
 	if m.persistTimer != nil {
@@ -1173,8 +1245,18 @@ func (m *Manager) Logout() error {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	_ = os.RemoveAll(m.mediaDir())
+	m.e2eeMu.Lock()
 	_ = m.waStore.Clear()
-	return m.store.Clear()
+	m.e2eeMu.Unlock()
+	if clearJournal && uid > 0 {
+		m.waJournalMu.Lock()
+		_ = os.RemoveAll(m.waJournalDir(uid))
+		m.waJournalMu.Unlock()
+	}
+	m.persistStateMu.Lock()
+	clearErr := m.store.Clear()
+	m.persistStateMu.Unlock()
+	return clearErr
 }
 
 // ListAccounts returns all saved account profile summaries (both Native and Cookie logins).
@@ -1188,6 +1270,14 @@ func (m *Manager) ListAccounts() []store.AccountSummary {
 
 // DeleteAccount removes a saved account profile snapshot from disk.
 func (m *Manager) DeleteAccount(userID int64) error {
+	m.mu.RLock()
+	active := m.loggedIn && m.userID == userID
+	m.mu.RUnlock()
+	if userID > 0 && !active {
+		m.waJournalMu.Lock()
+		_ = os.RemoveAll(m.waJournalDir(userID))
+		m.waJournalMu.Unlock()
+	}
 	return m.store.DeleteProfile(userID)
 }
 
@@ -1230,7 +1320,7 @@ func (m *Manager) SwitchAccount(ctx context.Context, userID int64) (*Status, err
 		plat = types.Facebook
 	}
 
-	_ = m.Logout()
+	_ = m.logout(false)
 
 	m.mu.Lock()
 	m.authBlocked = false
@@ -1293,23 +1383,35 @@ func (m *Manager) disconnectCurrent() {
 	m.rtcSessionID = ""
 	m.rtcJoinWaiters = nil
 	m.activeCall = nil
+	m.connCtx = nil
 	m.connCancel = nil
 	m.connected = false
 	m.e2eeConnected = false
 	m.e2eeStatus = ""
 	m.sessionGen++
-	m.mu.Unlock()
-
+	m.lastCommunityRepair = nil
+	m.downloads = nil
+	m.downloadWakePending = false
+	m.lastDownloadWake = time.Time{}
+	m.historyBrowse = nil
+	m.historyFetch = nil
+	m.waJournalDone = nil
 	m.waMediaMu.Lock()
 	m.waMediaGen++
 	m.waMediaQueues = make(map[int64][]*events.FBMessage)
+	m.waJournalPaths = nil
+	m.waJournalQueued = nil
 	m.waMediaMu.Unlock()
+	m.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	if activeCall != nil && activeCall.pc != nil {
-		_ = activeCall.pc.Close()
+	if activeCall != nil {
+		activeCall.closeDone()
+		if activeCall.pc != nil {
+			_ = activeCall.pc.Close()
+		}
 	}
 	if rtcCancel != nil {
 		rtcCancel()
@@ -1365,8 +1467,10 @@ func (m *Manager) Status() Status {
 	}
 }
 
-func (m *Manager) tripAuthCircuitBreaker(reason string) {
-	m.mu.Lock()
+func (m *Manager) tripAuthCircuitBreaker(reason string, source *messagix.Client) {
+	if !m.lockForLightspeedEvent(source) {
+		return
+	}
 	m.authBlocked = true
 	m.loggedIn = false
 	m.connected = false
@@ -1566,6 +1670,7 @@ func (m *Manager) sortedThreadsLocked() []Thread {
 				cp.LastMessageIsSelf = last.IsSelf
 			}
 		}
+		cp.Snippet = m.threadPreviewLocked(&cp)
 		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1612,21 +1717,40 @@ func hasMediaPlaceholders(msgs []*Message) bool {
 
 // Messages returns cached messages for threadID, fetching an initial page if empty.
 func (m *Manager) Messages(ctx context.Context, threadID int64) ([]Message, bool, error) {
-	m.mu.RLock()
+	m.mu.Lock()
 	if !m.loggedIn {
-		m.mu.RUnlock()
+		m.mu.Unlock()
 		return nil, false, ErrNotLoggedIn
 	}
 	th, exists := m.threads[threadID]
-	cached := m.messages[threadID]
+	if th != nil {
+		cp := *th
+		th = &cp
+	}
+	cachedCount := len(m.messages[threadID])
+	placeholder := hasMediaPlaceholders(m.messages[threadID])
+	delete(m.historyBrowse, threadID)
+	if page := m.historyFetch[threadID]; page != nil {
+		page.detached = true
+	}
+	if th != nil && th.Encrypted && cachedCount > 0 {
+		if cursor := m.e2eeCursors[threadID]; cursor > 0 && cursor < m.messages[threadID][0].TimestampMs {
+			delete(m.e2eeCursors, threadID)
+			delete(m.e2eeHasMore, threadID)
+		}
+	}
 	tried := m.historyTried[threadID]
 	connected := m.connected
-	rng := m.ranges[threadID]
+	var rng *msgRange
+	if r := m.ranges[threadID]; r != nil {
+		cp := *r
+		rng = &cp
+	}
 	histDev := m.historyDevice
 	e2eeMore, e2eeSeen := m.e2eeHasMore[threadID]
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
-	if !exists && len(cached) == 0 {
+	if !exists && cachedCount == 0 {
 		m.mu.RLock()
 		contactName := m.contacts[threadID]
 		m.mu.RUnlock()
@@ -1654,20 +1778,20 @@ func (m *Manager) Messages(ctx context.Context, threadID int64) ([]Message, bool
 	isEncrypted := th != nil && th.Encrypted
 	if !tried && connected {
 		if isEncrypted && histDev != nil && histDev.ID != "" {
-			if len(cached) == 0 || hasMediaPlaceholders(cached) {
-				return m.loadEncryptedHistory(ctx, threadID, th, len(cached) > 0)
+			if cachedCount == 0 || placeholder {
+				return m.loadEncryptedHistory(ctx, threadID, th, cachedCount > 0)
 			}
 			// Non-blocking check for any messages missed offline/during disconnect or failed retries.
 			m.mu.Lock()
 			m.historyTried[threadID] = true
 			m.mu.Unlock()
 			go m.refreshEncryptedLatest(threadID)
-		} else if !isEncrypted && (len(cached) == 0 || (threadID == MetaAIMessengerID && rng == nil)) {
+		} else if !isEncrypted && (cachedCount == 0 || (threadID == MetaAIMessengerID && rng == nil)) {
 			return m.LoadHistory(ctx, threadID)
-		} else if !isEncrypted && len(cached) > 0 {
+		} else if !isEncrypted && cachedCount > 0 {
 			go m.refreshUnencryptedLatest(threadID)
 		}
-	} else if !isEncrypted && connected && len(cached) > 0 {
+	} else if !isEncrypted && connected && cachedCount > 0 {
 		go m.refreshUnencryptedLatest(threadID)
 	}
 
@@ -1683,7 +1807,11 @@ func (m *Manager) Messages(ctx context.Context, threadID int64) ([]Message, bool
 }
 
 // LoadHistory fetches an older page of messages for threadID from Meta.
-func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, bool, error) {
+func (m *Manager) LoadHistory(ctx context.Context, threadID int64) (traceRows []Message, traceMore bool, traceErr error) {
+	if SyncTraceEnabled() {
+		finish := m.traceHistory("history", threadID)
+		defer func() { finish(traceRows, traceMore, traceErr) }()
+	}
 	m.mu.Lock()
 	if !m.loggedIn || m.cli == nil {
 		m.mu.Unlock()
@@ -1695,11 +1823,19 @@ func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, b
 		return m.loadEncryptedHistory(ctx, threadID, th, false)
 	}
 	cli := m.cli
+	gen, uid := m.sessionGen, m.userID
 	connected := m.connected
 	rng := m.ranges[threadID]
 	var refTS int64
 	var refID string
-	if rng != nil {
+	if browse, ok := m.historyBrowse[threadID]; ok {
+		if !browse.HasMoreBefore {
+			rows := m.historyResultLocked(threadID, nil)
+			m.mu.Unlock()
+			return rows, false, nil
+		}
+		refTS, refID = browse.MinTimestampMs, browse.MinMessageID
+	} else if rng != nil {
 		refTS = rng.MinTimestampMs
 		refID = rng.MinMessageID
 	} else if threadID == MetaAIMessengerID {
@@ -1723,12 +1859,28 @@ func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, b
 	if nextCap > m.historyCap[threadID] {
 		m.historyCap[threadID] = nextCap
 	}
+	if !connected {
+		m.mu.Unlock()
+		return nil, false, ErrNotConnected
+	}
+	if m.historyFetch == nil {
+		m.historyFetch = make(map[int64]*historyPage)
+	}
+	if m.historyFetch[threadID] != nil {
+		m.mu.Unlock()
+		return nil, true, fmt.Errorf("history fetch already in progress")
+	}
+	page := &historyPage{before: refTS, beforeID: refID, items: make(map[string]Message), hasMore: true}
+	m.historyFetch[threadID] = page
 	m.historyTried[threadID] = true
 	m.mu.Unlock()
-
-	if !connected {
-		return m.copyMessages(threadID), false, ErrNotConnected
-	}
+	defer func() {
+		m.mu.Lock()
+		if m.historyFetch[threadID] == page {
+			delete(m.historyFetch, threadID)
+		}
+		m.mu.Unlock()
+	}()
 
 	waitCh := m.registerHistoryWaiter(threadID)
 	defer m.unregisterHistoryWaiter(threadID, waitCh)
@@ -1749,12 +1901,16 @@ func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, b
 	tbl, err := cli.ExecuteTasks(fetchCtx, task)
 	if err != nil {
 		m.logger.Debug().Err(err).Int64("thread_id", threadID).Msg("FetchMessagesTask failed")
-		return m.copyMessages(threadID), false, err
+		return nil, false, err
 	}
 
 	gotData := false
 	if tbl != nil && (len(tbl.LSUpsertMessage) > 0 || len(tbl.LSInsertMessage) > 0 || len(tbl.LSDeleteThenInsertMessage) > 0 || len(tbl.LSInsertNewMessageRange) > 0 || len(tbl.LSUpdateExistingMessageRange) > 0 || len(tbl.LSDeleteThenInsertThread) > 0) {
 		m.mu.Lock()
+		if m.sessionGen != gen || m.userID != uid || m.cli != cli || !m.loggedIn {
+			m.mu.Unlock()
+			return nil, false, ErrNotConnected
+		}
 		m.ingestTableLocked(tbl, false)
 		m.mu.Unlock()
 		gotData = true
@@ -1772,15 +1928,19 @@ func (m *Manager) LoadHistory(ctx context.Context, threadID int64) ([]Message, b
 
 	m.schedulePersistCacheSnapshot()
 
-	m.mu.RLock()
-	hasMore := false
-	if r := m.ranges[threadID]; r != nil {
-		hasMore = r.HasMoreBefore
+	m.mu.Lock()
+	if m.sessionGen != gen || m.userID != uid || m.cli != cli || !m.loggedIn {
+		m.mu.Unlock()
+		return nil, false, ErrNotConnected
 	}
-	m.mu.RUnlock()
-
+	if !gotData && len(page.items) == 0 && page.next.MinTimestampMs == 0 {
+		m.mu.Unlock()
+		return nil, true, context.DeadlineExceeded
+	}
+	result, hasMore := m.finishHistoryPageLocked(threadID, page)
+	m.mu.Unlock()
 	m.resolveUnknownSenders(threadID)
-	return m.copyMessages(threadID), hasMore, nil
+	return result, hasMore, nil
 }
 
 func (m *Manager) persistState(cookiesMap map[string]string, userID int64, userName string, dev *securehistory.Device) error {
@@ -1801,8 +1961,31 @@ func (m *Manager) persistStateFull(
 	userName string,
 	dev *securehistory.Device,
 ) error {
+	return m.persistStateFullChecked(0, false, cookiesMap, plat, ns, ld, userID, userName, dev)
+}
+
+func (m *Manager) persistStateFullChecked(
+	expectedGen uint64,
+	requireActive bool,
+	cookiesMap map[string]string,
+	plat types.Platform,
+	ns *types.NativeSession,
+	ld *types.MessengerLoginDevice,
+	userID int64,
+	userName string,
+	dev *securehistory.Device,
+) error {
 	m.persistStateMu.Lock()
 	defer m.persistStateMu.Unlock()
+
+	if requireActive {
+		m.mu.RLock()
+		stillActive := m.loggedIn && m.sessionGen == expectedGen
+		m.mu.RUnlock()
+		if !stillActive {
+			return nil
+		}
+	}
 
 	var rawDev, rawNS, rawLD json.RawMessage
 	if dev != nil && dev.ID != "" {
@@ -1886,6 +2069,11 @@ func (m *Manager) syncCookiesIfChanged() {
 
 func (m *Manager) persistManagerState() error {
 	m.mu.RLock()
+	if !m.loggedIn {
+		m.mu.RUnlock()
+		return nil
+	}
+	gen := m.sessionGen
 	cli := m.cli
 	plat := m.platform
 	ns := cloneNativeSession(m.nativeSession)
@@ -1909,7 +2097,7 @@ func (m *Manager) persistManagerState() error {
 	if len(persisted) == 0 {
 		return nil
 	}
-	return m.persistStateFull(persisted, plat, ns, ld, userID, userName, dev)
+	return m.persistStateFullChecked(gen, true, persisted, plat, ns, ld, userID, userName, dev)
 }
 
 // RestoreHistoryPIN unlocks Meta's Labyrinth/Vesta encrypted history backup using the 6-digit PIN.
@@ -2087,12 +2275,19 @@ func (m *Manager) refreshEncryptedLatest(threadID int64) {
 	_, _, _ = m.loadEncryptedHistoryWithPublish(ctx, threadID, th, true, true)
 }
 
-func (m *Manager) loadEncryptedHistoryWithPublish(ctx context.Context, threadID int64, th *Thread, refreshLatest bool, publish bool) ([]Message, bool, error) {
-	m.mu.RLock()
+func (m *Manager) loadEncryptedHistoryWithPublish(ctx context.Context, threadID int64, th *Thread, refreshLatest bool, publish bool) (traceRows []Message, traceMore bool, traceErr error) {
+	if SyncTraceEnabled() {
+		finish := m.traceHistory("archive", threadID)
+		defer func() { finish(traceRows, traceMore, traceErr) }()
+	}
+	m.mu.Lock()
 	cli := m.cli
 	e2ee := m.e2eeCli
 	dev := m.historyDevice
 	userID := m.userID
+	gen := m.sessionGen
+	valid := func() bool { return m.sessionGen == gen && m.cli == cli && m.userID == userID && m.loggedIn }
+	isGroup := m.threads[threadID] != nil && m.threads[threadID].ThreadType == int64(table.ENCRYPTED_OVER_WA_GROUP)
 	var cursorTS int64
 	if refreshLatest {
 		cursorTS = time.Now().Add(time.Minute).UnixMilli()
@@ -2107,14 +2302,17 @@ func (m *Manager) loadEncryptedHistoryWithPublish(ctx context.Context, threadID 
 		}
 	}
 	m.historyTried[threadID] = true
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
+	if cli == nil {
+		return nil, false, ErrNotConnected
+	}
 	if dev == nil || dev.ID == "" {
 		return m.copyMessages(threadID), false, errors.New("unlock E2EE history with your 6-digit PIN first")
 	}
 
 	chatID := strconv.FormatInt(threadID, 10)
-	isGroup := th != nil && th.ThreadType == int64(table.ENCRYPTED_OVER_WA_GROUP)
+	_ = th
 
 	fetchCtx, cancel := context.WithTimeout(ctx, fetchMessagesWait*2)
 	defer cancel()
@@ -2123,6 +2321,10 @@ func (m *Manager) loadEncryptedHistoryWithPublish(ctx context.Context, threadID 
 		m.logger.Warn().Err(err).Int64("thread_id", threadID).Msg("Fetch E2EE archive failed")
 		if isInvalidHistoryDeviceErr(err) {
 			m.mu.Lock()
+			if !valid() {
+				m.mu.Unlock()
+				return nil, false, ErrNotConnected
+			}
 			m.historyDevice = nil
 			m.historyStatus = "pin_required"
 			m.mu.Unlock()
@@ -2143,6 +2345,10 @@ func (m *Manager) loadEncryptedHistoryWithPublish(ctx context.Context, threadID 
 		} else {
 			dev = updatedDev
 			m.mu.Lock()
+			if !valid() {
+				m.mu.Unlock()
+				return nil, false, ErrNotConnected
+			}
 			m.historyDevice = dev
 			m.mu.Unlock()
 			go func() {
@@ -2185,6 +2391,10 @@ func (m *Manager) loadEncryptedHistoryWithPublish(ctx context.Context, threadID 
 	wg.Wait()
 
 	m.mu.Lock()
+	if !valid() {
+		m.mu.Unlock()
+		return nil, false, ErrNotConnected
+	}
 	for _, msg := range decodedMsgs {
 		if msg != nil {
 			msg.SenderName = m.resolveSenderNameLocked(msg.SenderID, msg.IsSelf, msg.SenderName)
@@ -2198,10 +2408,11 @@ func (m *Manager) loadEncryptedHistoryWithPublish(ctx context.Context, threadID 
 		m.e2eeHasMore[threadID] = hasMore
 	}
 	curMore := m.e2eeHasMore[threadID]
+	result := m.historyResultLocked(threadID, decodedMsgs)
 	m.mu.Unlock()
 
 	m.schedulePersistCacheSnapshot()
-	return m.copyMessages(threadID), curMore, nil
+	return result, curMore, nil
 }
 
 func (m *Manager) decodeArchiveItem(
@@ -2255,6 +2466,11 @@ func (m *Manager) decodeArchiveItem(
 			}
 		}
 	}
+	m.mu.RLock()
+	if m.userID == userID && m.e2eeCli == e2ee {
+		ctx = m.downloadContext(ctx, m.sessionGen, threadID, msgID)
+	}
+	m.mu.RUnlock()
 	wa := m.extractWAContent(ctx, cli, e2ee, &decoded, archivePaths, msgID)
 	text := wa.text
 	if wa.isEmpty() {
@@ -2269,7 +2485,7 @@ func (m *Manager) decodeArchiveItem(
 	if ts <= 0 {
 		ts = meta.GetTimestampMS()
 	}
-	reactions, editedText := extractArchiveSupplementals(dm, msgID)
+	reactions, editedText, editedAtMs := extractArchiveSupplementals(dm, msgID)
 	if editedText != "" {
 		if (threadID == MetaAIMessengerID || senderID == MetaAIMessengerID) && senderID != userID {
 			editedText = cleanAIMarkdown(editedText)
@@ -2287,6 +2503,7 @@ func (m *Manager) decodeArchiveItem(
 		ThreadID:        threadID,
 		SenderID:        senderID,
 		Text:            text,
+		EditedAtMs:      editedAtMs,
 		Kind:            wa.kind,
 		CallType:        wa.callType,
 		CallMissed:      wa.callMissed,
@@ -2309,9 +2526,9 @@ func (m *Manager) decodeArchiveItem(
 	}
 }
 
-func extractArchiveSupplementals(dm *securehistory.DecryptedMessage, parentMsgID string) (map[string]string, string) {
+func extractArchiveSupplementals(dm *securehistory.DecryptedMessage, parentMsgID string) (map[string]string, string, int64) {
 	if dm == nil || len(dm.Supplementals) == 0 {
-		return nil, ""
+		return nil, "", 0
 	}
 	type latestReact struct {
 		ts    int64
@@ -2368,6 +2585,9 @@ func extractArchiveSupplementals(dm *securehistory.DecryptedMessage, parentMsgID
 			if edText == "" {
 				continue
 			}
+			if payloadTS := edit.GetTimestampMS(); payloadTS > 0 {
+				ts = payloadTS
+			}
 			if latestEditText == "" || ts >= latestEditTS {
 				latestEditText = edText
 				latestEditTS = ts
@@ -2386,7 +2606,7 @@ func extractArchiveSupplementals(dm *securehistory.DecryptedMessage, parentMsgID
 			out = nil
 		}
 	}
-	return out, latestEditText
+	return out, latestEditText, latestEditTS
 }
 
 func (m *Manager) registerHistoryWaiter(threadID int64) chan struct{} {
@@ -2723,6 +2943,10 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 			return nil, fmt.Errorf("%w: access to internal path is denied", ErrBadInput)
 		}
 	}
+	// Pin the originating session before file I/O and compression.
+	m.mu.RLock()
+	gen := m.sessionGen
+	m.mu.RUnlock()
 	media, err := readOutgoingMedia(filePath)
 	if err != nil {
 		return nil, err
@@ -2740,7 +2964,7 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 	}
 
 	m.mu.RLock()
-	if !m.loggedIn || m.cli == nil {
+	if !m.loggedIn || m.cli == nil || m.sessionGen != gen {
 		m.mu.RUnlock()
 		return nil, ErrNotLoggedIn
 	}
@@ -2758,11 +2982,16 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 	userName := m.userName
 	m.mu.RUnlock()
 
+	current := func() bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.loggedIn && m.sessionGen == gen && m.cli == cli && m.userID == userID
+	}
 	var msgID string
 	if isEncrypted {
 		if e2ee == nil || !e2eeReady || !e2ee.IsConnected() {
 			var waitErr error
-			e2ee, waitErr = m.waitForE2EE(ctx, 8*time.Second)
+			e2ee, waitErr = m.waitForE2EE(ctx, gen, 8*time.Second)
 			if waitErr != nil {
 				return nil, waitErr
 			}
@@ -2791,7 +3020,7 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 			User:   strconv.FormatInt(threadID, 10),
 			Server: server,
 		}
-		msgID = strconv.FormatInt(methods.GenerateEpochID(), 10)
+		msgID = newWAMessageID()
 		waMsg := &waConsumerApplication.ConsumerApplication{
 			Payload: &waConsumerApplication.ConsumerApplication_Payload{
 				Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
@@ -2801,7 +3030,7 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 				},
 			},
 		}
-		if _, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, &waMsgApplication.MessageApplication_Metadata{}, whatsmeow.SendRequestExtra{
+		if _, err := m.sendFBMessageForSession(ctx, gen, chatJID, waMsg, &waMsgApplication.MessageApplication_Metadata{}, whatsmeow.SendRequestExtra{
 			ID: msgID,
 		}); err != nil {
 			return nil, fmt.Errorf("send E2EE media: %w", err)
@@ -2809,6 +3038,9 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 	} else {
 		if err := cli.WaitUntilCanSendMessages(ctx, connectWaitTimeout); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrNotConnected, err)
+		}
+		if !current() {
+			return nil, ErrNotLoggedIn
 		}
 		var fbid int64
 		if nativeSession != nil && nativeSession.AccessToken != "" {
@@ -2852,6 +3084,9 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 		if cleanCap := strings.TrimSpace(caption); cleanCap != "" {
 			task.Text = cleanCap
 		}
+		if !current() {
+			return nil, ErrNotLoggedIn
+		}
 		resp, sendErr := cli.ExecuteTasks(ctx, task)
 		if sendErr != nil {
 			return nil, fmt.Errorf("send media: %w", sendErr)
@@ -2870,6 +3105,9 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 		}
 	}
 
+	if !current() {
+		return nil, ErrNotLoggedIn
+	}
 	ts := time.Now().UnixMilli()
 	msg := &Message{
 		ID:          msgID,
@@ -2886,7 +3124,10 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 			msg.ImagePath = saved
 		}
 	} else {
-		if media.isVoice || strings.HasPrefix(strings.ToLower(media.mimeType), "audio/") {
+		if media.isVoice {
+			msg.Kind = "voice"
+			msg.AudioDurationMs = int64(media.durationMS)
+		} else if strings.HasPrefix(strings.ToLower(media.mimeType), "audio/") {
 			msg.Kind = "audio"
 			msg.AudioDurationMs = int64(media.durationMS)
 		} else {
@@ -2901,11 +3142,15 @@ func (m *Manager) sendMediaInternal(ctx context.Context, threadID int64, filePat
 	}
 
 	m.mu.Lock()
+	if !m.loggedIn || m.sessionGen != gen || m.cli != cli || m.userID != userID {
+		m.mu.Unlock()
+		return nil, ErrNotLoggedIn
+	}
 	m.upsertMessageLocked(msg, false)
+	out := *msg
 	m.mu.Unlock()
 	m.schedulePersistCacheSnapshot()
 
-	out := *msg
 	return &out, nil
 }
 
@@ -3040,15 +3285,12 @@ func (m *Manager) MarkRead(ctx context.Context, threadID int64) error {
 		m.mu.Unlock()
 		return ErrThreadNotFound
 	}
-	watermark := th.LastActivityMs
-	for _, msg := range m.messages[threadID] {
-		if msg != nil && msg.TimestampMs > watermark {
-			watermark = msg.TimestampMs
-		}
+	// Inbox activity can describe a message whose row hasn't arrived yet.
+	watermark := th.SelfReadWatermarkMs
+	if messages := m.messages[threadID]; len(messages) > 0 {
+		watermark = max(watermark, messages[len(messages)-1].TimestampMs)
 	}
-	if watermark <= 0 {
-		watermark = time.Now().UnixMilli()
-	}
+	th.SelfReadWatermarkMs = watermark
 	if th.UnreadCount != 0 {
 		th.UnreadCount = 0
 		cp := *th
@@ -3145,7 +3387,7 @@ func (m *Manager) MarkRead(ctx context.Context, threadID int64) error {
 		return nil
 	}
 
-	if connected && cli != nil {
+	if connected && cli != nil && watermark > 0 {
 		if _, err := cli.ExecuteTasks(readCtx, &socket.ThreadMarkReadTask{
 			ThreadId:            threadID,
 			LastReadWatermarkTs: watermark,
@@ -3168,37 +3410,32 @@ func (m *Manager) Logs() string {
 	return m.logs.String()
 }
 
+// EventStreamID identifies the sequence space for this running daemon.
+func (m *Manager) EventStreamID() string { return m.eventStreamID }
+
 // WaitEvents returns events with Seq > sinceSeq, waiting up to timeout if none are ready.
 func (m *Manager) WaitEvents(ctx context.Context, sinceSeq uint64, timeout time.Duration) (uint64, []Event) {
+	// Subscribe before checking the cursor. A concurrent publish either
+	// appears in the snapshot or closes this channel.
+	m.mu.RLock()
+	ch := m.notify
+	m.mu.RUnlock()
 	if evts, cur, ok := m.eventsSince(sinceSeq); ok {
 		return cur, evts
 	}
-
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-
-	for {
-		m.mu.RLock()
-		ch := m.notify
-		m.mu.RUnlock()
-
-		select {
-		case <-ch:
-			if evts, cur, ok := m.eventsSince(sinceSeq); ok {
-				return cur, evts
-			}
-		case <-timer.C:
-			m.mu.RLock()
-			cur := m.seq
-			m.mu.RUnlock()
-			return cur, []Event{}
-		case <-ctx.Done():
-			m.mu.RLock()
-			cur := m.seq
-			m.mu.RUnlock()
-			return cur, []Event{}
-		}
+	select {
+	case <-ch:
+	case <-timer.C:
+	case <-ctx.Done():
 	}
+	// Never advance the cursor past events racing with timeout/cancellation.
+	evts, cur, _ := m.eventsSince(sinceSeq)
+	if evts == nil {
+		evts = []Event{}
+	}
+	return cur, evts
 }
 
 func (m *Manager) eventsSince(sinceSeq uint64) ([]Event, uint64, bool) {
@@ -3230,7 +3467,46 @@ func (m *Manager) eventsSince(sinceSeq uint64) ([]Event, uint64, bool) {
 	return out, cur, true
 }
 
-func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
+// ClaimMessageNotification gives the foreground UI and headless service one
+// shared delivery decision, including when either consumer starts polling.
+func (m *Manager) ClaimMessageNotification(seq uint64, threadID int64, messageID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := len(m.events) - 1; i >= 0; i-- {
+		event := &m.events[i]
+		if event.Seq < seq {
+			return false
+		}
+		if event.Seq != seq {
+			continue
+		}
+		if !event.Notify || event.notificationClaimed || event.Message == nil ||
+			event.Message.IsSelf || event.ThreadID != threadID || event.Message.ID != messageID {
+			return false
+		}
+		if thread := m.threads[threadID]; thread != nil && event.Message.TimestampMs <= thread.SelfReadWatermarkMs {
+			return false
+		}
+		event.notificationClaimed = true
+		return true
+	}
+	return false
+}
+
+// On success the caller holds m.mu for the validation and subsequent update.
+func (m *Manager) lockForLightspeedEvent(source *messagix.Client) bool {
+	m.mu.Lock()
+	if source != nil && (!m.loggedIn || m.cli != source) {
+		m.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (m *Manager) handleEvent(ctx context.Context, source *messagix.Client, rawEvt any) {
+	if SyncTraceEnabled() {
+		m.logger.Info().Type("event", rawEvt).Msg("[SYNC_TRACE] LS dispatch")
+	}
 	switch evt := rawEvt.(type) {
 	case *table.LSTable:
 		hasChanges := len(evt.LSInsertMessage) > 0 ||
@@ -3247,9 +3523,19 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 			len(evt.LSDeleteThread) > 0 ||
 			len(evt.LSMarkThreadRead) > 0 ||
 			len(evt.LSMarkThreadReadV2) > 0
-		m.mu.Lock()
+		if !m.lockForLightspeedEvent(source) {
+			return
+		}
+		if !hasChanges {
+			for _, receipt := range evt.LSUpdateReadReceipt {
+				if receipt.ContactId == m.userID {
+					hasChanges = true
+					break
+				}
+			}
+		}
 		cli := m.cli
-		m.ingestTableLocked(evt, false)
+		m.ingestLightspeedTableLocked(evt, false, messagix.IsUnsolicitedLightspeed(ctx), messagix.IsLightspeedCursorResume(ctx))
 		m.mu.Unlock()
 		if cli != nil {
 			cli.PostHandlePublishResponse(evt)
@@ -3258,7 +3544,9 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 			m.schedulePersistCacheSnapshot()
 		}
 	case *messagix.ConnectedEvent:
-		m.mu.Lock()
+		if !m.lockForLightspeedEvent(source) {
+			return
+		}
 		m.connected = true
 		m.lastError = ""
 		m.mu.Unlock()
@@ -3267,13 +3555,16 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 		go m.connectRPSignaling()
 		go m.backfillMissingAvatars(true)
 		go m.backfillMissingSnippets()
+		go m.repairCommunityMedia(0)
 		go m.fetchPendingPolls()
 		go m.resolveCommunityFolders()
 		go m.reportPresenceIfVisible()
 		go m.connectPresenceStream()
 		go m.syncCookiesIfChanged()
 	case *messagix.ReconnectedEvent:
-		m.mu.Lock()
+		if !m.lockForLightspeedEvent(source) {
+			return
+		}
 		m.connected = true
 		m.lastError = ""
 		needE2EE := m.e2eeCli == nil
@@ -3289,6 +3580,10 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 		if netDropRecent {
 			m.lastNetDropAt = time.Time{}
 		}
+		gen := m.sessionGen
+		m.logger.Info().Bool("missing", needE2EE).Bool("busy", e2eeBusy).
+			Bool("restarting", needE2EEReconnect).Bool("network_drop", netDropRecent).
+			Msg("E2EE check on Messenger reconnect")
 		needRTC := m.rtcSock == nil
 		needPresence := m.presenceSock == nil
 		presenceSock := m.presenceSock
@@ -3307,6 +3602,21 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 		} else if needE2EEReconnect {
 			go m.ReconnectE2EE()
 		}
+		time.AfterFunc(15*time.Second, func() {
+			m.mu.RLock()
+			defer m.mu.RUnlock()
+			if m.sessionGen != gen || !m.loggedIn || !m.connected {
+				return
+			}
+			socket := m.e2eeCli != nil && m.e2eeCli.IsConnected()
+			auth := m.e2eeCli != nil && m.e2eeCli.IsLoggedIn()
+			level := zerolog.InfoLevel
+			if !socket || !auth || !m.e2eeConnected {
+				level = zerolog.WarnLevel
+			}
+			m.logger.WithLevel(level).Bool("socket", socket).Bool("authenticated", auth).
+				Bool("manager_connected", m.e2eeConnected).Msg("E2EE state 15s after Messenger reconnect")
+		})
 		if needRTC {
 			go m.connectRPSignaling()
 		} else if kickRTC {
@@ -3320,7 +3630,9 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 		if evt.Err != nil {
 			errStr = evt.Err.Error()
 		}
-		m.mu.Lock()
+		if !m.lockForLightspeedEvent(source) {
+			return
+		}
 		m.connected = false
 		m.lastError = errStr
 		if isNetworkDropError(errStr) {
@@ -3340,10 +3652,12 @@ func (m *Manager) handleEvent(_ context.Context, rawEvt any) {
 			errors.Is(evt.Err, httpclient.ErrConsentRequired) ||
 			errors.Is(evt.Err, httpclient.ErrAccountSuspended)
 		if isAuthBlock {
-			m.tripAuthCircuitBreaker(errStr)
+			m.tripAuthCircuitBreaker(errStr, source)
 			return
 		}
-		m.mu.Lock()
+		if !m.lockForLightspeedEvent(source) {
+			return
+		}
 		m.connected = false
 		m.lastError = errStr
 		m.mu.Unlock()
@@ -3362,6 +3676,7 @@ func (m *Manager) pushEventLocked(ev Event) {
 	if ev.Thread != nil {
 		cp := *ev.Thread
 		cp.PeerNickname = m.resolvePeerNicknameLocked(ev.Thread)
+		cp.Snippet = m.threadPreviewLocked(&cp)
 		ev.Thread = &cp
 	}
 	if ev.Message != nil && ev.Message.SenderID != 0 {
@@ -3373,6 +3688,10 @@ func (m *Manager) pushEventLocked(ev Event) {
 	}
 	m.seq++
 	ev.Seq = m.seq
+	if SyncTraceEnabled() && ev.Message != nil {
+		m.logger.Info().Str("ref", syncRef(ev.Message.ID)).Uint64("seq", ev.Seq).
+			Str("event", ev.Type).Bool("self", ev.Message.IsSelf).Bool("notify", ev.Notify).Msg("[SYNC_TRACE] event queued")
+	}
 	m.events = append(m.events, ev)
 	if len(m.events) > maxBufferedEvents {
 		m.events = m.events[len(m.events)-maxBufferedEvents:]
@@ -4318,6 +4637,25 @@ func (m *Manager) resolveUnknownSenders(threadID int64) {
 }
 
 func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
+	m.ingestTableDeliveryLocked(tbl, isInitial, false)
+}
+
+func (m *Manager) ingestTableDeliveryLocked(tbl *table.LSTable, isInitial, push bool) {
+	m.ingestLightspeedTableLocked(tbl, isInitial, push, false)
+}
+
+func (m *Manager) ingestLightspeedTableLocked(tbl *table.LSTable, isInitial, push, catchup bool) {
+	if SyncTraceEnabled() {
+		start, seq := time.Now(), m.seq
+		defer func() {
+			m.logger.Info().Bool("initial", isInitial).Uint64("session", m.sessionGen).
+				Int("insert", len(tbl.LSInsertMessage)).Int("upsert", len(tbl.LSUpsertMessage)).
+				Int("replace", len(tbl.LSDeleteThenInsertMessage)).Int("delete", len(tbl.LSDeleteMessage)).
+				Int("ranges", len(tbl.LSInsertNewMessageRange)).Int("threads", len(tbl.LSDeleteThenInsertThread)).
+				Int("receipts", len(tbl.LSUpdateReadReceipt)).Uint64("events", m.seq-seq).
+				Int64("elapsed_ms", time.Since(start).Milliseconds()).Msg("[SYNC_TRACE] LS applied")
+		}()
+	}
 	for _, c := range tbl.LSDeleteThenInsertContact {
 		if c.Id == m.userID && strings.TrimSpace(c.Username) != "" {
 			m.userUsername = strings.TrimSpace(c.Username)
@@ -4722,6 +5060,9 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 
 	for _, rng := range tbl.LSInsertNewMessageRange {
 		key := m.mapThreadKeyLocked(rng.ThreadKey)
+		if page := m.historyFetch[key]; page != nil {
+			page.applyRange(rng.MinTimestampMs, rng.MinMessageId, rng.HasMoreBefore)
+		}
 		r, ok := m.ranges[key]
 		if !ok {
 			r = &msgRange{}
@@ -4740,6 +5081,9 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 		key := m.mapThreadKeyLocked(rng.ThreadKey)
 		if r, ok := m.ranges[key]; ok {
 			if rng.UnknownBool2 && !rng.UnknownBool3 {
+				if page := m.historyFetch[key]; page != nil {
+					page.hasMore = false
+				}
 				r.HasMoreBefore = false
 			}
 		}
@@ -4756,6 +5100,18 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 			Int("ls_snippets", len(tbl.LSUpdateThreadSnippet)).
 			Msg("[MSG_TRACE] LS table")
 	}
+	m.applyLightspeedSelfReadsLocked(tbl)
+	deliveries := m.lightspeedDeliveryInfoLocked(tbl, (push || catchup) && !isInitial)
+	ingest := func(wm *table.WrappedMessage) {
+		if wm == nil || wm.LSInsertMessage == nil {
+			return
+		}
+		tid := m.mapThreadKeyLocked(wm.ThreadKey)
+		info := deliveries[tid]
+		info.push = push
+		info.catchup = catchup
+		m.ingestWrappedMessageDeliveryLocked(wm, isInitial, info)
+	}
 	upserts, inserts := tbl.WrapMessages()
 	wrappedUpsertIDs := make(map[string]struct{}, len(tbl.LSUpsertMessage))
 	for _, um := range upserts {
@@ -4763,14 +5119,14 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 			if wm != nil && wm.MessageId != "" {
 				wrappedUpsertIDs[wm.MessageId] = struct{}{}
 			}
-			m.ingestWrappedMessageLocked(wm, isInitial)
+			ingest(wm)
 		}
 	}
 	for _, wm := range inserts {
 		if wm != nil && wm.MessageId != "" {
 			wrappedUpsertIDs[wm.MessageId] = struct{}{}
 		}
-		m.ingestWrappedMessageLocked(wm, isInitial)
+		ingest(wm)
 	}
 	for _, raw := range tbl.LSUpsertMessage {
 		if raw == nil || raw.MessageId == "" {
@@ -4786,7 +5142,7 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 				Str("msg_id", raw.MessageId).
 				Msg("[MSG_TRACE] LS orphan upsert")
 		}
-		m.ingestWrappedMessageLocked(&table.WrappedMessage{LSInsertMessage: raw.ToInsert(), IsUpsert: true}, isInitial)
+		ingest(&table.WrappedMessage{LSInsertMessage: raw.ToInsert(), IsUpsert: true})
 	}
 	for _, cta := range tbl.LSApplyAdminMessageCTAV2 {
 		m.applyAdminPollCTALocked(cta, isInitial)
@@ -4804,7 +5160,7 @@ func (m *Manager) ingestTableLocked(tbl *table.LSTable, isInitial bool) {
 		if ed == nil || ed.MessageID == "" || ed.Text == "" {
 			continue
 		}
-		m.applyMessageEditLocked(0, ed.MessageID, ed.Text, !isInitial)
+		m.applyMessageEditLocked(0, ed.MessageID, ed.Text, ed.EditCount, 0, !isInitial)
 	}
 	for _, cl := range tbl.LSClearPinnedMessages {
 		key := m.mapThreadKeyLocked(cl.ThreadKey)
@@ -5248,6 +5604,10 @@ func extractMetaAIRichText(xmaDataclass string) string {
 }
 
 func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial bool) {
+	m.ingestWrappedMessageDeliveryLocked(wm, isInitial, lightspeedDeliveryInfo{})
+}
+
+func (m *Manager) ingestWrappedMessageDeliveryLocked(wm *table.WrappedMessage, isInitial bool, delivery lightspeedDeliveryInfo) {
 	if wm == nil || wm.LSInsertMessage == nil || wm.ThreadKey <= 0 || wm.MessageId == "" {
 		if !isInitial {
 			m.logger.Warn().Bool("nil_wm", wm == nil).Msg("[MSG_TRACE] LS skipped: invalid message")
@@ -5256,6 +5616,13 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 	}
 	threadID := m.mapThreadKeyLocked(wm.ThreadKey)
 	text := wm.Text
+	th := m.threads[threadID]
+	community := th != nil && th.ThreadType == int64(table.COMMUNITY_GROUP)
+	if community && (strings.TrimSpace(text) == "" || isMediaPlaceholder(text)) {
+		if caption := communityPhotoCaption(wm); caption != "" {
+			text = caption
+		}
+	}
 	isMetaAI := (threadID == MetaAIMessengerID || wm.SenderId == MetaAIMessengerID) && wm.SenderId != m.userID
 	if isMetaAI {
 		text = cleanAIMarkdown(text)
@@ -5337,8 +5704,8 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 			}
 			break
 		}
-		if blob.PreviewUrl != "" {
-			imgURL = blob.PreviewUrl
+		if blob.PreviewUrl != "" || (community && blob.AttachmentType == table.AttachmentTypeImage && firstNonEmpty(blob.PreviewUrlLarge, blob.PreviewUrlFallback) != "") {
+			imgURL = firstNonEmpty(blob.PreviewUrl, blob.PreviewUrlLarge, blob.PreviewUrlFallback)
 			imgMime = blob.PreviewUrlMimeType
 			break
 		}
@@ -5444,6 +5811,15 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 			}
 			break
 		}
+		if community && xma.ActionUrl == "" && xma.CTA == nil && (xma.CaptionBodyText != "" || xma.AttachmentType == table.AttachmentTypeImage) {
+			if imgURL == "" {
+				imgURL = firstNonEmpty(xma.PreviewUrl, xma.ImageUrl, xma.PreviewUrlLarge)
+				imgMime = xma.PreviewUrlMimeType
+			}
+			if imgURL != "" {
+				continue
+			}
+		}
 		if isMetaAI {
 			for _, sg := range extractAISuggestions(xma) {
 				if !slices.Contains(suggestions, sg) {
@@ -5476,16 +5852,26 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 				continue
 			}
 		}
-		if xma.TitleText != "" || xma.ActionUrl != "" || xma.PreviewUrl != "" {
+		bestPreview := firstNonEmpty(
+			xma.PreviewUrlLarge,
+			xma.PreviewUrl,
+			xma.ImageUrl,
+			xma.PreviewUrlFallback,
+			xma.ImageUrlFallback,
+			xma.HeaderImageUrl,
+			xma.HeaderImageUrlFallback,
+		)
+		bestMime := firstNonEmpty(xma.PreviewUrlMimeType, xma.HeaderImageUrlMimeType, "image/jpeg")
+		if xma.TitleText != "" || xma.ActionUrl != "" || bestPreview != "" {
 			xmaURL = extractWrappedXMAURL(xma)
 			xmaTitle = xma.TitleText
 			xmaDesc = xma.SubtitleText
 			if xmaTitle == "" && xmaURL == "" && imgURL == "" && fileURL == "" {
-				imgURL = xma.PreviewUrl
-				imgMime = xma.PreviewUrlMimeType
+				imgURL = bestPreview
+				imgMime = bestMime
 			} else {
-				xmaPreviewURL = xma.PreviewUrl
-				xmaMime = xma.PreviewUrlMimeType
+				xmaPreviewURL = bestPreview
+				xmaMime = bestMime
 			}
 			break
 		}
@@ -5510,10 +5896,10 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 		m.logger.Info().
 			Int64("thread_id", threadID).
 			Str("msg_id", wm.MessageId).
-			Str("xma_title", xmaTitle).
-			Str("action_url", actionURL).
-			Str("cta_action", ctaAction).
-			Str("cta_native", ctaNative).
+			Int("xma_title_len", len(xmaTitle)).
+			Bool("has_action_url", actionURL != "").
+			Bool("has_cta_action", ctaAction != "").
+			Bool("has_cta_native", ctaNative != "").
 			Int64("target_id", targetID).
 			Str("xma_type1", xmaType1).
 			Str("content_type", contentType).
@@ -5619,6 +6005,7 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 		SenderID:        wm.SenderId,
 		SenderName:      senderName,
 		Text:            text,
+		EditCount:       wm.EditCount,
 		Kind:            kind,
 		CallType:        callType,
 		CallMissed:      callMissed,
@@ -5647,8 +6034,51 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 	if seen := m.msgSeen[threadID]; seen != nil {
 		_, alreadySeen = seen[msg.ID]
 	}
-	m.upsertMessageLocked(msg, !isInitial)
-	if !isInitial && !wm.IsUpsert && !alreadySeen && !msg.IsSelf {
+	group := th != nil && isLightspeedGroup(th.ThreadType)
+	page := m.historyFetch[threadID]
+	historical := delivery.isOlderRange(msg) || (page != nil && page.older(msg.TimestampMs, msg.ID)) ||
+		(delivery.evictedThrough > 0 && msg.TimestampMs <= delivery.evictedThrough)
+	unread := msg.IsSelf || msg.TimestampMs > delivery.readThrough
+	// Only an identified forward sync may reserve an unseen recent row for
+	// a later push. Startup snapshots and history never reserve a notification.
+	msg.AwaitingLightspeedPush = group && delivery.catchup && !isInitial && !alreadySeen &&
+		!historical && !msg.IsSelf && unread && !wm.IsAdminMessage && msg.Kind != "unsent" &&
+		delivery.previousTail > 0 && msg.TimestampMs > delivery.previousTail
+	live := delivery.push && !wm.IsUpsert
+	if delivery.push && wm.IsUpsert && !historical {
+		if group {
+			live = !wm.IsAdminMessage
+		} else if th != nil {
+			live = msg.TimestampMs > delivery.previousTail && th.UnreadCount > 0 && msg.TimestampMs >= th.LastActivityMs
+		}
+	}
+	awaitingPush := false
+	var prefetched *Message
+	if group && alreadySeen && live && !historical {
+		for _, existing := range m.messages[threadID] {
+			if existing.ID == msg.ID {
+				awaitingPush = existing.AwaitingLightspeedPush && existing.Kind != "unsent"
+				existing.AwaitingLightspeedPush = false
+				prefetched = existing
+				break
+			}
+		}
+	}
+	newDelivery := !isInitial && !historical && (!alreadySeen || awaitingPush) && live && msg.Kind != "unsent" && unread
+	if SyncTraceEnabled() && !isInitial {
+		m.logger.Info().Str("ref", syncRef(msg.ID)).Str("chat_ref", syncRef(strconv.FormatInt(threadID, 10))).
+			Bool("upsert", wm.IsUpsert).Bool("historical", historical).Bool("seen", alreadySeen).
+			Bool("group", group).Bool("awaited_push", awaitingPush).
+			Bool("push", delivery.push).Bool("live", live).Bool("self", msg.IsSelf).Bool("notify", newDelivery).
+			Int64("previous_tail_ms", delivery.previousTail).Int64("self_read_through_ms", delivery.readThrough).
+			Int64("age_ms", time.Now().UnixMilli()-msg.TimestampMs).Msg("[SYNC_TRACE] LS delivery decision")
+	}
+	m.upsertMessageLocked(msg, !isInitial, newDelivery && !alreadySeen)
+	if newDelivery && awaitingPush {
+		cp := cloneMessage(prefetched)
+		m.pushEventLocked(Event{Type: "message", ThreadID: threadID, Message: &cp, Notify: true})
+	}
+	if newDelivery && !msg.IsSelf {
 		if th := m.threads[threadID]; th != nil {
 			changed := false
 			if th.UnreadCount == 0 {
@@ -5688,14 +6118,19 @@ func (m *Manager) ingestWrappedMessageLocked(wm *table.WrappedMessage, isInitial
 		go m.resolveUnknownSenders(threadID)
 	}
 
-	if imgURL != "" && cachedImg == "" {
-		go m.asyncDownloadMessageAttachment(threadID, wm.MessageId, imgURL, "", imgMime, imgKey, "image")
+	if kind != "unsent" && imgURL != "" && cachedImg == "" {
+		target := "image"
+		if fileURL != "" {
+			// The bubble tracks the actual attachment, not its thumbnail.
+			target = "thumbnail"
+		}
+		go m.asyncDownloadMessageAttachmentForSession(threadID, wm.MessageId, imgURL, "", imgMime, imgKey, target, 0, m.sessionGen, m.userID)
 	}
-	if xmaPreviewURL != "" && cachedXMA == "" {
-		go m.asyncDownloadMessageAttachment(threadID, wm.MessageId, xmaPreviewURL, "", xmaMime, xmaKey, "link_preview")
+	if kind != "unsent" && xmaPreviewURL != "" && cachedXMA == "" {
+		go m.asyncDownloadMessageAttachmentForSession(threadID, wm.MessageId, xmaPreviewURL, "", xmaMime, xmaKey, "link_preview", 0, m.sessionGen, m.userID)
 	}
-	if fileURL != "" && cachedFile == "" {
-		go m.asyncDownloadMessageAttachment(threadID, wm.MessageId, fileURL, fileName, fileMime, fileKey, "file")
+	if kind != "unsent" && fileURL != "" && cachedFile == "" {
+		go m.asyncDownloadMessageAttachmentForSession(threadID, wm.MessageId, fileURL, fileName, fileMime, fileKey, "file", fileSize, m.sessionGen, m.userID)
 	}
 }
 
@@ -5771,6 +6206,7 @@ func (m *Manager) refreshUnencryptedLatest(threadID int64) {
 	gen := m.sessionGen
 	m.lastUnencRefresh[threadID] = time.Now()
 	m.mu.Unlock()
+	defer m.repairCommunityMedia(threadID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -5793,7 +6229,7 @@ func (m *Manager) refreshUnencryptedLatest(threadID int64) {
 			m.mu.Unlock()
 			return
 		}
-		m.ingestTableLocked(tbl, false)
+		m.ingestLightspeedTableLocked(tbl, false, false, true)
 		m.mu.Unlock()
 		m.schedulePersistCacheSnapshot()
 	}
@@ -5804,7 +6240,20 @@ func (m *Manager) asyncDownloadMessageAttachment(threadID int64, msgID, rawURL, 
 	gen := m.sessionGen
 	expectedUID := m.userID
 	m.mu.RUnlock()
+	m.asyncDownloadMessageAttachmentForSession(threadID, msgID, rawURL, fileName, mimeType, cacheKey, target, 0, gen, expectedUID)
+}
 
+func (m *Manager) asyncDownloadMessageAttachmentForSession(threadID int64, msgID, rawURL, fileName, mimeType, cacheKey, target string, fileSize int64, gen uint64, expectedUID int64) {
+	m.mu.RLock()
+	current := m.sessionGen == gen && m.userID == expectedUID
+	m.mu.RUnlock()
+	if !current {
+		return
+	}
+	ctx := context.Background()
+	if target == "file" || target == "image" {
+		ctx = m.lightspeedDownloadContext(ctx, gen, threadID, msgID, target, fileSize)
+	}
 	var localPath string
 	backoffs := []time.Duration{0, 1500 * time.Millisecond, 4 * time.Second}
 	for attempt, wait := range backoffs {
@@ -5818,9 +6267,9 @@ func (m *Manager) asyncDownloadMessageAttachment(threadID int64, msgID, rawURL, 
 			}
 		}
 		if target == "file" {
-			localPath = m.downloadHTTPFile(context.Background(), rawURL, fileName, mimeType, cacheKey)
+			localPath = m.downloadHTTPFile(ctx, rawURL, fileName, mimeType, cacheKey)
 		} else {
-			localPath = m.downloadHTTPImage(context.Background(), rawURL, mimeType, cacheKey)
+			localPath = m.downloadHTTPImage(ctx, rawURL, mimeType, cacheKey)
 		}
 		if localPath != "" {
 			break
@@ -5828,6 +6277,10 @@ func (m *Manager) asyncDownloadMessageAttachment(threadID int64, msgID, rawURL, 
 		if attempt < len(backoffs)-1 {
 			m.logger.Debug().Str("key", cacheKey).Int("attempt", attempt+1).Msg("Retrying message attachment download")
 		}
+	}
+	if SyncTraceEnabled() && target == "file" {
+		m.logger.Info().Str("ref", syncRef(msgID)).Bool("saved", localPath != "").
+			Msg("[SYNC_TRACE] LS file download finished")
 	}
 	if localPath == "" {
 		return
@@ -5840,6 +6293,9 @@ func (m *Manager) asyncDownloadMessageAttachment(threadID int64, msgID, rawURL, 
 	var updated *Message
 	for _, existing := range m.messages[threadID] {
 		if existing.ID == msgID {
+			if existing.Kind == "unsent" {
+				break
+			}
 			switch target {
 			case "link_preview":
 				existing.LinkImagePath = localPath
@@ -5960,6 +6416,12 @@ func isAudioMessage(msg *Message) bool {
 		strings.HasSuffix(lowerName, ".aac")
 }
 
+func isVoiceMessage(msg *Message) bool {
+	name := strings.ToLower(strings.TrimSpace(msg.FileName))
+	return msg.Kind == "voice" || (isAudioMessage(msg) &&
+		(name == "voice message" || strings.HasPrefix(name, "voice_note.")))
+}
+
 func messageSnippet(msg *Message) string {
 	if msg == nil {
 		return ""
@@ -5970,7 +6432,7 @@ func messageSnippet(msg *Message) string {
 	if msg.Kind == "call" {
 		return formatCallSummary(msg.CallType == "video", msg.CallMissed, false, 0)
 	}
-	if isAudioMessage(msg) {
+	if isVoiceMessage(msg) {
 		if msg.AudioDurationMs >= 500 {
 			sec := int((msg.AudioDurationMs + 500) / 1000)
 			return fmt.Sprintf("🎤 Voice message (%d:%02d)", sec/60, sec%60)
@@ -5980,7 +6442,7 @@ func messageSnippet(msg *Message) string {
 	if msg.FileName != "" {
 		return "[File] " + msg.FileName
 	}
-	if msg.FilePath != "" {
+	if msg.FilePath != "" || msg.Kind == "audio" {
 		return "[File]"
 	}
 	if msg.ImagePath != "" {
@@ -6024,6 +6486,11 @@ func (m *Manager) refreshThreadSnippetFromMsgLocked(msg *Message, publish bool) 
 	}
 	if snippet := messageSnippet(msg); snippet != "" && th.Snippet != snippet {
 		th.Snippet = snippet
+		changed = true
+	}
+	// The raw snippet can stay the same when metadata arrives for the latest
+	// message. Publish if that metadata changes how the inbox should show it.
+	if isLatest && m.threadPreviewLocked(th) != th.Snippet {
 		changed = true
 	}
 	if changed && publish {
@@ -6091,7 +6558,7 @@ func (m *Manager) markMessageUnsentLocked(threadID int64, messageID string, publ
 	return false
 }
 
-func (m *Manager) applyMessageEditLocked(threadID int64, messageID, newText string, publish bool) bool {
+func (m *Manager) applyMessageEditLocked(threadID int64, messageID, newText string, editCount, editedAtMs int64, publish bool) bool {
 	if messageID == "" || newText == "" {
 		return false
 	}
@@ -6100,17 +6567,23 @@ func (m *Manager) applyMessageEditLocked(threadID int64, messageID, newText stri
 			if msg == nil || msg.ID != messageID {
 				continue
 			}
-			if msg.Kind == "unsent" {
+			if msg.Kind == "unsent" || (editCount > 0 && editCount < msg.EditCount) ||
+				(editedAtMs > 0 && editedAtMs < msg.EditedAtMs) {
 				return false
 			}
 			edText := newText
 			if (tid == MetaAIMessengerID || msg.SenderID == MetaAIMessengerID) && !msg.IsSelf {
 				edText = cleanAIMarkdown(edText)
 			}
-			if msg.Text == edText {
+			if editCount == 0 && editedAtMs == 0 {
+				editCount = 1
+			}
+			if msg.Text == edText && editCount <= msg.EditCount && editedAtMs <= msg.EditedAtMs {
 				return false
 			}
 			msg.Text = edText
+			msg.EditCount = max(msg.EditCount, editCount)
+			msg.EditedAtMs = max(msg.EditedAtMs, editedAtMs)
 			m.refreshThreadSnippetFromMsgLocked(msg, publish)
 			if publish {
 				cp := cloneMessage(msg)
@@ -6164,8 +6637,12 @@ func (m *Manager) backfillRepliesToMsgLocked(target *Message, publish bool) {
 	}
 }
 
-func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
+func (m *Manager) upsertMessageLocked(msg *Message, publish bool, notify ...bool) {
+	shouldNotify := len(notify) > 0 && notify[0]
 	m.enrichCallMessageDurationLocked(msg)
+	if page := m.historyFetch[msg.ThreadID]; page != nil {
+		page.add(msg)
+	}
 	if m.messages == nil {
 		m.messages = make(map[int64][]*Message)
 	}
@@ -6197,12 +6674,21 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 				return
 			}
 			changed := false
+			if strings.TrimSpace(existing.Text) == "" && existing.ImagePath == "" && existing.FilePath == "" && msg.Text == "[image]" {
+				existing.Text = msg.Text
+				changed = true
+			}
 			if existing.Kind == "call" && !existing.CallMissed && !hasCallDuration(existing.Text) && hasCallDuration(msg.Text) {
 				existing.Text = msg.Text
 				changed = true
 			}
-			if existing.Kind != "unsent" && existing.Kind != "call" && msg.Text != "" && !isMediaPlaceholder(msg.Text) && msg.Text != existing.Text {
+			acceptText := (existing.EditCount == 0 && existing.EditedAtMs == 0) ||
+				msg.EditCount > existing.EditCount || msg.EditedAtMs > existing.EditedAtMs
+			if acceptText && existing.Kind != "call" && msg.Text != "" && !isMediaPlaceholder(msg.Text) &&
+				(msg.Text != existing.Text || msg.EditCount > existing.EditCount || msg.EditedAtMs > existing.EditedAtMs) {
 				existing.Text = msg.Text
+				existing.EditCount = max(existing.EditCount, msg.EditCount)
+				existing.EditedAtMs = max(existing.EditedAtMs, msg.EditedAtMs)
 				changed = true
 			}
 			if strings.HasPrefix(msg.Text, "[Poll]") && msg.Text != existing.Text {
@@ -6340,21 +6826,33 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 	}
 	seen[msg.ID] = struct{}{}
 
-	list := append(m.messages[msg.ThreadID], msg)
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].TimestampMs != list[j].TimestampMs {
-			return list[i].TimestampMs < list[j].TimestampMs
+	msgLess := func(a, b *Message) bool {
+		if a.TimestampMs != b.TimestampMs {
+			return a.TimestampMs < b.TimestampMs
 		}
-		return list[i].ID < list[j].ID
-	})
+		return a.ID < b.ID
+	}
+	list := m.messages[msg.ThreadID]
+	if n := len(list); n == 0 || !msgLess(msg, list[n-1]) {
+		list = append(list, msg)
+	} else {
+		idx := sort.Search(n, func(i int) bool { return msgLess(msg, list[i]) })
+		list = append(list, nil)
+		copy(list[idx+1:], list[idx:])
+		list[idx] = msg
+	}
 	capLen := maxMessagesPerChat
 	if m.historyCap != nil && m.historyCap[msg.ThreadID] > capLen {
 		capLen = m.historyCap[msg.ThreadID]
 	}
 	if len(list) > capLen {
 		dropped := list[:len(list)-capLen]
-		for _, d := range dropped {
+		if th := m.threads[msg.ThreadID]; th != nil {
+			th.EvictedMessageThroughMs = max(th.EvictedMessageThroughMs, dropped[len(dropped)-1].TimestampMs)
+		}
+		for i, d := range dropped {
 			delete(seen, d.ID)
+			dropped[i] = nil
 		}
 		list = list[len(list)-capLen:]
 		if r := m.ranges[msg.ThreadID]; r != nil && len(list) > 0 && list[0] != nil {
@@ -6365,8 +6863,10 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 			}
 		}
 		if publish {
+			_, retained := seen[msg.ID]
 			m.logger.Info().
 				Int64("tid", msg.ThreadID).
+				Bool("incoming_evicted", !retained).
 				Int("evicted", len(dropped)).
 				Int("kept", len(list)).
 				Msg("[MSG_TRACE] upsert evicted")
@@ -6387,7 +6887,7 @@ func (m *Manager) upsertMessageLocked(msg *Message, publish bool) {
 
 	if publish {
 		cp := cloneMessage(msg)
-		m.pushEventLocked(Event{Type: "message", ThreadID: msg.ThreadID, Message: &cp})
+		m.pushEventLocked(Event{Type: "message", ThreadID: msg.ThreadID, Message: &cp, Notify: shouldNotify})
 		m.logger.Info().
 			Int64("tid", msg.ThreadID).
 			Str("msg_id", msg.ID).

@@ -45,7 +45,7 @@ Sheet {
         imageUrl = url ? url : "";
         isGif = imageUrl.toLowerCase().indexOf(".gif") >= 0;
         if (isGif) {
-            var safeSrc = imageUrl.replace(/'/g, "%27");
+            var safeSrc = imageUrl.replace(/&/g, "&amp;").replace(/'/g, "%27");
             gifWebView.loadHtml(
                 "<!doctype html><html><body style='margin:0;background:#000;display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;-webkit-justify-content:center;justify-content:center;width:100vw;height:100vh;overflow:hidden;'><img src='"
                 + safeSrc + "' style='max-width:100%;max-height:100%;object-fit:contain;'/></body></html>",

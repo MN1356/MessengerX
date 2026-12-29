@@ -202,14 +202,25 @@ static void request_device_unlock(void)
 
 static void write_action(const char *action_path, const char *action)
 {
-    FILE *f = fopen(action_path, "w");
+    char tmp_path[512];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", action_path, (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
+        return;
+    }
+    FILE *f = fopen(tmp_path, "w");
     if (!f) {
-        logf_msg("write_action open %s failed errno=%d", action_path, errno);
+        logf_msg("write_action open %s failed errno=%d", tmp_path, errno);
         return;
     }
     fprintf(f, "%s\n", action);
+    fflush(f);
     fclose(f);
-    chmod(action_path, 0666);
+    chmod(tmp_path, 0666);
+    if (rename(tmp_path, action_path) != 0) {
+        logf_msg("write_action rename %s -> %s failed errno=%d", tmp_path, action_path, errno);
+        unlink(tmp_path);
+        return;
+    }
     logf_msg("action written: %s", action);
 }
 
@@ -419,7 +430,7 @@ static int measure_text_width(FT_Face face, int px_size, const char *text)
     while (*p) {
         uint32_t cp = utf8_next(&p);
         if (cp == 0) break;
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) == 0) {
+        if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT) == 0) {
             width += (int)(face->glyph->advance.x >> 6);
         }
     }
@@ -665,19 +676,24 @@ static void load_avatar_image(LoadedAvatar *av, const char *path)
     img.flags = IMG_FORMAT;
     img.format = IMG_FMT_PKLE_ARGB8888;
     int rc = img_load_file(ilib, path, NULL, &img);
-    if (rc == IMG_ERR_OK && (img.flags & IMG_DIRECT) && img.access.direct.data && img.w > 0 && img.h > 0) {
+    if (rc == IMG_ERR_OK && (img.flags & IMG_DIRECT) && img.access.direct.data &&
+        img.w > 0 && img.h > 0 && img.w <= 4096 && img.h <= 4096) {
         size_t row_bytes = (size_t)img.w * 4;
-        unsigned char *copy = (unsigned char *)malloc(row_bytes * (size_t)img.h);
-        if (copy) {
-            for (unsigned y = 0; y < img.h; y++) {
-                memcpy(copy + y * row_bytes,
-                       img.access.direct.data + (size_t)y * (size_t)img.access.direct.stride,
-                       row_bytes);
+        if ((size_t)img.access.direct.stride < row_bytes) {
+            logf_msg("avatar invalid stride=%u row_bytes=%u", (unsigned)img.access.direct.stride, (unsigned)row_bytes);
+        } else {
+            unsigned char *copy = (unsigned char *)malloc(row_bytes * (size_t)img.h);
+            if (copy) {
+                for (unsigned y = 0; y < img.h; y++) {
+                    memcpy(copy + y * row_bytes,
+                           img.access.direct.data + (size_t)y * (size_t)img.access.direct.stride,
+                           row_bytes);
+                }
+                av->w = (int)img.w;
+                av->h = (int)img.h;
+                av->bgra = copy;
+                logf_msg("avatar loaded %dx%d from %s", av->w, av->h, path);
             }
-            av->w = (int)img.w;
-            av->h = (int)img.h;
-            av->bgra = copy;
-            logf_msg("avatar loaded %dx%d from %s", av->w, av->h, path);
         }
     } else {
         logf_msg("avatar load failed rc=%d path=%s", rc, path);
@@ -1259,8 +1275,10 @@ int main(int argc, char *argv[])
             }
         }
 
-        /* Drain pending Screen events with 120ms wait */
-        while (screen_get_event(ctx, ev, 120000000ULL) == 0) {
+        /* Wait up to 120ms for first event, then drain queued events non-blocking and break immediately on dirty/stop */
+        uint64_t ev_timeout = 120000000ULL;
+        while (!g_stop && !dirty && screen_get_event(ctx, ev, ev_timeout) == 0) {
+            ev_timeout = 0ULL;
             int ev_type = SCREEN_EVENT_NONE;
             screen_get_event_property_iv(ev, SCREEN_PROPERTY_TYPE, &ev_type);
             if (ev_type == SCREEN_EVENT_NONE) {

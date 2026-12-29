@@ -4,6 +4,7 @@
 #include <QMap>
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 
 class HubIntegration : public QObject
 {
@@ -36,6 +37,7 @@ public:
     static const char *ACTION_DELETE;
 
     static bool isPlaceholderTitle(const QString &title);
+    static QString formatNotificationBody(const QVariantMap &msg);
     static QString publicAssetPath();
     static void ensureNotificationDefaults();
 

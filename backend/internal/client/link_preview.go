@@ -16,9 +16,10 @@ const (
 	linkPreviewTimeout      = 6 * time.Second
 	linkPreviewMaxHTMLBytes = 128 << 10 // 128 KiB
 	linkPreviewMaxImgBytes  = 1536 << 10 // 1.5 MiB
-	linkPreviewMaxRedirects = 3
+	linkPreviewMaxRedirects = 5
 	linkPreviewConcurrency  = 3
 	linkPreviewBatchLimit   = 20
+	linkPreviewMaxCache     = 256
 )
 
 type linkPreviewData struct {
@@ -29,9 +30,10 @@ type linkPreviewData struct {
 }
 
 type linkPreviewTarget struct {
-	threadID int64
-	msgID    string
-	rawURL   string
+	threadID   int64
+	msgID      string
+	rawURL     string
+	sessionGen uint64
 }
 
 var (
@@ -73,15 +75,26 @@ var linkPreviewHTTPClient = &http.Client{
 			}
 			var safeIP net.IP
 			for _, ipAddr := range ips {
-				if !isBlockedPreviewIP(ipAddr.IP) {
-					safeIP = ipAddr.IP
+				if ip4 := ipAddr.IP.To4(); ip4 != nil && !isBlockedPreviewIP(ip4) {
+					safeIP = ip4
 					break
+				}
+			}
+			if safeIP == nil {
+				for _, ipAddr := range ips {
+					if !isBlockedPreviewIP(ipAddr.IP) {
+						safeIP = ipAddr.IP
+						break
+					}
 				}
 			}
 			if safeIP == nil {
 				return nil, net.InvalidAddrError("blocked IP address")
 			}
 			dialer := &net.Dialer{Timeout: 5 * time.Second}
+			if safeIP.To4() != nil {
+				return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(safeIP.String(), port))
+			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
 		},
 	},
@@ -237,6 +250,14 @@ func (m *Manager) initLinkPreviewLocked() {
 	}
 }
 
+func (m *Manager) resetLinkPreviews() {
+	m.linkPreviewMu.Lock()
+	m.linkPreviewCache = make(map[string]*linkPreviewData)
+	m.linkPreviewInFlight = make(map[string]bool)
+	m.linkPreviewWaiters = make(map[string][]linkPreviewTarget)
+	m.linkPreviewMu.Unlock()
+}
+
 func (m *Manager) applyLinkPreview(targets []linkPreviewTarget, data *linkPreviewData) {
 	if data == nil || data.Failed || len(targets) == 0 {
 		return
@@ -246,7 +267,15 @@ func (m *Manager) applyLinkPreview(targets []linkPreviewTarget, data *linkPrevie
 	}
 	anyChanged := false
 	m.mu.Lock()
+	if !m.loggedIn {
+		m.mu.Unlock()
+		return
+	}
+	curGen := m.sessionGen
 	for _, t := range targets {
+		if t.sessionGen != 0 && t.sessionGen != curGen {
+			continue
+		}
 		for _, existing := range m.messages[t.threadID] {
 			if existing.ID != t.msgID {
 				continue
@@ -282,6 +311,21 @@ func (m *Manager) applyLinkPreview(targets []linkPreviewTarget, data *linkPrevie
 	}
 }
 
+func linkPreviewUserAgent(rawURL string) string {
+	const defaultUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return defaultUA
+	}
+	host := strings.ToLower(parsed.Hostname())
+	for _, domain := range []string{"facebook.com", "fb.watch", "fb.com", "instagram.com", "threads.net"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return "facebookexternalhit/1.1"
+		}
+	}
+	return defaultUA
+}
+
 func (m *Manager) fetchAndCacheLinkPreview(rawURL string) *linkPreviewData {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -290,7 +334,7 @@ func (m *Manager) fetchAndCacheLinkPreview(rawURL string) *linkPreviewData {
 	if err != nil {
 		return &linkPreviewData{Failed: true}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", linkPreviewUserAgent(rawURL))
 	req.Header.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "vi,en;q=0.9")
 
@@ -359,7 +403,14 @@ func (m *Manager) scheduleLinkPreview(threadID int64, msgID, rawURL string) {
 		return
 	}
 	cacheURL := parsed.String()
-	target := linkPreviewTarget{threadID: threadID, msgID: msgID, rawURL: rawURL}
+	m.mu.RLock()
+	loggedIn := m.loggedIn
+	gen := m.sessionGen
+	m.mu.RUnlock()
+	if !loggedIn {
+		return
+	}
+	target := linkPreviewTarget{threadID: threadID, msgID: msgID, rawURL: rawURL, sessionGen: gen}
 
 	m.linkPreviewMu.Lock()
 	m.initLinkPreviewLocked()
@@ -384,14 +435,25 @@ func (m *Manager) scheduleLinkPreview(threadID int64, msgID, rawURL string) {
 		data := m.fetchAndCacheLinkPreview(cacheURL)
 		<-sem
 
+		m.mu.RLock()
+		stillSameSession := m.loggedIn && m.sessionGen == gen
+		m.mu.RUnlock()
+
 		m.linkPreviewMu.Lock()
-		m.linkPreviewCache[cacheURL] = data
+		if stillSameSession {
+			if len(m.linkPreviewCache) >= linkPreviewMaxCache {
+				m.linkPreviewCache = make(map[string]*linkPreviewData)
+			}
+			m.linkPreviewCache[cacheURL] = data
+		}
 		delete(m.linkPreviewInFlight, cacheURL)
 		waiters := m.linkPreviewWaiters[cacheURL]
 		delete(m.linkPreviewWaiters, cacheURL)
 		m.linkPreviewMu.Unlock()
 
-		m.applyLinkPreview(waiters, data)
+		if stillSameSession {
+			m.applyLinkPreview(waiters, data)
+		}
 	}()
 }
 

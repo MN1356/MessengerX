@@ -29,7 +29,11 @@ func main() {
 	dataDir := flag.String("data", "./data", "directory for persisted session state")
 	flag.Parse()
 
-	logs := logbuf.New(120)
+	lines := 120
+	if client.SyncTraceEnabled() {
+		lines = 1200
+	}
+	logs := logbuf.New(lines)
 	mw := zerolog.MultiLevelWriter(os.Stderr, logs)
 	logger := zerolog.New(mw).With().Timestamp().Logger().Level(zerolog.InfoLevel)
 	installBB10DNSFallback(logger)
@@ -81,6 +85,9 @@ func main() {
 		logger.Warn().Err(err).Msg("Failed to load saved session on startup")
 	}
 	startupCtx, startupCancel := context.WithCancel(context.Background())
+	if client.SyncTraceEnabled() {
+		go mgr.RunSyncTrace(startupCtx)
+	}
 	if savedState != nil {
 		go func(ctx context.Context) {
 			backoff := 5 * time.Second

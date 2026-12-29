@@ -4,13 +4,16 @@
 #include <bb/system/CardDoneMessage>
 #include <bb/system/InvokeManager>
 #include <bb/system/InvokeRequest>
+#include <bb/system/InvokeTargetReply>
 #include <bps/geolocation.h>
+#include <QAtomicInt>
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QNetworkReply>
+#include <QPointer>
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
@@ -54,16 +57,7 @@ void Backend::uploadVoiceFile(const QString &path, int durMs)
         return;
     }
 
-    m_voiceLastSentPath = path;
-    setBusy(true);
-    m_chatError.clear();
-    emit activeThreadChanged();
-    QVariantMap body;
-    body.insert("path", path);
-    body.insert("is_voice", true);
-    body.insert("duration_ms", durMs);
-    QNetworkReply *reply = postJson("/threads/" + m_activeThreadId + "/send-media", body);
-    connect(reply, SIGNAL(finished()), this, SLOT(onSendMediaFinished()));
+    queueMedia(QStringList() << path, QString(), false, durMs);
 }
 
 void Backend::stopVoiceForPreview()
@@ -234,7 +228,10 @@ void Backend::captureCameraPhoto()
     req.setAction("bb.action.CAPTURE");
     req.setData("photo");
     m_waitingCameraPhoto = true;
-    m_invoke->invoke(req);
+    bb::system::InvokeTargetReply *reply = m_invoke->invoke(req);
+    if (reply) {
+        connect(reply, SIGNAL(finished()), reply, SLOT(deleteLater()));
+    }
 }
 
 void Backend::onChildCardDone(const bb::system::CardDoneMessage &message)
@@ -417,7 +414,8 @@ bool decodeOggOpusToWav(const QString &srcPath, const QString &wavPath)
     quint32 totalPcmBytes = 0;
     QByteArray packet;
 
-    const QString tmpPath = wavPath + ".tmp";
+    static QAtomicInt s_tmpSeq(0);
+    const QString tmpPath = wavPath + ".tmp." + QString::number(s_tmpSeq.fetchAndAddRelaxed(1));
     QFile outFile(tmpPath);
     bool outOpen = false;
     unsigned char hdr[44];
@@ -556,7 +554,7 @@ class AudioDecodeWorker : public QThread
 {
 public:
     AudioDecodeWorker(QObject *owner, const QString &rawPath, const QString &title, const QString &srcPath, const QString &wavPath)
-        : QThread(owner)
+        : QThread(0)
         , m_owner(owner)
         , m_rawPath(rawPath)
         , m_title(title)
@@ -570,20 +568,20 @@ protected:
     {
         const bool ok = decodeOggOpusToWav(m_srcPath, m_wavPath);
         const QString uri = QUrl::fromLocalFile(ok ? m_wavPath : m_srcPath).toString();
-        if (m_owner) {
+        QObject *owner = m_owner.data();
+        if (owner) {
             QMetaObject::invokeMethod(
-                m_owner,
+                owner,
                 "onAudioDecoded",
                 Qt::QueuedConnection,
                 Q_ARG(QString, m_rawPath),
                 Q_ARG(QString, m_title),
                 Q_ARG(QString, uri));
         }
-        deleteLater();
     }
 
 private:
-    QObject *m_owner;
+    QPointer<QObject> m_owner;
     QString m_rawPath;
     QString m_title;
     QString m_srcPath;
@@ -622,6 +620,7 @@ void Backend::preparePlayableAudioAsync(const QString &filePath, const QString &
                 return;
             }
             AudioDecodeWorker *worker = new AudioDecodeWorker(this, filePath.trimmed(), title, clean, wavPath);
+            connect(worker, SIGNAL(finished()), worker, SLOT(deleteLater()));
             worker->start();
             return;
         }

@@ -135,11 +135,10 @@ func (fs *FileStore) LoadOrCreateDevice(log waLog.Logger) (*store.Device, bool, 
 		}
 	}
 
-	regBytes := make([]byte, 4)
-	if _, err := rand.Read(regBytes); err != nil {
+	nBig, err := rand.Int(rand.Reader, big.NewInt(1<<31-1))
+	if err != nil {
 		return nil, false, fmt.Errorf("rand regid: %w", err)
 	}
-	nBig, _ := rand.Int(rand.Reader, big.NewInt(1<<31-1))
 	adv := make([]byte, 32)
 	if _, err := rand.Read(adv); err != nil {
 		return nil, false, fmt.Errorf("rand adv: %w", err)
@@ -197,12 +196,11 @@ func (fs *FileStore) stopFlushTimerLocked() {
 
 func (fs *FileStore) saveDebouncedLocked() error {
 	fs.dirty = true
-	if fs.flushTimer != nil {
-		fs.flushTimer.Stop()
+	if fs.flushTimer == nil {
+		fs.flushTimer = time.AfterFunc(fileStoreFlushDelay, func() {
+			_ = fs.Flush()
+		})
 	}
-	fs.flushTimer = time.AfterFunc(fileStoreFlushDelay, func() {
-		_ = fs.Flush()
-	})
 	return nil
 }
 
@@ -445,6 +443,8 @@ func (fs *FileStore) PutDevice(_ context.Context, dev *store.Device) error {
 func (fs *FileStore) DeleteDevice(_ context.Context, _ *store.Device) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	fs.stopFlushTimerLocked()
+	fs.dirty = false
 	fs.data = emptyStoreData()
 	err := os.Remove(fs.path)
 	if errors.Is(err, os.ErrNotExist) {

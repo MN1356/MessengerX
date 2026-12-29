@@ -58,6 +58,7 @@ class Backend : public QObject
     Q_PROPERTY(QString userInitials READ userInitials NOTIFY stateChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY stateChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap downloads READ downloads NOTIFY downloadsChanged)
     Q_PROPERTY(QString activeThreadId READ activeThreadId NOTIFY activeThreadChanged)
     Q_PROPERTY(QString activeThreadName READ activeThreadName NOTIFY activeThreadChanged)
     Q_PROPERTY(QString activeThreadAvatarUrl READ activeThreadAvatarUrl NOTIFY activeThreadChanged)
@@ -117,7 +118,9 @@ class Backend : public QObject
     Q_PROPERTY(bool appLocked READ appLocked NOTIFY appLockChanged)
     Q_PROPERTY(int appLockAutoSeconds READ appLockAutoSeconds WRITE setAppLockAutoSeconds NOTIFY appLockChanged)
     Q_PROPERTY(int fontSizeLevel READ fontSizeLevel WRITE setFontSizeLevel NOTIFY fontSizeLevelChanged)
-    Q_PROPERTY(double chatFontPt READ chatFontPt NOTIFY fontSizeLevelChanged)
+    Q_PROPERTY(int messageFontPercent READ messageFontPercent NOTIFY fontSizeLevelChanged)
+    Q_PROPERTY(int menuFontSizeLevel READ menuFontSizeLevel WRITE setMenuFontSizeLevel NOTIFY menuFontSizeLevelChanged)
+    Q_PROPERTY(int menuFontPercent READ menuFontPercent NOTIFY menuFontSizeLevelChanged)
     Q_PROPERTY(bool showArchived READ showArchived WRITE setShowArchived NOTIFY archivedChanged)
     Q_PROPERTY(int archivedCount READ archivedCount NOTIFY archivedChanged)
     Q_PROPERTY(bool showRequests READ showRequests WRITE setShowRequests NOTIFY requestsChanged)
@@ -246,6 +249,8 @@ public:
     QString updateStatusText() const;
     QString statusText() const;
     QString lastError() const;
+    Q_INVOKABLE bool hasMessageRow(const QString &id) const { return m_messageIds.contains(id); }
+    QVariantMap downloads() const { return m_downloads; }
     QString activeThreadId() const;
     QString activeThreadName() const;
     QString activeThreadAvatarUrl() const;
@@ -302,7 +307,9 @@ public:
     bool isPassport() const;
     bool showNicknames() const;
     int fontSizeLevel() const;
-    double chatFontPt() const;
+    int messageFontPercent() const;
+    int menuFontSizeLevel() const;
+    int menuFontPercent() const;
     bool showArchived() const;
     int archivedCount() const;
     bool showRequests() const;
@@ -392,7 +399,7 @@ public:
     Q_INVOKABLE void openCommunity(const QString &communityId, const QString &communityName);
     Q_INVOKABLE void closeCommunity();
     Q_INVOKABLE void setCommunityCustomName(const QString &communityId, const QString &name);
-    Q_INVOKABLE void loadOlderMessages();
+    Q_INVOKABLE QString loadOlderMessages();
     Q_INVOKABLE void reconnectE2EE();
     Q_INVOKABLE void restoreHistoryPin(const QString &pin);
     Q_INVOKABLE void fetchLogs();
@@ -410,6 +417,7 @@ public:
     Q_INVOKABLE void openMediaPreview(const QString &filePath);
     Q_INVOKABLE void rotatePreviewImage();
     Q_INVOKABLE void sendMediaBatch(const QStringList &filePaths);
+    Q_INVOKABLE void sendMediaSelection(const QStringList &filePaths, const QString &caption, bool compress);
     Q_INVOKABLE void setReplyTarget(const QString &msgId, const QString &sender, const QString &text);
     Q_INVOKABLE void clearReplyTarget();
     Q_INVOKABLE void unsendMessage(const QString &msgId);
@@ -461,6 +469,8 @@ public:
     Q_INVOKABLE void refreshCacheStats();
     Q_INVOKABLE void clearMediaCache();
     Q_INVOKABLE void setFontSizeLevel(int level);
+    Q_INVOKABLE void setMenuFontSizeLevel(int level);
+    Q_INVOKABLE int fontPercentForLevel(int level) const;
     Q_INVOKABLE void votePoll(const QString &pollId, const QVariantList &selectedOptionIds);
     Q_INVOKABLE void votePollWithAdded(const QString &pollId, const QVariantList &selectedOptionIds, const QStringList &addedOptions);
     Q_INVOKABLE void createPoll(const QString &question, const QStringList &options);
@@ -506,6 +516,7 @@ public:
     Q_INVOKABLE void openUrl(const QString &url);
     Q_INVOKABLE void openUrlIn(const QString &url);
     Q_INVOKABLE void openFile(const QString &path, const QString &fileName, const QString &mimeType);
+    Q_INVOKABLE void openSharedFile(const QString &messageId);
     Q_INVOKABLE void saveImage(const QString &path);
     Q_INVOKABLE void copyText(const QString &text);
     Q_INVOKABLE bool copyImageToClipboard(const QString &path);
@@ -528,8 +539,9 @@ public:
     Q_INVOKABLE void toggleActiveThreadPinned();
     Q_INVOKABLE void toggleActiveThreadArchived();
     Q_INVOKABLE void openActiveThreadProfile();
-    Q_INVOKABLE QVariantList activeThreadSharedItems(const QString &category) const;
-    Q_INVOKABLE QVariantList searchActiveMessages(const QString &query) const;
+    Q_INVOKABLE QStringList activeThreadPhotoUrls(int limit) const;
+    Q_INVOKABLE QVariantMap activeThreadSharedPage(const QString &category, const QString &beforeTime, const QString &beforeId) const;
+    Q_INVOKABLE QVariantMap searchActiveMessages(const QString &query, const QString &beforeTime, const QString &beforeId) const;
     Q_INVOKABLE void checkForUpdates(bool manual = true);
     Q_INVOKABLE void downloadUpdate();
     Q_INVOKABLE void dismissUpdateBanner();
@@ -547,6 +559,7 @@ Q_SIGNALS:
     void threadFilterChanged();
     void threadsSummaryChanged();
     void busyChanged();
+    void downloadsChanged();
     void activeThreadChanged();
     void activeCommunityChanged();
     void logsChanged();
@@ -559,10 +572,12 @@ Q_SIGNALS:
     void bbmSwitchingChanged();
     void showNicknamesChanged();
     void fontSizeLevelChanged();
+    void menuFontSizeLevelChanged();
     void archivedChanged();
     void requestsChanged();
     void unreadFilterChanged();
     void highlightedMessageChanged();
+    void historyPageFinished(const QString &requestId, bool loaded);
     void callHistoryChanged();
     void savedAccountsChanged();
     void appLockChanged();
@@ -634,6 +649,7 @@ private Q_SLOTS:
     void onCallTick();
     void pollEvents();
     void onEventsFinished();
+    void onNotificationClaimFinished();
     void onDaemonOutput();
     void onDaemonError(QProcess::ProcessError err);
     void onDaemonFinished(int exitCode, QProcess::ExitStatus exitStatus);
@@ -783,6 +799,7 @@ private:
     bool m_isPassport;
     bool m_showNicknames;
     int m_fontSizeLevel;
+    int m_menuFontSizeLevel;
     bool m_showArchived;
     bool m_showRequests;
     bool m_showUnreadOnly;
@@ -819,6 +836,7 @@ private:
     QTimer *m_globalSearchTimer;
     QTimer *m_draftSaveTimer;
     qulonglong m_sinceSeq;
+    QString m_eventStreamId;
 
     QString m_daemonExePath;
     QString m_baseUrl;
@@ -874,9 +892,12 @@ private:
     QTimer *m_highlightTimer;
     qint64 m_activeThreadReadWatermarkMs;
     qint64 m_activeThreadDeliveredWatermarkMs;
-    QStringList m_mediaBatchQueue;
+    QHash<QString, QVariantMap> m_pendingMedia;
+    void queueMedia(const QStringList &paths, const QString &caption, bool compress, qint64 voiceMs = 0);
+    void startMediaUpload(QStringList ids);
     QHash<QString, QString> m_drafts;
     bool m_hasMoreHistory;
+    quint64 m_chatRequestSerial;
     bool m_autoLoginTried;
     bool m_appFullscreen;
     bool m_appAsleep;
@@ -887,7 +908,6 @@ private:
     bool m_healthInFlight;
     bool m_pendingCallAccept;
     bool m_pendingCallVideo;
-    bool m_eventsPrimed;
     bool m_updateChecking;
     bool m_updateAvailable;
     QString m_updateVersion;
@@ -905,11 +925,11 @@ private:
     bool m_voiceRecording;
     int m_voiceSeconds;
     QString m_voiceFilePath;
-    QString m_voiceLastSentPath;
     bool m_voicePreviewReady;
     int m_voicePreviewDurationMs;
     QString m_mediaPreviewPath;
     bool m_mediaPreviewBusy;
+    quint64 m_mediaPreviewRevision;
     bool m_waitingCameraPhoto;
     BpsGeoLocator *m_geoLocator;
     QTimer *m_geoTimeout;
@@ -967,6 +987,7 @@ private:
     int m_contactSearchSeq;
     bool m_contactSearching;
     QList<QVariantMap> m_rawMessages;
+    QVariantMap m_downloads;
     QSet<QString> m_messageIds;
     QSet<QString> m_expandedSystemRuns;
     QSet<QString> m_mutedThreads;

@@ -48,7 +48,11 @@ type NativeLoginStep struct {
 func (m *Manager) StartNativeLogin(_ context.Context, platformName string) (*NativeLoginStep, error) {
 	m.mu.Lock()
 	m.authBlocked = false
+	cancel := m.nativeLoginCancel
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel(bridgev2.ErrLoginStepCancelled)
+	}
 	plat := parseNativePlatform(platformName)
 
 	m.nativeLoginMu.Lock()

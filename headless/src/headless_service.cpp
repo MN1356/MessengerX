@@ -8,6 +8,7 @@
 #include <bb/platform/NotificationMode>
 #include <bb/platform/NotificationPolicy>
 #include <bb/platform/NotificationType>
+#include <bb/system/InvokeTargetReply>
 #include <bps/led.h>
 #include <bps/navigator.h>
 #include <bps/vibration.h>
@@ -35,12 +36,20 @@
 using namespace bb::data;
 
 static const char *kIncomingCallNotifKey = "incoming_call";
+static void invalidateHeadlessAuthToken();
 
 static QString trHeadless(const QString &key)
 {
-    QSettings settings;
-    const QVariantMap map = buildI18nMap(settings.value("ui/language", "en").toString());
-    const QString val = map.value(key).toString();
+    static QString s_cachedLang;
+    static QVariantMap s_cachedMap;
+    QSettings settings("Nhatu3rn", "Messenger10");
+    settings.sync();
+    const QString lang = settings.value("ui/language", "en").toString();
+    if (lang != s_cachedLang || s_cachedMap.isEmpty()) {
+        s_cachedLang = lang;
+        s_cachedMap = buildI18nMap(lang);
+    }
+    const QString val = s_cachedMap.value(key).toString();
     return val.isEmpty() ? key : val;
 }
 
@@ -281,6 +290,7 @@ void HeadlessService::startDaemon()
     QStringList args;
     args << "-addr" << "127.0.0.1:18080" << "-data" << (QDir::homePath() + "/messenger-data");
     m_daemon->setProcessChannelMode(QProcess::MergedChannels);
+    invalidateHeadlessAuthToken();
     m_daemon->start(m_daemonExePath, args);
 }
 
@@ -537,13 +547,24 @@ bool HeadlessService::isUiAlive() const
     return locked;
 }
 
+static QByteArray g_headlessDaemonToken;
+
+static void invalidateHeadlessAuthToken()
+{
+    g_headlessDaemonToken.clear();
+}
+
 static QByteArray readDaemonAuthToken()
 {
+    if (!g_headlessDaemonToken.isEmpty()) {
+        return g_headlessDaemonToken;
+    }
     QFile f(QDir::homePath() + "/messenger-data/api.token");
     if (!f.open(QIODevice::ReadOnly)) {
         return QByteArray();
     }
-    return f.readAll().trimmed();
+    g_headlessDaemonToken = f.readAll().trimmed();
+    return g_headlessDaemonToken;
 }
 
 QNetworkReply *HeadlessService::getRequest(const QString &path)
@@ -650,7 +671,9 @@ void HeadlessService::pollEvents()
         return;
     }
     m_polling = true;
-    const QString path = QString("/events?since=%1&timeout=25").arg(m_sinceSeq);
+    QString path = QString("/events?since=%1&timeout=25").arg(m_sinceSeq);
+    if (!m_eventStreamId.isEmpty())
+        path += QString("&stream=") + m_eventStreamId;
     m_eventsReply = getRequest(path);
     connect(m_eventsReply, SIGNAL(finished()), this, SLOT(onEventsFinished()));
 }
@@ -687,7 +710,13 @@ void HeadlessService::onEventsFinished()
     m_primed = true;
 
     const QVariantMap payload = v.toMap();
+    m_eventStreamId = payload.value("stream").toString();
     const qulonglong seq = payload.value("seq").toULongLong();
+    const bool traceSync = payload.value("sync_trace").toBool();
+    if (traceSync) {
+        qDebug() << "[SYNC_TRACE] headless poll since=" << m_sinceSeq << "seq=" << seq
+                 << "primed=" << wasPrimed << "events=" << payload.value("events").toList().size();
+    }
     if (seq != m_sinceSeq) {
         m_sinceSeq = seq;
     }
@@ -719,21 +748,31 @@ void HeadlessService::onEventsFinished()
                 clearMessageLed();
             }
         } else if (type == "message" && ev.contains("message")) {
-            if (!wasPrimed) {
-                continue;
-            }
             const QVariantMap msg = ev.value("message").toMap();
+            const qulonglong traceSeq = traceSync ? ev.value("seq").toULongLong() : 0;
+            const bool foreground = !msg.value("is_self").toBool() && isUiForeground();
+            if (traceSync) {
+                qDebug() << "[SYNC_TRACE] headless decision seq=" << traceSeq
+                         << "primed=" << wasPrimed << "self=" << msg.value("is_self").toBool()
+                         << "foreground=" << foreground << "notify=" << ev.value("notify").toBool();
+            }
             const QString tid = QString::number(msg.value("thread_id").toLongLong());
             if (msg.value("is_self").toBool()) {
-                if (m_msgLedActive && !m_msgLedThreadId.isEmpty() && tid == m_msgLedThreadId) {
+                if (ev.value("notify").toBool() && m_msgLedActive && !m_msgLedThreadId.isEmpty() && tid == m_msgLedThreadId) {
                     clearMessageLed();
                 }
                 continue;
             }
-            if (isUiForeground()) {
+            if (foreground || !ev.value("notify").toBool()) {
                 continue;
             }
-            postMessageNotification(tid, msg);
+            QVariantMap claim;
+            claim.insert("thread_id", tid);
+            claim.insert("message_id", msg.value("id"));
+            QNetworkReply *notification = postJson(QString("/events/%1/claim-notification").arg(ev.value("seq").toULongLong()), claim);
+            notification->setProperty("notification_message", msg);
+            notification->setProperty("notification_trace_seq", traceSeq);
+            connect(notification, SIGNAL(finished()), this, SLOT(onNotificationClaimFinished()));
         } else if (type == "call" && ev.contains("call")) {
             const QVariantMap c = ev.value("call").toMap();
             const QString st = c.value("state").toString();
@@ -794,6 +833,9 @@ void HeadlessService::onEventsFinished()
                     m_callAudio->setMuted(m_lockMuted);
                     m_callAudio->setAudioRoute(m_lockSpeaker ? CallAudioPlayer::RouteSpeaker : CallAudioPlayer::RouteAuto);
                     m_callAudio->startPlayback("127.0.0.1", 18080);
+                    if (m_lockCallPollTimer && !m_lockCallPollTimer->isActive()) {
+                        m_lockCallPollTimer->start();
+                    }
                     qDebug() << "[LockCall] started headless CallAudioPlayer";
                 }
             } else if (st == "dismissed" || st == "ended") {
@@ -865,14 +907,30 @@ void HeadlessService::onEventsFinished()
         notif.notify();
 
         if (isNewRing && m_invoke && (pendingCallType == "video" || !isUiAlive())) {
-            m_invoke->invoke(callReq);
+            bb::system::InvokeTargetReply *invReply = m_invoke->invoke(callReq);
+            if (invReply) {
+                connect(invReply, SIGNAL(finished()), invReply, SLOT(deleteLater()));
+            }
         }
     }
 
     QTimer::singleShot(50, this, SLOT(pollEvents()));
 }
 
-void HeadlessService::postMessageNotification(const QString &threadId, const QVariantMap &msg)
+void HeadlessService::onNotificationClaimFinished()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply)
+        return;
+    reply->deleteLater();
+    if (m_shuttingDown || !parseJsonReply(reply, 0).toMap().value("claimed").toBool())
+        return;
+    const QVariantMap msg = reply->property("notification_message").toMap();
+    const QString tid = QString::number(msg.value("thread_id").toLongLong());
+    postMessageNotification(tid, msg, reply->property("notification_trace_seq").toULongLong());
+}
+
+void HeadlessService::postMessageNotification(const QString &threadId, const QVariantMap &msg, qulonglong traceSeq)
 {
     if (threadId.isEmpty()) {
         return;
@@ -881,6 +939,7 @@ void HeadlessService::postMessageNotification(const QString &threadId, const QVa
     settings.sync();
     const QSet<QString> muted = QSet<QString>::fromList(settings.value("ui/mutedThreads").toStringList());
     if (muted.contains(threadId)) {
+        if (traceSeq) qDebug() << "[SYNC_TRACE] muted seq=" << traceSeq;
         return;
     }
 
@@ -898,43 +957,25 @@ void HeadlessService::postMessageNotification(const QString &threadId, const QVa
         title = sender + " in " + title;
     }
 
-    QString body = msg.value("text").toString().trimmed();
-    if (body.isEmpty()) {
-        const QString kind = msg.value("kind").toString();
-        if (kind == "image") {
-            body = "[Image]";
-        } else if (kind == "video") {
-            body = "[Video]";
-        } else if (kind == "audio") {
-            body = "[Voice message]";
-        } else if (kind == "file") {
-            body = "[File]";
-        } else {
-            body = "New message";
-        }
-    }
+    const QString body = HubIntegration::formatNotificationBody(msg);
 
     const qint64 ts = msg.value("timestamp_ms").toLongLong();
-    const bool hubOk = (m_hub && m_hub->upsertThreadItem(threadId, title, body, ts, false));
+    const bool hubOk = (m_hub && m_hub->upsertThreadItem(threadId, title, body, ts, true));
     if (!hubOk) {
         qWarning() << "[Hub] upsertThreadItem failed for" << threadId << "- falling back to system Notification";
-    }
+        bb::system::InvokeRequest req;
+        req.setTarget("com.NhatLee.MessengerX");
+        req.setAction("bb.action.OPEN");
+        req.setMimeType("text/plain");
+        req.setData(threadId.toUtf8());
 
-    bb::system::InvokeRequest req;
-    req.setTarget("com.NhatLee.MessengerX");
-    req.setAction("bb.action.OPEN");
-    req.setMimeType("text/plain");
-    req.setData(threadId.toUtf8());
-
-    bb::platform::Notification notif(notifKeyForThread(threadId));
-    if (hubOk) {
-        notif.setType(bb::platform::NotificationType::HubOff);
-        notif.setIconUrl(QUrl::fromLocalFile(HubIntegration::publicAssetPath() + QLatin1String("ic_hub_in_unread_logo.png")));
+        bb::platform::Notification notif(notifKeyForThread(threadId));
+        notif.setTitle(title);
+        notif.setBody(body);
+        notif.setInvokeRequest(req);
+        notif.notify();
     }
-    notif.setTitle(title);
-    notif.setBody(body);
-    notif.setInvokeRequest(req);
-    notif.notify();
+    if (traceSeq) qDebug() << "[SYNC_TRACE] notification requested seq=" << traceSeq << "hub_ok=" << hubOk;
     triggerMessageLed(threadId);
     wakeScreenForNotification();
 }
@@ -1268,6 +1309,25 @@ void HeadlessService::onLauncherStartFinished(int exitCode, QProcess::ExitStatus
     proc->deleteLater();
 }
 
+void HeadlessService::onLauncherStartStarted()
+{
+    QProcess *proc = qobject_cast<QProcess *>(sender());
+    if (!proc) {
+        return;
+    }
+    proc->write("exec 3<>/pps/system/navigator/control && print -u3 \"msg::launchApp\\nid::1\\ndat::$M10_DNAME\" && sleep 1\n");
+    proc->closeWriteChannel();
+}
+
+void HeadlessService::onLauncherStartError(QProcess::ProcessError err)
+{
+    QProcess *proc = qobject_cast<QProcess *>(sender());
+    qWarning() << "[LockCall] navcontrol launchApp error:" << err;
+    if (proc && proc->state() == QProcess::NotRunning) {
+        proc->deleteLater();
+    }
+}
+
 void HeadlessService::bringUiToForegroundForVideo()
 {
     const QString vfPath = QDir::homePath() + "/lockcall_open_video.txt";
@@ -1288,6 +1348,9 @@ void HeadlessService::bringUiToForegroundForVideo()
     }
     QProcess *proc = new QProcess(this);
     proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(proc, SIGNAL(started()), this, SLOT(onLauncherStartStarted()));
+    connect(proc, SIGNAL(error(QProcess::ProcessError)),
+            this, SLOT(onLauncherStartError(QProcess::ProcessError)));
     connect(proc, SIGNAL(finished(int,QProcess::ExitStatus)),
             this, SLOT(onLauncherStartFinished(int,QProcess::ExitStatus)));
     QProcessEnvironment env;
@@ -1295,14 +1358,8 @@ void HeadlessService::bringUiToForegroundForVideo()
     env.insert("HOME", "/root");
     env.insert("M10_DNAME", dname);
     proc->setProcessEnvironment(env);
+    qDebug() << "[LockCall] navcontrol launchApp dname=" << dname;
     proc->start(helper, QStringList());
-    if (proc->waitForStarted(500)) {
-        proc->write("exec 3<>/pps/system/navigator/control && print -u3 \"msg::launchApp\\nid::1\\ndat::$M10_DNAME\" && sleep 1\n");
-        proc->closeWriteChannel();
-        qDebug() << "[LockCall] navcontrol launchApp dname=" << dname;
-    } else {
-        proc->deleteLater();
-    }
 }
 
 void HeadlessService::onIncomingCallDialogFinished(bb::platform::NotificationResult::Type result)
@@ -1394,6 +1451,64 @@ void HeadlessService::writeLockCallState(const QString &state, const QString &ca
     f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther);
 }
 
+void HeadlessService::onLockOverlayStarted()
+{
+    QProcess *proc = qobject_cast<QProcess *>(sender());
+    if (!proc) {
+        return;
+    }
+    proc->write(
+        "cd /\n"
+        "umask 077\n"
+        "D=/var/tmp/m10-lc\n"
+        "mkdir -p \"$D\" && chmod 700 \"$D\" || exit 1\n"
+        "H=\"$D/m10-install-patcher\"\n"
+        "B=\"$D/m10-lockcall\"\n"
+        "cp \"$M10_LC_PATCHER\" \"$H\" && chmod 700 \"$H\" && /proc/boot/pathtrust \"!$H\" >/dev/null 2>&1\n"
+        "cp \"$M10_LC_BIN\" \"$B\" && chmod 700 \"$B\" && /proc/boot/pathtrust \"!$B\" >/dev/null 2>&1\n"
+        "\"$H\" \"$B\" \"$M10_LC_STATE\" \"$M10_LC_ACTION\" \"$M10_LC_LOG\" \"$M10_LC_PPID\" </dev/null >/dev/null 2>&1\n"
+        "rm -f \"$H\"\n");
+    proc->closeWriteChannel();
+}
+
+void HeadlessService::onLockOverlayError(QProcess::ProcessError err)
+{
+    QProcess *proc = qobject_cast<QProcess *>(sender());
+    qWarning() << "[LockCall] overlay launch error:" << err;
+    if (proc && proc->state() == QProcess::NotRunning) {
+        const QString caller = proc->property("caller").toString();
+        const QString ctype = proc->property("ctype").toString();
+        proc->deleteLater();
+        if (m_lockOverlayActive && m_ringing) {
+            m_lockOverlayActive = false;
+            showIncomingCallDialog(caller, ctype);
+        }
+    }
+}
+
+void HeadlessService::onLockOverlayFinished(int exitCode, QProcess::ExitStatus exitStatus)
+{
+    QProcess *proc = qobject_cast<QProcess *>(sender());
+    if (!proc) {
+        return;
+    }
+    const QString caller = proc->property("caller").toString();
+    const QString ctype = proc->property("ctype").toString();
+    proc->deleteLater();
+    if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+        qWarning() << "[LockCall] launch failed rc=" << exitCode << "-> falling back to NotificationDialog";
+        if (m_lockOverlayActive && m_ringing) {
+            m_lockOverlayActive = false;
+            showIncomingCallDialog(caller, ctype);
+        }
+        return;
+    }
+    if (m_lockOverlayActive && !m_lockCallPollTimer->isActive()) {
+        m_lockCallPollTimer->start();
+    }
+    qDebug() << "[LockCall] launched overlay caller=" << caller;
+}
+
 void HeadlessService::launchLockCallOverlay(const QString &callerName, const QString &callType, const QString &avatarPath)
 {
     dismissIncomingCallDialog();
@@ -1423,7 +1538,9 @@ void HeadlessService::launchLockCallOverlay(const QString &callerName, const QSt
         << (appDir + "/m10-install-patcher")
         << (curDir + "/app/native/m10-install-patcher"));
 
-    QProcess proc;
+    QProcess *proc = new QProcess(this);
+    proc->setProperty("caller", callerName);
+    proc->setProperty("ctype", callType);
     QProcessEnvironment env;
     env.insert("PATH", "/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin:/base/bin");
     env.insert("HOME", "/root");
@@ -1433,36 +1550,16 @@ void HeadlessService::launchLockCallOverlay(const QString &callerName, const QSt
     env.insert("M10_LC_ACTION", actionFile);
     env.insert("M10_LC_LOG", logFile);
     env.insert("M10_LC_PPID", QString::number((qulonglong)QCoreApplication::applicationPid()));
-    bool launched = false;
-    proc.setProcessEnvironment(env);
-    proc.start(helper, QStringList());
-    if (proc.waitForStarted(2000)) {
-        proc.write(
-            "cd /\n"
-            "umask 077\n"
-            "D=/var/tmp/m10-lc.$$\n"
-            "rm -rf \"$D\" && mkdir -m 700 \"$D\" || exit 1\n"
-            "H=\"$D/m10-install-patcher\"\n"
-            "B=\"$D/m10-lockcall\"\n"
-            "cp \"$M10_LC_PATCHER\" \"$H\" && chmod 700 \"$H\" && /proc/boot/pathtrust \"!$H\" >/dev/null 2>&1\n"
-            "cp \"$M10_LC_BIN\" \"$B\" && chmod 700 \"$B\" && /proc/boot/pathtrust \"!$B\" >/dev/null 2>&1\n"
-            "\"$H\" \"$B\" \"$M10_LC_STATE\" \"$M10_LC_ACTION\" \"$M10_LC_LOG\" \"$M10_LC_PPID\" </dev/null >/dev/null 2>&1\n"
-            "rm -f \"$H\"\n");
-        proc.closeWriteChannel();
-        if (proc.waitForFinished(3000) && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
-            launched = true;
-        }
-    }
-    if (!launched) {
-        m_lockOverlayActive = false;
-        qWarning() << "[LockCall] launch failed -> falling back to NotificationDialog";
-        showIncomingCallDialog(callerName, callType);
-        return;
-    }
+    proc->setProcessEnvironment(env);
+    connect(proc, SIGNAL(started()), this, SLOT(onLockOverlayStarted()));
+    connect(proc, SIGNAL(error(QProcess::ProcessError)),
+            this, SLOT(onLockOverlayError(QProcess::ProcessError)));
+    connect(proc, SIGNAL(finished(int,QProcess::ExitStatus)),
+            this, SLOT(onLockOverlayFinished(int,QProcess::ExitStatus)));
+    proc->start(helper, QStringList());
     if (!m_lockCallPollTimer->isActive()) {
         m_lockCallPollTimer->start();
     }
-    qDebug() << "[LockCall] launched overlay caller=" << callerName;
 }
 
 void HeadlessService::stopLockCallOverlay(const QString &finalState)

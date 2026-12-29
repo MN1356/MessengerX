@@ -30,7 +30,6 @@ Page {
                     Container {
                         id: subRow
                         horizontalAlignment: HorizontalAlignment.Fill
-                        preferredHeight: backend.compactMode ? ui.du(9.4) : ui.du(15.6)
                         minHeight: backend.compactMode ? ui.du(9.4) : ui.du(15.6)
                         background: Color.Transparent
                         layout: DockLayout {
@@ -139,8 +138,9 @@ Page {
                                             spaceQuota: 1
                                         }
                                         textStyle {
-                                            base: subRow.ListItem.view.emojiStyle
-                                            fontSize: backend.compactMode ? FontSize.Small : FontSize.Default
+                                            base: subRow.ListItem.view ? subRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                            fontSize: FontSize.PercentageValue
+                                            fontSizeValue: backend.menuFontPercent * (backend.compactMode ? 0.85 : 1)
                                             fontWeight: ListItemData.unread_count > 0 ? FontWeight.Bold : FontWeight.Normal
                                             color: Color.create(backend.primaryText)
                                         }
@@ -188,8 +188,9 @@ Page {
                                             spaceQuota: 1
                                         }
                                         textStyle {
-                                            base: subRow.ListItem.view.emojiStyle
-                                            fontSize: backend.compactMode ? FontSize.XSmall : FontSize.Small
+                                            base: subRow.ListItem.view ? subRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                            fontSize: FontSize.PercentageValue
+                                            fontSizeValue: backend.menuFontPercent * (backend.compactMode ? 0.75 : 0.85)
                                             fontWeight: (ListItemData.unread_count > 0 || !!ListItemData.has_draft) ? FontWeight.Bold : FontWeight.Normal
                                             color: ListItemData.has_draft ? Color.create("#EF4444") : (ListItemData.unread_count > 0 ? Color.create(backend.primaryText) : Color.create(backend.secondaryText))
                                         }

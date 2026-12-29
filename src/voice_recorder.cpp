@@ -214,6 +214,9 @@ VoiceRecorder::~VoiceRecorder()
 bool VoiceRecorder::startRecording(const QString &outputPath)
 {
     stopRecording();
+    if (isRunning()) {
+        return false;
+    }
     {
         QMutexLocker lock(&m_mu);
         m_outputPath = outputPath;
@@ -229,7 +232,7 @@ void VoiceRecorder::stopRecording()
 {
     m_stop = true;
     if (isRunning()) {
-        wait(3000);
+        wait();
     }
 }
 

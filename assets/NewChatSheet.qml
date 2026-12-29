@@ -406,18 +406,18 @@ Sheet {
 
                                     Container {
                                         horizontalAlignment: HorizontalAlignment.Fill
-                                        leftPadding: ui.du(1.8 * contactRow.ListItem.view.scaleZ)
-                                        rightPadding: ui.du(1.8 * contactRow.ListItem.view.scaleZ)
-                                        topPadding: ui.du(0.95 * contactRow.ListItem.view.scaleZ)
-                                        bottomPadding: ui.du(0.95 * contactRow.ListItem.view.scaleZ)
+                                        leftPadding: ui.du(1.8 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
+                                        rightPadding: ui.du(1.8 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
+                                        topPadding: ui.du(0.95 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
+                                        bottomPadding: ui.du(0.95 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                         layout: StackLayout {
                                             orientation: LayoutOrientation.LeftToRight
                                         }
 
                                         // Circular Avatar + Presence Dot
                                         Container {
-                                            preferredWidth: ui.du(6.0 * contactRow.ListItem.view.scaleZ)
-                                            preferredHeight: ui.du(6.0 * contactRow.ListItem.view.scaleZ)
+                                            preferredWidth: ui.du(6.0 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
+                                            preferredHeight: ui.du(6.0 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                             verticalAlignment: VerticalAlignment.Center
                                             layout: DockLayout {
                                             }
@@ -450,8 +450,8 @@ Sheet {
                                                 imageSource: ListItemData.avatar_url
                                                 loadEffect: ImageViewLoadEffect.None
                                                 scalingMethod: ScalingMethod.AspectFill
-                                                preferredWidth: ui.du(6.0 * contactRow.ListItem.view.scaleZ)
-                                                preferredHeight: ui.du(6.0 * contactRow.ListItem.view.scaleZ)
+                                                preferredWidth: ui.du(6.0 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
+                                                preferredHeight: ui.du(6.0 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                                 horizontalAlignment: HorizontalAlignment.Fill
                                                 verticalAlignment: VerticalAlignment.Fill
                                             }
@@ -469,8 +469,8 @@ Sheet {
                                                 visible: !!ListItemData.online
                                                 horizontalAlignment: HorizontalAlignment.Right
                                                 verticalAlignment: VerticalAlignment.Bottom
-                                                preferredWidth: ui.du(2.1 * contactRow.ListItem.view.scaleZ)
-                                                preferredHeight: ui.du(2.1 * contactRow.ListItem.view.scaleZ)
+                                                preferredWidth: ui.du(2.1 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
+                                                preferredHeight: ui.du(2.1 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                                 layout: DockLayout {
                                                 }
                                                 ImageView {
@@ -484,8 +484,8 @@ Sheet {
                                                     imageSource: "asset:///icons/circle.png"
                                                     filterColor: Color.create("#22C55E")
                                                     loadEffect: ImageViewLoadEffect.None
-                                                    preferredWidth: ui.du(1.5 * contactRow.ListItem.view.scaleZ)
-                                                    preferredHeight: ui.du(1.5 * contactRow.ListItem.view.scaleZ)
+                                                    preferredWidth: ui.du(1.5 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
+                                                    preferredHeight: ui.du(1.5 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                                     horizontalAlignment: HorizontalAlignment.Center
                                                     verticalAlignment: VerticalAlignment.Center
                                                 }
@@ -494,7 +494,7 @@ Sheet {
 
                                         // Name & Subtitle
                                         Container {
-                                            leftMargin: ui.du(1.4 * contactRow.ListItem.view.scaleZ)
+                                            leftMargin: ui.du(1.4 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                             verticalAlignment: VerticalAlignment.Center
                                             layoutProperties: StackLayoutProperties {
                                                 spaceQuota: 1
@@ -533,10 +533,10 @@ Sheet {
                                         // BBM / Messenger circular selection check
                                         Container {
                                             visible: contactRow.ListItem.view && contactRow.ListItem.view.groupMode
-                                            leftMargin: ui.du(1.0 * contactRow.ListItem.view.scaleZ)
+                                            leftMargin: ui.du(1.0 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                             verticalAlignment: VerticalAlignment.Center
-                                            preferredWidth: ui.du(2.8 * contactRow.ListItem.view.scaleZ)
-                                            preferredHeight: ui.du(2.8 * contactRow.ListItem.view.scaleZ)
+                                            preferredWidth: ui.du(2.8 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
+                                            preferredHeight: ui.du(2.8 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                             layout: DockLayout {
                                             }
 
@@ -576,9 +576,9 @@ Sheet {
 
                                     Container {
                                         horizontalAlignment: HorizontalAlignment.Fill
-                                        leftMargin: ui.du(9.2 * contactRow.ListItem.view.scaleZ)
+                                        leftMargin: ui.du(9.2 * (contactRow.ListItem.view ? contactRow.ListItem.view.scaleZ : 1.0))
                                         preferredHeight: ui.px(1)
-                                        background: Color.create(contactRow.ListItem.view.hairlineColor)
+                                        background: Color.create(contactRow.ListItem.view ? contactRow.ListItem.view.hairlineColor : "#222222")
                                     }
                                 }
                             }

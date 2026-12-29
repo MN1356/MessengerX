@@ -246,6 +246,7 @@ Sheet {
                         preferredHeight: ui.du(6.4)
                         verticalAlignment: VerticalAlignment.Center
                         leftMargin: ui.du(1.2)
+                        navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                         layout: DockLayout {
                         }
                         gestureHandlers: [
@@ -282,6 +283,7 @@ Sheet {
                         preferredHeight: ui.du(5.6)
                         verticalAlignment: VerticalAlignment.Center
                         leftMargin: ui.du(1.2)
+                        navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                         layout: DockLayout {
                         }
                         gestureHandlers: [
@@ -339,6 +341,7 @@ Sheet {
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
+                            navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                             layout: StackLayout {
                                 orientation: LayoutOrientation.TopToBottom
                             }
@@ -387,6 +390,7 @@ Sheet {
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
+                            navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                             layout: StackLayout {
                                 orientation: LayoutOrientation.TopToBottom
                             }
@@ -446,6 +450,7 @@ Sheet {
                         Container {
                             verticalAlignment: VerticalAlignment.Center
                             opacity: backend.callState == "connected" ? 1.0 : 0.4
+                            navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
@@ -484,6 +489,7 @@ Sheet {
                         Container {
                             verticalAlignment: VerticalAlignment.Center
                             opacity: backend.callState == "connected" ? 1.0 : 0.4
+                            navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
@@ -527,6 +533,7 @@ Sheet {
                         Container {
                             visible: backend.callType == "video" && backend.callCameraEnabled
                             verticalAlignment: VerticalAlignment.Center
+                            navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
@@ -562,6 +569,7 @@ Sheet {
                         // 4. Chat / Minimize
                         Container {
                             verticalAlignment: VerticalAlignment.Center
+                            navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                             layoutProperties: StackLayoutProperties {
                                 spaceQuota: 1
                             }
@@ -609,6 +617,7 @@ Sheet {
                     Container {
                         preferredWidth: ui.du(7.8)
                         preferredHeight: ui.du(7.8)
+                        navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                         layout: DockLayout {
                         }
                         gestureHandlers: [
@@ -653,6 +662,7 @@ Sheet {
                     Container {
                         preferredWidth: ui.du(7.8)
                         preferredHeight: ui.du(7.8)
+                        navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                         layout: DockLayout {
                         }
                         gestureHandlers: [
@@ -706,8 +716,18 @@ Sheet {
                             horizontalAlignment: HorizontalAlignment.Fill
                             verticalAlignment: VerticalAlignment.Fill
                             background: Color.Black
+                            navigation.focusPolicy: backend.isPassport ? NavigationFocusPolicy.NotFocusable : NavigationFocusPolicy.Focusable
                             layout: DockLayout {
                             }
+                            gestureHandlers: [
+                                TapHandler {
+                                    onTapped: {
+                                        if (backend.hasRemoteVideo && backend.hasLocalVideo && backend.callCameraEnabled) {
+                                            callSheet.swapVideos = !callSheet.swapVideos;
+                                        }
+                                    }
+                                }
+                            ]
 
                             ImageView {
                                 image: callSheet.swapVideos ? backend.remoteVideoImage : backend.localVideoImage
@@ -715,15 +735,6 @@ Sheet {
                                 scalingMethod: ScalingMethod.AspectFit
                                 horizontalAlignment: HorizontalAlignment.Fill
                                 verticalAlignment: VerticalAlignment.Fill
-                                gestureHandlers: [
-                                    TapHandler {
-                                        onTapped: {
-                                            if (backend.hasRemoteVideo && backend.hasLocalVideo && backend.callCameraEnabled) {
-                                                callSheet.swapVideos = !callSheet.swapVideos;
-                                            }
-                                        }
-                                    }
-                                ]
                             }
                         }
                     }

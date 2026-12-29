@@ -3,9 +3,16 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-meta/pkg/messagix"
+	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -60,6 +67,131 @@ func TestEventsSinceOverflowResync(t *testing.T) {
 	}
 	if evts[0].Seq != evts[1].Seq-1 {
 		t.Fatalf("expected resync seq %d, got %d", evts[1].Seq-1, evts[0].Seq)
+	}
+}
+
+func TestSyncChatRecoversRowsAfterEventBurst(t *testing.T) {
+	m := newTestManager(t)
+	const tid int64 = 991
+	const count = maxBufferedEvents + 31
+	m.mu.Lock()
+	m.threads[tid] = &Thread{ID: tid, ThreadType: int64(table.GROUP_THREAD)}
+	m.contacts[42] = "Group member"
+	m.pushEventLocked(Event{Type: "status"})
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("msg-%04d", i)
+		row := &table.LSInsertMessage{ThreadKey: tid, MessageId: id, TimestampMs: int64(1000 + i), SenderId: 42, Text: "fixture"}
+		m.ingestTableDeliveryLocked(&table.LSTable{LSInsertMessage: []*table.LSInsertMessage{row}}, false, true)
+		// Every tenth frame is replayed right after delivery.
+		if i%10 == 0 {
+			m.ingestTableDeliveryLocked(&table.LSTable{LSInsertMessage: []*table.LSInsertMessage{row}}, false, true)
+		}
+	}
+	m.mu.Unlock()
+
+	_, events := m.WaitEvents(t.Context(), 1, 0)
+	if len(events) != maxBufferedEvents+1 || events[0].Type != "resync" {
+		t.Fatal("slow poll did not receive a resync notice")
+	}
+	notified := make(map[string]bool)
+	for _, event := range events[1:] {
+		if event.Type == "message" && event.Notify {
+			id := event.Message.ID
+			if notified[id] {
+				t.Fatalf("duplicate notification for %s", id)
+			}
+			notified[id] = true
+		}
+	}
+	rows, _, err := m.Messages(t.Context(), tid)
+	if err != nil || len(rows) != count {
+		t.Fatalf("chat refetch returned %d of %d messages, error=%v", len(rows), count, err)
+	}
+	for i, row := range rows {
+		if id := fmt.Sprintf("msg-%04d", i); row.ID != id {
+			t.Fatalf("message %d: got %s, want %s", i, row.ID, id)
+		}
+	}
+}
+
+func TestOlderLightspeedHistoryCannotUndoEdit(t *testing.T) {
+	m := newTestManager(t)
+	const tid int64 = 991
+	const id = "edited-id"
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.contacts[42] = "Peer"
+	row := func(text string, edits int64) *table.LSTable {
+		return &table.LSTable{LSUpsertMessage: []*table.LSUpsertMessage{{
+			ThreadKey: tid, MessageId: id, TimestampMs: 1000, SenderId: 42, Text: text, EditCount: edits,
+		}}}
+	}
+	m.ingestTableLocked(row("original", 0), true)
+	m.ingestTableDeliveryLocked(&table.LSTable{LSEditMessage: []*table.LSEditMessage{
+		{MessageID: id, Text: "second edit", EditCount: 2},
+		{MessageID: id, Text: "first edit", EditCount: 1},
+	}}, false, true)
+	m.ingestTableLocked(row("original", 0), false)
+	m.ingestTableLocked(row("first edit", 1), false)
+	if len(m.messages[tid]) != 1 || m.messages[tid][0].Text != "second edit" {
+		t.Fatal("history or out-of-order edit replaced the latest revision")
+	}
+	m.ingestTableLocked(row("new archive revision", 3), false)
+	if m.messages[tid][0].Text != "new archive revision" {
+		t.Fatal("a newer archive revision should replace the cached edit")
+	}
+	for _, event := range m.events {
+		if event.Notify {
+			t.Fatal("edits or history unexpectedly emitted a notification")
+		}
+	}
+}
+
+func TestOlderE2EEArchiveCannotUndoLiveEdit(t *testing.T) {
+	m := newTestManager(t)
+	const tid int64 = 992
+	const id = "edited-e2ee"
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	original := Message{ThreadID: tid, ID: id, TimestampMs: 1000, Text: "original", SenderID: 42}
+	m.upsertMessageLocked(&original, false)
+	m.applyMessageEditLocked(tid, id, "new edit", 0, 3000, true)
+	m.applyMessageEditLocked(tid, id, "late older edit", 0, 2000, true)
+	m.upsertMessageLocked(&Message{ThreadID: tid, ID: id, TimestampMs: 1000, Text: "original"}, true)
+	if m.messages[tid][0].Text != "new edit" {
+		t.Fatal("older E2EE data undid the live edit")
+	}
+}
+
+func TestDetachedLightspeedClientCannotSyncIntoNewSession(t *testing.T) {
+	m := newTestManager(t)
+	oldClient := &messagix.Client{}
+	currentClient := messagix.NewClient(&cookies.Cookies{Platform: types.Facebook}, zerolog.Nop(), &messagix.Config{})
+	t.Cleanup(func() {
+		m.persistTimerMu.Lock()
+		if m.persistTimer != nil {
+			m.persistTimer.Stop()
+		}
+		m.persistTimerMu.Unlock()
+	})
+	m.mu.Lock()
+	m.cli = currentClient
+	m.connected = true
+	m.contacts[42] = "Peer"
+	m.mu.Unlock()
+	row := func(id string) *table.LSTable {
+		return &table.LSTable{LSInsertMessage: []*table.LSInsertMessage{{
+			ThreadKey: 991, MessageId: id, TimestampMs: 1000, SenderId: 42, Text: "message",
+		}}}
+	}
+	m.handleEvent(t.Context(), oldClient, row("stale"))
+	m.handleEvent(t.Context(), oldClient, &messagix.PermanentErrorEvent{Err: httpclient.ErrCheckpointRequired})
+	m.handleEvent(t.Context(), currentClient, row("current"))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.connected || m.authBlocked || m.cli != currentClient || len(m.messages[991]) != 1 ||
+		m.messages[991][0].ID != "current" {
+		t.Fatal("late callback affected the new account's chat or connection")
 	}
 }
 

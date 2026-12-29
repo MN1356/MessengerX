@@ -1,5 +1,7 @@
 #include "memory_patch.h"
 
+#include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QProcessEnvironment>
@@ -47,21 +49,35 @@ static int readHeadlessLimitMiB()
     return 0;
 }
 
+static QString availableRootHelper()
+{
+    if (QFile::exists("/base/bin/__root"))
+        return QLatin1String("/base/bin/__root");
+    if (QFile::exists("/base/bin/u_root"))
+        return QLatin1String("/base/bin/u_root");
+    return QString();
+}
+
+static void recordPatchResult(int exitCode, bool normalExit, bool markerSeen, bool addonVisible, int limitMiB)
+{
+    QFile file(QDir::homePath() + "/memory_patch_status.txt");
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        return;
+    file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    const QString record = QString("recorded_at=%1\nnormal_exit=%2\nexit_code=%3\n"
+                                   "success_marker_seen=%4\naddon_visible=%5\nheadless_limit_mib=%6\n")
+        .arg(QDateTime::currentDateTime().toString(Qt::ISODate))
+        .arg(int(normalExit)).arg(exitCode).arg(int(markerSeen)).arg(int(addonVisible)).arg(limitMiB);
+    file.write(record.toUtf8());
+}
+
 MemoryPatch::MemoryPatch(QObject *parent)
     : QObject(parent)
+    , m_helper(availableRootHelper())
     , m_installed(detectInstalled())
     , m_headlessLimitMiB(readHeadlessLimitMiB())
     , m_busy(false)
-    , m_closingAll(false)
 {
-    if (QFile::exists("/base/bin/__root")) {
-        m_helper = "/base/bin/__root";
-    } else if (QFile::exists("/base/bin/u_root")) {
-        m_helper = "/base/bin/u_root";
-    } else {
-        m_headline = tr("Root access via AutoRoot v4 is required.");
-    }
-
     m_process.setProcessChannelMode(QProcess::MergedChannels);
     connect(&m_process, SIGNAL(finished(int, QProcess::ExitStatus)),
             this, SLOT(processFinished(int, QProcess::ExitStatus)));
@@ -71,18 +87,20 @@ MemoryPatch::MemoryPatch(QObject *parent)
 
 void MemoryPatch::refreshStatus()
 {
-    const bool inst = detectInstalled();
+    const QString helper = m_busy ? m_helper : availableRootHelper();
+    const bool inst = m_busy ? m_installed : detectInstalled();
     const int lim = readHeadlessLimitMiB();
-    if (inst != m_installed || lim != m_headlessLimitMiB) {
+    if (inst != m_installed || lim != m_headlessLimitMiB || helper != m_helper) {
+        m_helper = helper;
         m_installed = inst;
         m_headlessLimitMiB = lim;
         emit changed();
     }
 }
 
-void MemoryPatch::fail(const QString &headline)
+void MemoryPatch::fail(const QString &errorKey)
 {
-    m_headline = headline;
+    m_errorKey = errorKey;
     emit changed();
     emit finished(false);
 }
@@ -92,16 +110,18 @@ void MemoryPatch::install()
     if (m_busy) {
         return;
     }
+    refreshStatus();
+    if (m_installed || active()) {
+        return;
+    }
     if (m_helper.isEmpty()) {
-        fail(m_headline);
         return;
     }
     const QString zip = QDir::currentPath() + "/app/native/headless-mem.zip";
     if (!QFile::exists(zip)) {
-        fail(tr("Patch package missing from app."));
+        fail(QLatin1String("headlessPatchMissing"));
         return;
     }
-    m_closingAll = false;
     runRoot("L=/var/log/installer.log; n0=$(grep -c HMEM $L 2>/dev/null); "
             "/var/rootdata/installer \"$M10_ZIP\" </dev/null; "
             "i=0; while [ $i -lt 20 ] && [ \"$(grep -c HMEM $L 2>/dev/null)\" = \"${n0:-0}\" ]; do sleep 1; i=$((i+1)); done; "
@@ -109,21 +129,17 @@ void MemoryPatch::install()
             zip);
 }
 
-void MemoryPatch::closeAll()
+void MemoryPatch::closeApp()
 {
-    if (m_busy || m_helper.isEmpty()) {
-        return;
-    }
-    m_closingAll = true;
-    runRoot("sleep 1; slay -f messenger-daemon 2>/dev/null; slay -f Messenger10Headless 2>/dev/null; slay -f messenger10 2>/dev/null; true",
-            QString());
+    if (!m_busy)
+        QCoreApplication::quit();
 }
 
 void MemoryPatch::runRoot(const QString &commands, const QString &zip)
 {
     const QString patcher = QDir::currentPath() + "/app/native/m10-install-patcher";
     if (!QFile::exists(patcher)) {
-        fail(tr("Patch installer missing from app."));
+        fail(QLatin1String("headlessPatchMissing"));
         return;
     }
 
@@ -135,7 +151,7 @@ void MemoryPatch::runRoot(const QString &commands, const QString &zip)
     env.insert("M10_PATCHER", patcher);
     m_process.setProcessEnvironment(env);
 
-    m_headline.clear();
+    m_errorKey.clear();
     m_busy = true;
     emit changed();
 
@@ -165,7 +181,13 @@ void MemoryPatch::runRoot(const QString &commands, const QString &zip)
         "exit\n"
         "fi\n"
         "rm -f \"$H\"\n"
-        "while [ ! -f \"$M10_OUT.done\" ]; do sleep 1; done\n"
+        "n=0\n"
+        "while [ ! -f \"$M10_OUT.done\" ] && [ \"$n\" -lt 90 ]; do sleep 1; n=$((n+1)); done\n"
+        "if [ ! -f \"$M10_OUT.done\" ]; then\n"
+        "echo \"Timed out waiting for m10-install-patcher.\"\n"
+        "rm -rf \"$D\"\n"
+        "exit 1\n"
+        "fi\n"
         "cat \"$M10_OUT.done\"\n"
         "rm -rf \"$D\"\n");
     m_process.closeWriteChannel();
@@ -173,22 +195,17 @@ void MemoryPatch::runRoot(const QString &commands, const QString &zip)
 
 void MemoryPatch::processFinished(int exitCode, QProcess::ExitStatus status)
 {
-    Q_UNUSED(exitCode);
-    Q_UNUSED(status);
     if (!m_busy) {
         return;
     }
 
     const QByteArray data = m_process.readAll();
-    if (m_closingAll) {
-        m_closingAll = false;
-        m_busy = false;
-        emit changed();
-        return;
-    }
-
-    const QString text = QString::fromUtf8(data);
-    const bool ok = text.contains(kMarker) || QFile::exists(kAddonStart);
+    const bool markerSeen = data.contains(kMarker);
+    const bool addonVisible = QFile::exists(kAddonStart);
+    const bool normalExit = status == QProcess::NormalExit;
+    const bool ok = normalExit && exitCode == 0 && (markerSeen || addonVisible);
+    m_headlessLimitMiB = readHeadlessLimitMiB();
+    recordPatchResult(exitCode, normalExit, markerSeen, addonVisible, m_headlessLimitMiB);
 
     QFile file(kResultFile);
     if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -198,14 +215,10 @@ void MemoryPatch::processFinished(int exitCode, QProcess::ExitStatus status)
 
     if (ok) {
         QSettings().setValue("memoryPatch/installed", true);
-        m_headline.clear();
+        m_errorKey.clear();
         m_installed = true;
     } else {
-        if (text.trimmed().isEmpty()) {
-            m_headline = tr("Root permission check failed.");
-        } else {
-            m_headline = tr("Installation did not complete. Details saved to Documents.");
-        }
+        m_errorKey = QLatin1String("headlessPatchInstallFailed");
         m_installed = detectInstalled();
     }
 
@@ -219,7 +232,7 @@ void MemoryPatch::processError(QProcess::ProcessError error)
     if (error != QProcess::FailedToStart || !m_busy) {
         return;
     }
-    m_closingAll = false;
     m_busy = false;
-    fail(tr("Could not run root installer."));
+    recordPatchResult(-1, false, false, QFile::exists(kAddonStart), readHeadlessLimitMiB());
+    fail(QLatin1String("headlessPatchInstallFailed"));
 }

@@ -19,13 +19,18 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
 
+// TesterSyncTrace is set by the dedicated tester build via -ldflags -X.
+var TesterSyncTrace string
+
 const (
 	SyncResponseTimeout           = 30 * time.Second
 	NonPrimarySyncResponseTimeout = 6 * time.Second
+	liveResyncCooldown            = 60 * time.Second
 )
 
 type SyncManager struct {
 	client *Client
+	storeMu sync.RWMutex
 	// for syncing / cursors
 	store map[int64]*socket.QueryMetadata
 	// for thread/message fetching
@@ -37,6 +42,10 @@ type SyncManager struct {
 	threadRangeGen        map[int64]uint64
 	threadRangeChanged    chan struct{}
 	initialThreadFetchGen map[int64]uint64
+
+	resyncMu       sync.Mutex
+	lastResync     map[int64]time.Time
+	resyncInFlight map[int64]bool
 }
 
 func (c *Client) newSyncManager() *SyncManager {
@@ -76,6 +85,8 @@ func (c *Client) newSyncManager() *SyncManager {
 		threadRangeGen:        make(map[int64]uint64),
 		threadRangeChanged:    make(chan struct{}),
 		initialThreadFetchGen: make(map[int64]uint64),
+		lastResync:            make(map[int64]time.Time),
+		resyncInFlight:        make(map[int64]bool),
 	}
 }
 
@@ -90,10 +101,24 @@ func (sm *SyncManager) ensureSyncedSocket(ctx context.Context, databases []int64
 	return
 }
 
+func cloneQueryMetadata(src *socket.QueryMetadata) *socket.QueryMetadata {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.LastAppliedCursor != nil {
+		cur := *src.LastAppliedCursor
+		cp.LastAppliedCursor = &cur
+	}
+	return &cp
+}
+
 func (sm *SyncManager) syncSocketData(ctx context.Context, db int64, cb func(), outErr *error, s *dgw.Socket) {
 	defer cb()
-	database, ok := sm.store[db]
-	if !ok {
+	sm.storeMu.RLock()
+	database := cloneQueryMetadata(sm.store[db])
+	sm.storeMu.RUnlock()
+	if database == nil {
 		sm.client.Logger.Error().Int64("database_id", db).Msg("Could not find sync store for database")
 		return
 	}
@@ -102,7 +127,7 @@ func (sm *SyncManager) syncSocketData(ctx context.Context, db int64, cb func(), 
 	if err != nil {
 		sm.client.Logger.Err(err).
 			Int64("database_id", db).
-			Any("database", database).
+			Bool("send_params", database.SendSyncParams).
 			Msg("Failed to sync database through socket")
 		if db == 1 {
 			*outErr = err
@@ -151,10 +176,24 @@ func (sm *SyncManager) recursivelySyncSocketData(
 	if err != nil {
 		return fmt.Errorf("failed to encode lightspeed request: %w", err)
 	}
-	ch := make(chan *PublishResponseData)
+	var started time.Time
+	if TesterSyncTrace == "enabled" {
+		started = time.Now()
+		sm.client.Logger.Info().Int64("db", databaseID).Int64("request", packetID).
+			Bool("recursive", stream != nil).Bool("has_cursor", prevCursor != "").
+			Bool("send_params", db.SendSyncParams).Int64("channel", int64(db.SyncChannel)).Msg("[SYNC_TRACE] LS request")
+	}
+	// A response can race context cancellation after the waiter was removed
+	// from the map. Its single send must not wait for an abandoned receiver.
+	ch := make(chan *PublishResponseData, 1)
 	if oldCh, swapped := sm.client.socketSyncWaiters.Swap(packetID, ch); swapped {
 		close(oldCh)
 	}
+	defer func() {
+		if current, ok := sm.client.socketSyncWaiters.Get(packetID); ok && current == ch {
+			sm.client.socketSyncWaiters.Delete(packetID)
+		}
+	}()
 
 	sm.client.Logger.Trace().
 		RawJSON("payload", jsonPayload).
@@ -183,6 +222,12 @@ func (sm *SyncManager) recursivelySyncSocketData(
 	if databaseID != 1 {
 		respTimeout = NonPrimarySyncResponseTimeout
 	}
+	if TesterSyncTrace == "enabled" {
+		defer func() {
+			sm.client.Logger.Info().Int64("db", databaseID).Int64("request", packetID).
+				Int64("elapsed_ms", time.Since(started).Milliseconds()).Msg("[SYNC_TRACE] LS request subtree end")
+		}()
+	}
 	var resp *PublishResponseData
 	select {
 	case resp = <-ch:
@@ -192,10 +237,13 @@ func (sm *SyncManager) recursivelySyncSocketData(
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(respTimeout):
-		sm.client.socketSyncWaiters.Delete(packetID)
 		return fmt.Errorf("timeout waiting for database sync response")
 	}
 
+	if TesterSyncTrace == "enabled" {
+		sm.client.Logger.Info().Int64("db", databaseID).Int64("request", packetID).
+			Int64("elapsed_ms", time.Since(started).Milliseconds()).Int("operations", len(resp.Sp)).Msg("[SYNC_TRACE] LS response")
+	}
 	tbl, err := resp.Parse(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to parse table for syncing socket data: %w", err)
@@ -208,17 +256,31 @@ func (sm *SyncManager) recursivelySyncSocketData(
 			Msg("Sync failures found")
 	}
 	firstBlocks := tbl.GetLSExecuteFirstBlockForSyncTransactionV4()
+	cursorResume := t == 2 && prevCursor != "" && prevCursor != "dummy_cursor"
 	if len(firstBlocks) == 0 {
+		fields := tbl.NonNilFields()
 		sm.client.Logger.Warn().
 			Any("database_id", databaseID).
-			Any("payload", string(jsonPayload)).
-			Any("response", resp).
-			Any("table", tbl).
+			Int64("request", packetID).
+			Int("operations", len(resp.Sp)).
+			Int("fields", len(fields)).
+			Strs("field_names", fields).
 			Msg("No transactions found")
+		sm.dispatchSocketSyncTable(ctx, tbl, cursorResume)
+		if databaseID == 1 && !db.SendSyncParams && prevCursor != "" {
+			sm.triggerDatabaseResync(ctx, databaseID, "no_transactions_on_cursor_resume", true)
+		}
 		return nil
 	}
 	block := firstBlocks[0]
 	nextCursor, currentCursor := block.NextCursor, block.CurrentCursor
+	if TesterSyncTrace == "enabled" {
+		sm.client.Logger.Info().Int64("db", databaseID).Int64("request", packetID).Int64("txn_seq", block.CurrentSeqID).
+			Int("blocks", len(firstBlocks)).Int64("status", int64(block.SyncStatus)).Bool("send_params", block.SendSyncParams).
+			Bool("matched_previous", currentCursor == prevCursor).Bool("advanced", nextCursor != currentCursor && nextCursor != prevCursor).
+			Bool("empty", nextCursor == "").Bool("dummy", nextCursor == "dummy_cursor").Bool("recursive_allowed", shouldRecurseDatabase[databaseID]).
+			Msg("[SYNC_TRACE] LS transaction")
+	}
 	sm.client.Logger.Debug().
 		Any("full_block", block).
 		Any("block_response", block).
@@ -233,7 +295,7 @@ func (sm *SyncManager) recursivelySyncSocketData(
 		Bool("cursor_changed", nextCursor != prevCursor && nextCursor != currentCursor).
 		Strs("fields", tbl.NonNilFields()).
 		Msg("[MSG_TRACE] LS sync")
-	sm.client.HandleEvent(ctx, tbl)
+	sm.dispatchSocketSyncTable(ctx, tbl, cursorResume)
 	if nextCursor == currentCursor || nextCursor == prevCursor || nextCursor == "dummy_cursor" || nextCursor == "" || !shouldRecurseDatabase[databaseID] {
 		return nil
 	}
@@ -250,6 +312,95 @@ func (sm *SyncManager) recursivelySyncSocketData(
 	return sm.recursivelySyncSocketData(ctx, databaseID, db, stream, s)
 }
 
+func (sm *SyncManager) dispatchSocketSyncTable(ctx context.Context, tbl *table.LSTable, cursorResume bool) {
+	if len(tbl.GetLSExecuteFirstBlockForSyncTransactionV4()) == 0 &&
+		len(tbl.LSInsertMessage)+len(tbl.LSUpsertMessage)+len(tbl.LSDeleteThenInsertMessage)+
+			len(tbl.LSEditMessage)+len(tbl.LSDeleteMessage) == 0 {
+		return
+	}
+	if cursorResume {
+		ctx = context.WithValue(ctx, lightspeedCursorResumeKey{}, true)
+	}
+	sm.client.HandleEvent(ctx, tbl)
+}
+
+func (sm *SyncManager) canStartResync(databaseID int64, now time.Time) bool {
+	sm.resyncMu.Lock()
+	defer sm.resyncMu.Unlock()
+	if sm.resyncInFlight == nil {
+		sm.resyncInFlight = make(map[int64]bool)
+	}
+	if sm.lastResync == nil {
+		sm.lastResync = make(map[int64]time.Time)
+	}
+	if sm.resyncInFlight[databaseID] {
+		return false
+	}
+	if last, ok := sm.lastResync[databaseID]; ok && now.Sub(last) < liveResyncCooldown {
+		return false
+	}
+	sm.resyncInFlight[databaseID] = true
+	sm.lastResync[databaseID] = now
+	return true
+}
+
+func (sm *SyncManager) finishResync(databaseID int64) {
+	sm.resyncMu.Lock()
+	delete(sm.resyncInFlight, databaseID)
+	sm.resyncMu.Unlock()
+}
+
+func (sm *SyncManager) triggerDatabaseResync(ctx context.Context, databaseID int64, reason string, clearCursor bool) {
+	if databaseID != 1 {
+		return
+	}
+	if !sm.canStartResync(databaseID, time.Now()) {
+		return
+	}
+	sock := sm.client.socket
+	stream, _ := sm.streams.Get(databaseID)
+	sm.storeMu.RLock()
+	storeMeta := cloneQueryMetadata(sm.store[databaseID])
+	sm.storeMu.RUnlock()
+	if sock == nil || storeMeta == nil {
+		sm.finishResync(databaseID)
+		return
+	}
+	db := &socket.QueryMetadata{
+		DatabaseID:     databaseID,
+		SendSyncParams: true,
+		SyncChannel:    storeMeta.SyncChannel,
+	}
+	if !clearCursor && storeMeta.LastAppliedCursor != nil {
+		cur := *storeMeta.LastAppliedCursor
+		db.LastAppliedCursor = &cur
+	}
+	if TesterSyncTrace == "enabled" {
+		sm.client.Logger.Info().
+			Int64("db", databaseID).
+			Str("reason", reason).
+			Bool("clear_cursor", clearCursor).
+			Msg("[SYNC_TRACE] LS auto-resync")
+	} else {
+		sm.client.Logger.Debug().
+			Int64("db", databaseID).
+			Str("reason", reason).
+			Bool("clear_cursor", clearCursor).
+			Msg("Triggering LightSpeed auto-resync")
+	}
+	go func() {
+		defer sm.finishResync(databaseID)
+		resyncCtx, cancel := context.WithTimeout(ctx, SyncResponseTimeout)
+		defer cancel()
+		if err := sm.recursivelySyncSocketData(resyncCtx, databaseID, db, stream, sock); err != nil {
+			sm.client.Logger.Err(err).
+				Int64("database_id", databaseID).
+				Str("reason", reason).
+				Msg("Failed to auto-resync database")
+		}
+	}()
+}
+
 func (sm *SyncManager) handleLiveSyncResets(ctx context.Context, tbl *table.LSTable) {
 	for _, block := range tbl.GetLSExecuteFirstBlockForSyncTransactionV4() {
 		if block.SyncStatus != table.SyncStatusResync || !shouldRecurseDatabase[block.DatabaseID] {
@@ -258,6 +409,9 @@ func (sm *SyncManager) handleLiveSyncResets(ctx context.Context, tbl *table.LSTa
 		sm.client.Logger.Debug().
 			Int64("database_id", block.DatabaseID).
 			Msg("Got sync reset on live connection, resyncing database")
+		if TesterSyncTrace == "enabled" {
+			sm.client.Logger.Info().Int64("db", block.DatabaseID).Int64("txn_seq", block.CurrentSeqID).Msg("[SYNC_TRACE] LS reset")
+		}
 		stream, _ := sm.streams.Get(block.DatabaseID)
 		db := &socket.QueryMetadata{
 			LastAppliedCursor: &block.NextCursor,
@@ -273,14 +427,22 @@ func (sm *SyncManager) handleLiveSyncResets(ctx context.Context, tbl *table.LSTa
 			}
 		}()
 	}
+	for _, dis := range tbl.LSDisableSyncForSyncGroup {
+		if dis != nil && dis.SyncGroup == 1 {
+			sm.triggerDatabaseResync(ctx, 1, "disable_sync_for_sync_group", true)
+			break
+		}
+	}
 }
 
 func (sm *SyncManager) SyncDataGraphQL(ctx context.Context, dbs []int64) (*table.LSTable, error) {
 	var tableData *table.LSTable
 	var cutoverLinks []*table.LSCreateOpenToE2EEThreadLink
 	for _, db := range dbs {
-		database, ok := sm.store[db]
-		if !ok {
+		sm.storeMu.RLock()
+		database := cloneQueryMetadata(sm.store[db])
+		sm.storeMu.RUnlock()
+		if database == nil {
 			return nil, fmt.Errorf("could not find sync store for database: %d", db)
 		}
 
@@ -317,6 +479,8 @@ func (sm *SyncManager) SyncDataGraphQL(ctx context.Context, dbs []int64) (*table
 }
 
 func (sm *SyncManager) SyncTransactions(transactions []*table.LSExecuteFirstBlockForSyncTransactionV4) error {
+	sm.storeMu.Lock()
+	defer sm.storeMu.Unlock()
 	for _, transaction := range transactions {
 		database, ok := sm.store[transaction.DatabaseID]
 		if !ok {
@@ -324,7 +488,8 @@ func (sm *SyncManager) SyncTransactions(transactions []*table.LSExecuteFirstBloc
 		}
 
 		prevCursor := database.LastAppliedCursor
-		database.LastAppliedCursor = &transaction.NextCursor
+		nextCur := transaction.NextCursor
+		database.LastAppliedCursor = &nextCur
 		database.SendSyncParams = transaction.SendSyncParams
 		database.SyncChannel = socket.SyncChannel(transaction.SyncChannel)
 		database.CurrentSeqID = transaction.CurrentSeqID
@@ -344,12 +509,19 @@ func (sm *SyncManager) SyncTransactions(transactions []*table.LSExecuteFirstBloc
 }
 
 func (sm *SyncManager) UpdateDatabaseSyncParams(dbs []*socket.QueryMetadata) error {
+	sm.storeMu.Lock()
+	defer sm.storeMu.Unlock()
 	for _, db := range dbs {
 		database, ok := sm.store[db.DatabaseID]
 		if !ok {
 			return fmt.Errorf("failed to update sync params for database: %d", db.DatabaseID)
 		}
-		database.LastAppliedCursor = db.LastAppliedCursor
+		if db.LastAppliedCursor != nil {
+			cur := *db.LastAppliedCursor
+			database.LastAppliedCursor = &cur
+		} else {
+			database.LastAppliedCursor = nil
+		}
 		database.SendSyncParams = db.SendSyncParams
 		database.SyncChannel = db.SyncChannel
 	}
@@ -373,6 +545,8 @@ func (sm *SyncManager) getSyncParams(dbID int64, ch socket.SyncChannel) *string 
 }
 
 func (sm *SyncManager) GetCursor(db int64) string {
+	sm.storeMu.RLock()
+	defer sm.storeMu.RUnlock()
 	database, ok := sm.store[db]
 	if !ok || database.LastAppliedCursor == nil {
 		return ""
@@ -389,12 +563,14 @@ func (c *Client) GetCursor(db int64) string {
 
 func (sm *SyncManager) updateThreadRanges(ranges []*table.LSUpsertSyncGroupThreadsRange) error {
 	var err error
+	var updatedGroups []int64
+	sm.storeMu.Lock()
 	for _, syncGroupData := range ranges {
 		syncGroup := syncGroupData.SyncGroup
 		if !syncGroupData.HasMoreBefore {
 			if keyStore, ok := sm.keyStore[syncGroup]; ok && syncGroupData.ParentThreadKey == 0 {
 				keyStore.HasMoreBefore = false
-				sm.markThreadRangeUpdated(syncGroup)
+				updatedGroups = append(updatedGroups, syncGroup)
 			}
 			continue
 		}
@@ -416,7 +592,11 @@ func (sm *SyncManager) updateThreadRanges(ranges []*table.LSUpsertSyncGroupThrea
 			Any("key_store", keyStore).
 			Any("database_id", syncGroup).
 			Msg("Updated thread ranges")
-		sm.markThreadRangeUpdated(syncGroup)
+		updatedGroups = append(updatedGroups, syncGroup)
+	}
+	sm.storeMu.Unlock()
+	for _, sg := range updatedGroups {
+		sm.markThreadRangeUpdated(sg)
 	}
 	return err
 }
@@ -467,12 +647,19 @@ func (c *Client) WaitForThreadRange(ctx context.Context, syncGroup int64, genera
 }
 
 func (sm *SyncManager) getSyncGroupKeyStore(db int64) *socket.KeyStoreData {
+	sm.storeMu.RLock()
 	keyStore, ok := sm.keyStore[db]
+	var cp *socket.KeyStoreData
+	if ok && keyStore != nil {
+		v := *keyStore
+		cp = &v
+	}
+	sm.storeMu.RUnlock()
 	if !ok {
 		sm.client.Logger.Warn().Any("databaseId", db).Msg("could not get sync group keystore by databaseId")
 	}
 
-	return keyStore
+	return cp
 }
 
 func (c *Client) GetSyncGroupKeyStore(syncGroup int64) *socket.KeyStoreData {

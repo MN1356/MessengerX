@@ -82,9 +82,11 @@ func (m *Manager) connectPresenceStream() {
 		},
 		OnConnect: func(sCtx context.Context, s *dgw.Socket, _ func(error)) error {
 			stream, err := s.EstablishStream(sCtx, dgw.StreamInit{
-				Parameters:   presenceStreamParams,
-				LogName:      "presence",
-				FrameHandler: m.handlePresenceStreamFrame,
+				Parameters: presenceStreamParams,
+				LogName:    "presence",
+				FrameHandler: func(fCtx context.Context, frame []byte) error {
+					return m.handlePresenceStreamFrameForSock(fCtx, s, frame)
+				},
 			})
 			if err != nil {
 				return err
@@ -217,7 +219,7 @@ func (m *Manager) collectPresenceContacts() []string {
 	return out
 }
 
-func (m *Manager) sendPresenceAmendment(ctx context.Context, sock *dgw.Socket, stream *dgw.PersistentStream, body []byte) (uint64, bool, error) {
+func (m *Manager) sendPresenceAmendment(ctx context.Context, sock *dgw.Socket, stream *dgw.PersistentStream, body []byte, expectedVisibility ...bool) (uint64, bool, error) {
 	m.presenceSendMu.Lock()
 	defer m.presenceSendMu.Unlock()
 
@@ -230,6 +232,10 @@ func (m *Manager) sendPresenceAmendment(ctx context.Context, sock *dgw.Socket, s
 		}
 	} else {
 		active = m.presenceStream
+	}
+	if len(expectedVisibility) > 0 && m.presenceVisible != expectedVisibility[0] {
+		m.mu.RUnlock()
+		return 0, true, nil // newer toggle superseded this amendment
 	}
 	m.mu.RUnlock()
 	if active == nil {
@@ -277,6 +283,9 @@ func (m *Manager) runPresenceContactsLoop(ctx context.Context, sock *dgw.Socket,
 		}
 		return true
 	}
+	m.mu.RLock()
+	visible = m.presenceVisible
+	m.mu.RUnlock()
 	avail := 2
 	if visible {
 		avail = 1
@@ -293,7 +302,7 @@ func (m *Manager) runPresenceContactsLoop(ctx context.Context, sock *dgw.Socket,
 			},
 		},
 	}); err == nil {
-		if _, ok, err := m.sendPresenceAmendment(ctx, sock, stream, body); !ok {
+		if _, ok, err := m.sendPresenceAmendment(ctx, sock, stream, body, visible); !ok {
 			return
 		} else if err != nil {
 			m.logger.Warn().Err(err).Bool("visible", visible).Msg("PresenceUnifiedJSON reportingAmendment failed")
@@ -336,12 +345,16 @@ func (m *Manager) sendPresenceReportingAmendment(ctx context.Context, visible bo
 	if err != nil {
 		return
 	}
-	if _, ok, err := m.sendPresenceAmendment(ctx, nil, nil, body); ok && err != nil {
+	if _, ok, err := m.sendPresenceAmendment(ctx, nil, nil, body, visible); ok && err != nil {
 		m.logger.Warn().Err(err).Bool("visible", visible).Msg("PresenceUnifiedJSON reportingAmendment failed")
 	}
 }
 
-func (m *Manager) handlePresenceStreamFrame(_ context.Context, frame []byte) error {
+func (m *Manager) handlePresenceStreamFrame(ctx context.Context, frame []byte) error {
+	return m.handlePresenceStreamFrameForSock(ctx, nil, frame)
+}
+
+func (m *Manager) handlePresenceStreamFrameForSock(_ context.Context, sock *dgw.Socket, frame []byte) error {
 	start := bytes.IndexByte(frame, '{')
 	end := bytes.LastIndexByte(frame, '}')
 	if start < 0 || end <= start {
@@ -360,6 +373,10 @@ func (m *Manager) handlePresenceStreamFrame(_ context.Context, frame []byte) err
 	onlineCount := 0
 	withLastActive := 0
 	m.mu.Lock()
+	if sock != nil && (!m.loggedIn || m.presenceSock != sock) {
+		m.mu.Unlock()
+		return nil
+	}
 	for _, u := range payload.PresenceUpdates {
 		uid, err := strconv.ParseInt(u.UserID, 10, 64)
 		if err != nil || uid <= 0 {

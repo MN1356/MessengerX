@@ -400,6 +400,7 @@ void Backend::onCallTick()
 void Backend::stopCallMedia()
 {
     if (m_audioRouteDialog) {
+        m_audioRouteDialog->disconnect(this);
         m_audioRouteDialog->cancel();
         m_audioRouteDialog->deleteLater();
         m_audioRouteDialog = 0;
@@ -582,6 +583,7 @@ void Backend::toggleSpeaker()
         return;
     }
     if (m_audioRouteDialog) {
+        m_audioRouteDialog->disconnect(this);
         m_audioRouteDialog->cancel();
         m_audioRouteDialog->deleteLater();
         m_audioRouteDialog = 0;
@@ -611,6 +613,9 @@ void Backend::toggleSpeaker()
 
 void Backend::onAudioRouteDialogFinished(bb::system::SystemUiResult::Type result)
 {
+    if (!sender() || sender() != m_audioRouteDialog) {
+        return;
+    }
     bb::system::SystemListDialog *dlg = m_audioRouteDialog;
     m_audioRouteDialog = 0;
     if (dlg) {

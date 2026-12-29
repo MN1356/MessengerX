@@ -671,3 +671,84 @@ void HubIntegration::clearAllItems()
     s.setValue("hubAccountUnread", false);
     s.sync();
 }
+
+static bool isGenericMediaPlaceholder(const QString &text)
+{
+    const QString lower = text.trimmed().toLower();
+    return lower == QLatin1String("[image]")
+        || lower == QLatin1String("[photo]")
+        || lower == QLatin1String("[e2ee image]")
+        || lower == QLatin1String("[video]")
+        || lower == QLatin1String("[e2ee video]")
+        || lower == QLatin1String("[attachment]")
+        || lower == QLatin1String("[e2ee attachment]")
+        || lower == QLatin1String("[audio]")
+        || lower == QLatin1String("[e2ee audio]")
+        || lower == QLatin1String("[file]")
+        || lower == QLatin1String("[e2ee file]")
+        || lower == QLatin1String("[sticker]")
+        || lower == QLatin1String("[gif]");
+}
+
+QString HubIntegration::formatNotificationBody(const QVariantMap &msg)
+{
+    QString text = msg.value("text").toString().trimmed();
+    if (isGenericMediaPlaceholder(text)) {
+        text.clear();
+    }
+    const QString kind = msg.value("kind").toString().trimmed().toLower();
+    const QString fileName = msg.value("file_name").toString().trimmed();
+    const QString linkTitle = msg.value("link_title").toString().trimmed();
+    const QString linkUrl = msg.value("link_url").toString().trimmed();
+    const bool hasImg = !msg.value("image_path").toString().isEmpty() || !msg.value("image_url").toString().isEmpty();
+    const bool hasFile = !msg.value("file_path").toString().isEmpty();
+    const bool isVideo = msg.value("is_video").toBool();
+    const bool isGif = msg.value("is_gif").toBool();
+    const bool hasLink = !linkTitle.isEmpty() || !linkUrl.isEmpty();
+
+    if (kind == QLatin1String("sticker")) {
+        return QString::fromLatin1("[Sticker]");
+    }
+    if (kind == QLatin1String("gif") || isGif) {
+        return text.isEmpty() ? QString::fromLatin1("[GIF]") : (QString::fromLatin1("[GIF] ") + text);
+    }
+    if (kind == QLatin1String("video") || isVideo) {
+        return text.isEmpty() ? QString::fromLatin1("[Video]") : (QString::fromLatin1("[Video] ") + text);
+    }
+    if (kind == QLatin1String("voice") || kind == QLatin1String("audio")) {
+        if (kind == QLatin1String("voice") || fileName.isEmpty() || fileName.toLower().startsWith(QLatin1String("voice"))) {
+            return QString::fromLatin1("[Voice message]");
+        }
+        return QString::fromLatin1("[Audio] ") + fileName;
+    }
+    if (kind == QLatin1String("image") || (hasImg && !hasLink)) {
+        return text.isEmpty() ? QString::fromLatin1("[Photo]") : (QString::fromLatin1("[Photo] ") + text);
+    }
+    if (kind == QLatin1String("file") || hasFile) {
+        if (!fileName.isEmpty()) {
+            return QString::fromLatin1("[File] ") + fileName;
+        }
+        return text.isEmpty() ? QString::fromLatin1("[File]") : (QString::fromLatin1("[File] ") + text);
+    }
+    if (kind == QLatin1String("location")) {
+        return text.isEmpty() ? QString::fromLatin1("[Location]") : text;
+    }
+    if (kind == QLatin1String("poll")) {
+        return text.isEmpty() ? QString::fromLatin1("[Poll]") : (QString::fromLatin1("[Poll] ") + text);
+    }
+    if (hasLink) {
+        const QString lowerUrl = linkUrl.toLower();
+        const bool isReel = lowerUrl.contains(QLatin1String("/reel/"))
+            || lowerUrl.contains(QLatin1String("/reels/"))
+            || lowerUrl.contains(QLatin1String("fb.watch"));
+        const QString tag = isReel ? QString::fromLatin1("[Reel]") : QString::fromLatin1("[Link]");
+        if (!linkTitle.isEmpty()) {
+            return tag + QLatin1Char(' ') + linkTitle;
+        }
+        if (!text.isEmpty() && text != linkUrl) {
+            return tag + QLatin1Char(' ') + text;
+        }
+        return tag;
+    }
+    return text.isEmpty() ? QString::fromLatin1("New message") : text;
+}

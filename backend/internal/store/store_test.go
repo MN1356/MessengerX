@@ -103,3 +103,28 @@ func TestStoreProfilesSaveListLoadDelete(t *testing.T) {
 		t.Fatalf("expected 1 profile left, got %+v err=%v", list2, err)
 	}
 }
+
+func BenchmarkWriteAtomicJSON(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "cache.json")
+	payload := make(map[string][]map[string]any, 20)
+	for t := 0; t < 20; t++ {
+		msgs := make([]map[string]any, 100)
+		for i := 0; i < 100; i++ {
+			msgs[i] = map[string]any{
+				"id":           "mid.sample_message_identifier",
+				"sender_name":  "Alice",
+				"text":         "Hello BlackBerry 10 MessengerX benchmark payload",
+				"timestamp_ms": int64(1700000000000 + i),
+			}
+		}
+		payload[string(rune('A'+t))] = msgs
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := writeAtomicJSON(path, payload, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

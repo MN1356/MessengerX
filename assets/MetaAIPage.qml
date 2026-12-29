@@ -340,7 +340,7 @@ Page {
                             }
 
                             Container {
-                                maxWidth: aiRow.ListItem.view.bubbleMaxW
+                                maxWidth: aiRow.ListItem.view ? aiRow.ListItem.view.bubbleMaxW : ui.du(36.0)
                                 layout: DockLayout {
                                 }
 
@@ -414,8 +414,9 @@ Page {
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
-                                                base: aiRow.ListItem.view.emojiStyle
-                                                fontSize: backend.fontSizeLevel == 0 ? FontSize.Small : (backend.fontSizeLevel == 2 ? FontSize.Large : (backend.fontSizeLevel == 3 ? FontSize.XLarge : (backend.fontSizeLevel == 4 ? FontSize.XXLarge : FontSize.Medium)))
+                                                base: aiRow.ListItem.view ? aiRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.messageFontPercent
                                                 color: Color.create(ListItemData.is_self ? "#FFFFFF" : backend.incomingText)
                                             }
                                         }
@@ -606,22 +607,15 @@ Page {
                     rightPadding: ui.du(1.1)
                     topPadding: ui.du(0.2)
                     bottomPadding: ui.du(0.2)
-                    TextField {
+                    MessageComposer {
                         id: aiComposer
                         hintText: metaAiPage.imagineMode ? backend.i18n.imagineHint : backend.i18n.askMetaAI
-                        inputMode: TextFieldInputMode.Chat
-                        minHeight: ui.du(6.2)
-                        backgroundVisible: false
-                        focusHighlightEnabled: false
                         textStyle.base: metaAiPage.emojiStyle
-                        textStyle.color: Color.create(backend.primaryText)
                         onTextChanging: {
                             metaAiPage.draftText = text;
                             metaAiPage.hasDraftText = text.trim().length > 0;
                         }
                         input {
-                            submitKey: SubmitKey.Send
-                            submitKeyFocusBehavior: SubmitKeyFocusBehavior.Keep
                             onSubmitted: {
                                 metaAiPage.submitPrompt();
                             }

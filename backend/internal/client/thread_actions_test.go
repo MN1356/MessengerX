@@ -15,6 +15,8 @@ import (
 
 func newTestManager(t *testing.T) *Manager {
 	t.Helper()
+	prevAllow := allowPrivateMediaForTest.Swap(true)
+	t.Cleanup(func() { allowPrivateMediaForTest.Store(prevAllow) })
 	st := store.New(t.TempDir())
 	mgr := NewManager(st, zerolog.Nop(), logbuf.New(64))
 	mgr.mu.Lock()

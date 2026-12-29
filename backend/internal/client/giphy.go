@@ -54,7 +54,7 @@ type giphySearchResponse struct {
 
 func isAllowedGiphyHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
-	return h == "giphy.com" || strings.HasSuffix(h, ".giphy.com") || h == "127.0.0.1" || h == "localhost"
+	return h == "giphy.com" || strings.HasSuffix(h, ".giphy.com")
 }
 
 func sanitizeGifCacheID(id string) string {

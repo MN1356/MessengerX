@@ -17,10 +17,10 @@ import (
 )
 
 type fakeService struct {
-	mu       sync.Mutex
-	status   client.Status
-	threads  []client.Thread
-	messages map[int64][]client.Message
+	mu              sync.Mutex
+	status          client.Status
+	threads         []client.Thread
+	messages        map[int64][]client.Message
 	events          []client.Event
 	seq             uint64
 	notify          chan struct{}
@@ -398,7 +398,7 @@ func (f *fakeService) SetTyping(_ context.Context, threadID int64, _ bool) error
 }
 
 func (f *fakeService) ReconnectE2EE()     {}
-func (f *fakeService) ForceReconnect() {}
+func (f *fakeService) ForceReconnect()    {}
 func (f *fakeService) ForceReconnectAll() {}
 func (f *fakeService) RestoreHistoryPIN(_ context.Context, pin string) error {
 	f.mu.Lock()
@@ -491,7 +491,7 @@ func (f *fakeService) RemoveParticipant(_ context.Context, _ int64, _ int64) err
 func (f *fakeService) UpdateAdmin(_ context.Context, _ int64, _ int64, _ bool) error {
 	return nil
 }
-func (f *fakeService) MuteThread(_ context.Context, _ int64, _ int64) error    { return nil }
+func (f *fakeService) MuteThread(_ context.Context, _ int64, _ int64) error  { return nil }
 func (f *fakeService) AcceptMessageRequest(_ context.Context, _ int64) error { return nil }
 func (f *fakeService) DeleteThread(_ context.Context, threadID int64) error {
 	f.mu.Lock()
@@ -549,7 +549,7 @@ func (f *fakeService) SetPinnedMessage(_ context.Context, _ int64, _ string, pin
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeService) BumpMessage(_ context.Context, _ int64, _ string) error { return nil }
+func (f *fakeService) BumpMessage(_ context.Context, _ int64, _ string) error    { return nil }
 func (f *fakeService) SetDisappearing(_ context.Context, _ int64, _ int64) error { return nil }
 func (f *fakeService) MarkUnread(_ context.Context, _ int64) error               { return nil }
 func (f *fakeService) RestrictThread(_ context.Context, _ int64, restricted bool) error {
@@ -558,8 +558,8 @@ func (f *fakeService) RestrictThread(_ context.Context, _ int64, restricted bool
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeService) SetReadReceipts(_ bool)                                    {}
-func (f *fakeService) ReadReceiptsEnabled() bool                                 { return true }
+func (f *fakeService) SetReadReceipts(_ bool)    {}
+func (f *fakeService) ReadReceiptsEnabled() bool { return true }
 func (f *fakeService) SendGifURL(_ context.Context, threadID int64, gifURL string) (*client.Message, error) {
 	return &client.Message{ID: "gif1", ThreadID: threadID, Text: gifURL}, nil
 }
@@ -1221,5 +1221,111 @@ func TestReconnectMalformedJSONReturns400(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on valid JSON /reconnect, got %d", res.StatusCode)
+	}
+}
+
+type downloadService struct{ *fakeService }
+
+func (s downloadService) MediaDownloads() map[string]map[string]int {
+	return map[string]map[string]int{"98765432101234567": {"video": 42, "voice": -1}}
+}
+
+func TestEventsWithDownloadSnapshot(t *testing.T) {
+	svc := downloadService{&fakeService{seq: 1, events: []client.Event{{Seq: 1, Type: "media_progress"}}}}
+	w := httptest.NewRecorder()
+	NewHandler(svc).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/events?since=0", nil))
+	var data struct {
+		Seq       uint64
+		Events    []client.Event
+		Downloads map[string]map[string]int
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	files := data.Downloads["98765432101234567"]
+	if w.Code != 200 || data.Seq != 1 || len(data.Events) != 1 || data.Events[0].Notify || files["video"] != 42 || files["voice"] != -1 {
+		t.Fatalf("bad snapshot %s", w.Body.String())
+	}
+}
+
+type restartedEventService struct{ *fakeService }
+
+func (restartedEventService) EventStreamID() string { return "new-daemon" }
+
+func TestEventsReplayNewDaemonWithOverlappingSequence(t *testing.T) {
+	svc := restartedEventService{&fakeService{seq: 90, events: []client.Event{
+		{Seq: 1, Type: "message", ThreadID: 42},
+		{Seq: 90, Type: "thread_update", ThreadID: 42},
+	}}}
+	req := func(query string) (string, uint64, []client.Event) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		NewHandler(svc).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/events?"+query, nil))
+		var reply struct {
+			Stream string
+			Seq    uint64
+			Events []client.Event
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("poll failed: HTTP %d, %v", w.Code, err)
+		}
+		return reply.Stream, reply.Seq, reply.Events
+	}
+	for _, query := range []string{"since=89&stream=old-daemon", "since=90&stream=old-daemon", "since=100&stream=old-daemon"} {
+		stream, seq, events := req(query)
+		if stream != "new-daemon" || seq != 90 || len(events) != 3 ||
+			events[0].Type != "resync" || events[1].Seq != 1 || events[2].Seq != 90 {
+			t.Fatalf("skipped new stream events for %s: stream=%q seq=%d events=%+v", query, stream, seq, events)
+		}
+	}
+	_, _, events := req("since=89&stream=new-daemon")
+	if len(events) != 1 || events[0].Seq != 90 {
+		t.Fatalf("same daemon must resume at the cursor: %+v", events)
+	}
+}
+
+func TestRecoverMiddlewareCatchesPanic(t *testing.T) {
+	h := recoverMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/panic-test", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d body=%s", w.Code, w.Body.String())
+	}
+	if !bytes.Contains(w.Body.Bytes(), []byte("internal panic: boom")) {
+		t.Fatalf("unexpected panic body: %s", w.Body.String())
+	}
+}
+
+func TestHealthIncludesCPUSeconds(t *testing.T) {
+	svc := newFakeService()
+	w := httptest.NewRecorder()
+	NewHandler(svc).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	v, ok := payload["cpu_seconds"].(float64)
+	if !ok || v < 0 {
+		t.Fatalf("expected non-negative cpu_seconds in /health, got %#v", payload["cpu_seconds"])
+	}
+}
+
+func TestRunSelfTestStepHelper(t *testing.T) {
+	okStep := runSelfTestStep("ok", func() (string, error) { return "ready", nil })
+	if !okStep.OK || okStep.Detail != "ready" || okStep.Name != "ok" {
+		t.Fatalf("unexpected ok step: %+v", okStep)
+	}
+	errStep := runSelfTestStep("err", func() (string, error) { return "", context.DeadlineExceeded })
+	if errStep.OK || errStep.Detail == "" {
+		t.Fatalf("unexpected err step: %+v", errStep)
+	}
+	panicStep := runSelfTestStep("panic", func() (string, error) { panic("step boom") })
+	if panicStep.OK || !bytes.Contains([]byte(panicStep.Detail), []byte("panic: step boom")) {
+		t.Fatalf("unexpected panic step: %+v", panicStep)
 	}
 }

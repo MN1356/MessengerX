@@ -111,7 +111,7 @@ func (m *Manager) React(ctx context.Context, threadID int64, messageID, emoji st
 				},
 			},
 		}
-		reactID := strconv.FormatInt(methods.GenerateEpochID()&^(0x1f<<17), 10)
+		reactID := newWAMessageID()
 		if _, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, nil, whatsmeow.SendRequestExtra{
 			ID: reactID,
 		}); err != nil {
@@ -199,7 +199,7 @@ func (m *Manager) Unsend(ctx context.Context, threadID int64, messageID string) 
 				},
 			},
 		}
-		revokeID := strconv.FormatInt(methods.GenerateEpochID(), 10)
+		revokeID := newWAMessageID()
 		if _, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, &waMsgApplication.MessageApplication_Metadata{}, whatsmeow.SendRequestExtra{
 			ID: revokeID,
 		}); err != nil {
@@ -295,7 +295,7 @@ func (m *Manager) EditMessage(ctx context.Context, threadID int64, messageID, ne
 				},
 			},
 		}
-		editID := strconv.FormatInt(methods.GenerateEpochID(), 10)
+		editID := newWAMessageID()
 		_, sendErr = m.sendFBMessageWithRetry(ctx, chatJID, waMsg, &waMsgApplication.MessageApplication_Metadata{}, whatsmeow.SendRequestExtra{ID: editID})
 	} else if cli != nil {
 		_, sendErr = cli.ExecuteTasks(ctx, &socket.EditMessageTask{
@@ -1056,7 +1056,7 @@ func (m *Manager) BumpMessage(ctx context.Context, threadID int64, messageID str
 			},
 		},
 	}
-	bumpID := strconv.FormatInt(methods.GenerateEpochID()&^(0x1f<<17), 10)
+	bumpID := newWAMessageID()
 	if _, err := m.sendFBMessageWithRetry(ctx, chatJID, waMsg, nil, whatsmeow.SendRequestExtra{
 		ID: bumpID,
 	}); err != nil {

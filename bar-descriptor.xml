@@ -3,7 +3,7 @@
     <!-- Do NOT change the app ID or Hub invoke target IDs; changing them creates permanent ghost Hub accounts on BB10. -->
     <id>com.NhatLee.MessengerX</id>
     <name>MessengerX</name>
-    <versionNumber>0.1.6</versionNumber>
+    <versionNumber>0.1.7</versionNumber>
     <buildId>357</buildId>
     <description>Native BlackBerry 10 Messenger client powered by Go messagix daemon.</description>
     <author>MessengerX</author>

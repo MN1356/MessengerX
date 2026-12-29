@@ -9,6 +9,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QTextCodec>
 
 #include <cstdlib>
@@ -22,6 +24,7 @@
 static const char *kSharedLogDir = "/accounts/1000/shared/documents";
 static const char *kSharedLogPath = "/accounts/1000/shared/documents/MessengerX.log";
 
+static QMutex g_logMutex;
 static QFile *g_logFile = 0;
 static QFile *g_sharedLogFile = 0;
 static qint64 g_logBytes = 0;
@@ -34,6 +37,7 @@ static void headlessMessageHandler(QtMsgType type, const char *msg)
         return;
     }
     text = LogSanitizer::sanitize(text);
+    QMutexLocker logLock(&g_logMutex);
     if (!g_logFile) {
         const QString path = QDir::homePath() + "/headless.log";
         g_logFile = new QFile(path);
@@ -110,6 +114,7 @@ static bool acquireSingleInstanceLock()
     if (fd < 0) {
         return true;
     }
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
     struct flock fl;
     std::memset(&fl, 0, sizeof(fl));
     fl.l_type = F_WRLCK;
@@ -198,6 +203,9 @@ static void installSignalLogging()
 {
     const QByteArray lp = (QDir::homePath() + "/headless.log").toLocal8Bit();
     g_sigLogFd = ::open(lp.constData(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (g_sigLogFd >= 0) {
+        ::fcntl(g_sigLogFd, F_SETFD, FD_CLOEXEC);
+    }
     const int fatal[] = { SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL };
     for (unsigned i = 0; i < sizeof(fatal) / sizeof(fatal[0]); ++i) {
         ::signal(fatal[i], fatalSignalHandler);

@@ -220,8 +220,39 @@ func (w *bitWriter) ue(v uint) {
 }
 
 func (w *bitWriter) copyBits(src []byte, from, to int) {
-	for p := from; p < to; p++ {
-		w.bit(uint(src[p/8] >> (7 - uint(p%8))))
+	if from >= to {
+		return
+	}
+	needBytes := (w.n + (to - from) + 7) / 8
+	if cap(w.b) < needBytes {
+		nb := make([]byte, len(w.b), needBytes)
+		copy(nb, w.b)
+		w.b = nb
+	}
+	for from < to && w.n%8 != 0 {
+		w.bit(uint(src[from/8] >> (7 - uint(from%8))))
+		from++
+	}
+	shift := uint(from % 8)
+	if shift == 0 {
+		nBytes := (to - from) / 8
+		if nBytes > 0 {
+			w.b = append(w.b, src[from/8:from/8+nBytes]...)
+			w.n += nBytes * 8
+			from += nBytes * 8
+		}
+	} else {
+		for from+8 <= to {
+			idx := from / 8
+			b := (src[idx] << shift) | (src[idx+1] >> (8 - shift))
+			w.b = append(w.b, b)
+			w.n += 8
+			from += 8
+		}
+	}
+	for from < to {
+		w.bit(uint(src[from/8] >> (7 - uint(from%8))))
+		from++
 	}
 }
 

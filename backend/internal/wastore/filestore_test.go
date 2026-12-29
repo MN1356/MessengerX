@@ -3,7 +3,9 @@ package wastore
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -146,5 +148,51 @@ func TestFileStorePrunesMessageSecretsCap(t *testing.T) {
 	}
 	if err := fs.Flush(); err != nil {
 		t.Fatalf("Flush failed: %v", err)
+	}
+}
+
+func TestDeleteDeviceCancelsPendingDebounceFlush(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	fs := New(dir)
+	dev, _, err := fs.LoadOrCreateDevice(waLog.Noop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.PutIdentity(ctx, "peer:1", [32]byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.DeleteDevice(ctx, dev); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(fileStoreFlushDelay + 150*time.Millisecond)
+	if _, err := os.Stat(fs.path); !os.IsNotExist(err) {
+		t.Fatalf("expected e2ee-store.json to stay deleted after debounce window, err=%v", err)
+	}
+}
+
+func TestDebounceDoesNotStarveUnderBurstWrites(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	fs := New(dir)
+	if _, _, err := fs.LoadOrCreateDevice(waLog.Noop); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fs.Flush() }()
+
+	// Write every 100ms for 800ms (> fileStoreFlushDelay=500ms); file must appear before burst ends.
+	flushed := false
+	for i := 0; i < 8; i++ {
+		if err := fs.PutIdentity(ctx, fmt.Sprintf("peer:%d", i), [32]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if st, err := os.Stat(fs.path); err == nil && st.Size() > 0 {
+			flushed = true
+			break
+		}
+	}
+	if !flushed {
+		t.Fatal("expected debounced flush to fire during sustained write burst")
 	}
 }

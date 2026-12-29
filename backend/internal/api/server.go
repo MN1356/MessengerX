@@ -175,9 +175,12 @@ func NewHandlerWithToken(svc Service, authToken string) http.Handler {
 	mux.HandleFunc("GET /update/check", h.checkUpdate)
 	mux.HandleFunc("POST /update/download", h.downloadUpdate)
 	mux.HandleFunc("GET /logs", h.logs)
+	mux.HandleFunc("GET /selftest", h.selfTest)
 	mux.HandleFunc("GET /events", h.events)
+	mux.HandleFunc("POST /events/{seq}/claim-notification", h.claimMessageNotification)
+	secured := recoverMiddleware(mux)
 	if authToken == "" {
-		return mux
+		return secured
 	}
 	expected := []byte(authToken)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -186,7 +189,7 @@ func NewHandlerWithToken(svc Service, authToken string) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		mux.ServeHTTP(w, r)
+		secured.ServeHTTP(w, r)
 	})
 }
 
@@ -195,7 +198,29 @@ type handler struct {
 }
 
 func (h *handler) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, h.svc.Status())
+	writeJSON(w, http.StatusOK, struct {
+		client.Status
+		CPUSeconds float64 `json:"cpu_seconds"`
+	}{
+		Status:     h.svc.Status(),
+		CPUSeconds: cpuSeconds(),
+	})
+}
+
+func (h *handler) selfTest(w http.ResponseWriter, r *http.Request) {
+	steps := runSelfTest(r.Context())
+	allOK := true
+	for _, s := range steps {
+		if !s.OK {
+			allOK = false
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          allOK,
+		"cpu_seconds": cpuSeconds(),
+		"steps":       steps,
+	})
 }
 
 type loginRequest struct {
@@ -1419,14 +1444,57 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 		}
 		timeoutSec = v
 	}
-	seq, evts := h.svc.WaitEvents(r.Context(), since, time.Duration(timeoutSec)*time.Second)
+	var streamID string
+	if source, ok := h.svc.(interface{ EventStreamID() string }); ok {
+		streamID = source.EventStreamID()
+	}
+	previousStream := q.Get("stream")
+	reset := streamID != "" && previousStream != "" && previousStream != streamID
+	wait := time.Duration(timeoutSec) * time.Second
+	if reset {
+		since, wait = 0, 0
+	}
+	seq, evts := h.svc.WaitEvents(r.Context(), since, wait)
+	if reset {
+		evts = append([]client.Event{{Type: "resync", Seq: seq}}, evts...)
+	}
 	if evts == nil {
 		evts = []client.Event{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"seq":    seq,
-		"events": evts,
+	payload := map[string]any{"seq": seq, "events": evts}
+	if streamID != "" {
+		payload["stream"] = streamID
+	}
+	if client.SyncTraceEnabled() {
+		payload["sync_trace"] = true
+	}
+	if source, ok := h.svc.(interface{ MediaDownloads() map[string]map[string]int }); ok {
+		if downloads := source.MediaDownloads(); len(downloads) > 0 {
+			payload["downloads"] = downloads
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (h *handler) claimMessageNotification(w http.ResponseWriter, r *http.Request) {
+	seq, err := strconv.ParseUint(r.PathValue("seq"), 10, 64)
+	var request struct {
+		ThreadID  string `json:"thread_id"`
+		MessageID string `json:"message_id"`
+	}
+	if err != nil || seq == 0 || json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request) != nil {
+		writeErr(w, http.StatusBadRequest, "invalid notification claim")
+		return
+	}
+	tid, err := parseThreadID(request.ThreadID)
+	if err != nil || request.MessageID == "" {
+		writeErr(w, http.StatusBadRequest, "invalid notification claim")
+		return
+	}
+	claimer, ok := h.svc.(interface {
+		ClaimMessageNotification(uint64, int64, string) bool
 	})
+	writeJSON(w, http.StatusOK, map[string]bool{"claimed": ok && claimer.ClaimMessageNotification(seq, tid, request.MessageID)})
 }
 
 func parseThreadID(raw string) (int64, error) {

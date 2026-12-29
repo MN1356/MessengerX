@@ -8,6 +8,10 @@
 
 class CameraTxWorker;
 
+// Shared process-wide synchronization for libq10video.so loading and open/close.
+QMutex *q10VideoLibraryMutex();
+void *q10VideoLibraryHandle();
+
 // CallVideoPlayer handles remote H.264 RX (/call/video/rx via libq10video.so) and
 // manages a dedicated CameraTxWorker thread for hardware camera H.264 TX (/call/video/tx).
 class CallVideoPlayer : public QThread

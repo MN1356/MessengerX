@@ -167,7 +167,8 @@ Page {
                             verticalAlignment: VerticalAlignment.Center
                             text: backend.loggedIn ? backend.userInitials : "?"
                             textStyle {
-                                fontSize: FontSize.Medium
+                                fontSize: FontSize.PercentageValue
+                                fontSizeValue: backend.menuFontPercent
                                 fontWeight: FontWeight.Bold
                                 color: Color.White
                             }
@@ -206,7 +207,8 @@ Page {
                         topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -216,7 +218,8 @@ Page {
                         topMargin: ui.du(0.2)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -291,7 +294,8 @@ Page {
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.Medium
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent
                             fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
@@ -302,7 +306,8 @@ Page {
                         topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -362,7 +367,8 @@ Page {
                         topMargin: 0
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.Medium
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent
                             fontWeight: FontWeight.Normal
                             color: Color.create(backend.primaryText)
                         }
@@ -373,7 +379,8 @@ Page {
                         topMargin: ui.du(0.15)
                         bottomMargin: 0
                         textStyle {
-                            fontSize: FontSize.XSmall
+                            fontSize: FontSize.PercentageValue
+                            fontSizeValue: backend.menuFontPercent * 0.75
                             color: Color.create(backend.secondaryText)
                         }
                     }
@@ -412,16 +419,6 @@ Page {
                 }
             }
 
-            SettingsRow {
-                visible: backend.appLockEnabled
-                iconSource: "asset:///icons/ic_lock.png"
-                title: backend.i18n.disablePin
-                destructive: true
-                onClicked: {
-                    pinConfigSheet.openFor("disable");
-                }
-            }
-
             Container {
                 visible: backend.appLockEnabled
                 horizontalAlignment: HorizontalAlignment.Fill
@@ -430,7 +427,8 @@ Page {
                 topPadding: ui.du(0.8)
                 bottomPadding: ui.du(1.4)
                 DropDown {
-                    title: backend.i18n.appLock
+                    title: backend.i18n.autoLockDelay
+                    horizontalAlignment: HorizontalAlignment.Fill
                     Option {
                         text: backend.i18n.autoLockImmediate
                         value: 0
@@ -447,10 +445,32 @@ Page {
                         selected: backend.appLockAutoSeconds === 300
                     }
                     onSelectedValueChanged: {
-                        if (accountPage.ready) {
+                        if (accountPage.ready && typeof selectedValue === "number" && selectedValue !== backend.appLockAutoSeconds) {
                             backend.setAppLockAutoSeconds(selectedValue);
                         }
                     }
+                }
+                Label {
+                    text: backend.i18n.autoLockDelayDesc
+                    textFormat: TextFormat.Plain
+                    multiline: true
+                    topMargin: ui.du(0.35)
+                    bottomMargin: 0
+                    textStyle {
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.75
+                        color: Color.create(backend.secondaryText)
+                    }
+                }
+            }
+
+            SettingsRow {
+                visible: backend.appLockEnabled
+                iconSource: "asset:///icons/ic_lock.png"
+                title: backend.i18n.disablePin
+                destructive: true
+                onClicked: {
+                    pinConfigSheet.openFor("disable");
                 }
             }
 
@@ -469,7 +489,8 @@ Page {
                     topMargin: 0
                     bottomMargin: ui.du(0.7)
                     textStyle {
-                        fontSize: FontSize.XSmall
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.75
                         fontWeight: FontWeight.Normal
                         color: Color.create(backend.secondaryText)
                     }
@@ -541,7 +562,8 @@ Page {
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
-                                                fontSize: FontSize.Medium
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.menuFontPercent
                                                 fontWeight: FontWeight.Normal
                                                 color: Color.create(backend.primaryText)
                                             }
@@ -553,7 +575,8 @@ Page {
                                             topMargin: ui.du(0.15)
                                             bottomMargin: 0
                                             textStyle {
-                                                fontSize: FontSize.XSmall
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.menuFontPercent * 0.75
                                                 color: Color.create(backend.secondaryText)
                                             }
                                         }
@@ -563,7 +586,8 @@ Page {
                                         verticalAlignment: VerticalAlignment.Center
                                         text: backend.i18n.accountActive
                                         textStyle {
-                                            fontSize: FontSize.XSmall
+                                            fontSize: FontSize.PercentageValue
+                                            fontSizeValue: backend.menuFontPercent * 0.75
                                             color: Color.create(backend.secondaryText)
                                         }
                                     }

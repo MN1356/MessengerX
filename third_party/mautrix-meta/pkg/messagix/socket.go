@@ -143,6 +143,21 @@ func (c *Client) sendInitialThreadFetch(ctx context.Context) error {
 	return nil
 }
 
+type unsolicitedLightspeedKey struct{}
+
+// IsUnsolicitedLightspeed reports whether a table came from a push frame
+// without a request ID, rather than from a database sync or task response.
+func IsUnsolicitedLightspeed(ctx context.Context) bool {
+	return ctx.Value(unsolicitedLightspeedKey{}) == true
+}
+
+type lightspeedCursorResumeKey struct{}
+
+// IsLightspeedCursorResume identifies database updates from an existing cursor.
+func IsLightspeedCursorResume(ctx context.Context) bool {
+	return ctx.Value(lightspeedCursorResumeKey{}) == true
+}
+
 func (c *Client) handleFrame(ctx context.Context, frame []byte) error {
 	var prd PublishResponseData
 	err := json.Unmarshal(frame, &prd)
@@ -150,10 +165,12 @@ func (c *Client) handleFrame(ctx context.Context, frame []byte) error {
 		return fmt.Errorf("failed to unmarshal publish response data: %w", err)
 	}
 	ch, ok := c.socketSyncWaiters.Pop(prd.RequestID)
+	if TesterSyncTrace == "enabled" {
+		c.Logger.Info().Int64("request", prd.RequestID).Bool("sync_waiter", ok).Int("target", prd.Target).
+			Int("frame_bytes", len(frame)).Int("operations", len(prd.Sp)).Msg("[SYNC_TRACE] LS frame")
+	}
 	if ok {
-		go func() {
-			ch <- &prd
-		}()
+		ch <- &prd
 	} else if tbl, err := prd.Parse(ctx); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to parse table")
 	} else {
@@ -166,6 +183,28 @@ func (c *Client) handleFrame(ctx context.Context, frame []byte) error {
 		}
 		isNoise := len(unmapped) == 0 && len(fields) == 1 && (fields[0] == "LSUpdateTypingIndicator" || fields[0] == "LSUpdateReadReceipt")
 		if !isNoise && (len(fields) > 0 || len(prd.Sp) > 0) {
+			if TesterSyncTrace == "enabled" {
+				detail := c.Logger.Info().Int64("request", prd.RequestID).Int("unknown_ops", len(unmapped)).
+					Int("disabled_groups", len(tbl.LSDisableSyncForSyncGroup)).Strs("fields", fields)
+				if blocks := tbl.GetLSExecuteFirstBlockForSyncTransactionV4(); len(blocks) > 0 {
+					b := blocks[0]
+					detail.Int64("db", b.DatabaseID).Int64("status", int64(b.SyncStatus)).
+						Int64("txn_seq", b.CurrentSeqID).Bool("advanced", b.NextCursor != b.CurrentCursor)
+				}
+				if len(tbl.LSUpsertSequenceId) > 0 {
+					detail.Int64("mailbox_seq", tbl.LSUpsertSequenceId[0].LastAppliedMailboxSequenceId)
+				}
+				if len(tbl.LSDisableSyncForSyncGroup) > 0 {
+					sg := make([]int64, 0, len(tbl.LSDisableSyncForSyncGroup))
+					for _, d := range tbl.LSDisableSyncForSyncGroup {
+						if d != nil {
+							sg = append(sg, d.SyncGroup)
+						}
+					}
+					detail.Ints64("disable_sg", sg)
+				}
+				detail.Msg("[SYNC_TRACE] LS live table")
+			}
 			ev := c.Logger.Debug().
 				Int64("req_id", prd.RequestID).
 				Int("target", prd.Target).
@@ -195,7 +234,11 @@ func (c *Client) handleFrame(ctx context.Context, frame []byte) error {
 			}
 			ev.Msg("[MSG_TRACE] LS live frame")
 		}
-		c.HandleEvent(ctx, tbl)
+		eventCtx := ctx
+		if prd.RequestID == 0 {
+			eventCtx = context.WithValue(ctx, unsolicitedLightspeedKey{}, true)
+		}
+		c.HandleEvent(eventCtx, tbl)
 		c.syncManager.handleLiveSyncResets(ctx, tbl)
 	}
 	return nil

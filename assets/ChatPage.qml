@@ -124,11 +124,19 @@ Page {
     property string pendingVideoMsgId: ""
     property bool quickLikeHolding: false
     property int quickLikeLevel: 0
+    property bool cleanedUp: false
 
     signal backRequested()
 
     function cleanup() {
-        chatPage.backRequested.disconnect(chatPage.stopVoiceInline);
+        if (chatPage.cleanedUp) {
+            return;
+        }
+        chatPage.cleanedUp = true;
+        chatPage.stopVoiceInline();
+        chatPage.backRequested.disconnect(chatPage.cleanup);
+        backend.messageSent.disconnect(chatPage.scrollToNewestOnSend);
+        backend.audioPrepared.disconnect(chatPage.startPreparedVoice);
         backend.messagesModel.itemUpdated.disconnect(chatPage.checkPendingVideo);
         backend.messagesModel.itemsChanged.disconnect(chatPage.checkPendingVideo);
         if (typeof emojiPicker !== "undefined" && emojiPicker && emojiPicker.cleanup) {
@@ -143,16 +151,8 @@ Page {
         msgList.scrollToPosition(ScrollPosition.Beginning, ScrollAnimation.Smooth);
     }
 
-    function cleanupChatSignals() {
-        chatPage.stopVoiceInline();
-        backend.messageSent.disconnect(chatPage.scrollToNewestOnSend);
-        backend.audioPrepared.disconnect(chatPage.startPreparedVoice);
-        backend.messagesModel.itemUpdated.disconnect(chatPage.checkPendingVideo);
-        backend.messagesModel.itemsChanged.disconnect(chatPage.checkPendingVideo);
-    }
-
     onCreationCompleted: {
-        chatPage.backRequested.connect(chatPage.cleanupChatSignals);
+        chatPage.backRequested.connect(chatPage.cleanup);
         backend.messageSent.connect(chatPage.scrollToNewestOnSend);
         backend.audioPrepared.connect(chatPage.startPreparedVoice);
         backend.messagesModel.itemUpdated.connect(chatPage.checkPendingVideo);
@@ -340,16 +340,8 @@ Page {
         if (!url || url.length == 0) {
             return;
         }
-        var shared = backend.activeThreadSharedItems("photos");
-        var urls = [];
-        for (var i = 0; i < shared.length; ++i) {
-            var it = shared[i];
-            if (it && !it.is_video && it.image_url && it.image_url.length > 0) {
-                urls.push("" + it.image_url);
-            }
-        }
         var sheet = imageViewerDef.createObject();
-        sheet.setGallery(url, urls);
+        sheet.setGallery(url, backend.activeThreadPhotoUrls(0));
         sheet.open();
     }
 
@@ -1163,6 +1155,27 @@ Page {
             background: Color.create("#0084FF")
         }
 
+        // An attachment can start downloading before its message row exists.
+        Label {
+            horizontalAlignment: HorizontalAlignment.Center
+            visible: text.length > 0
+            textStyle.fontSize: FontSize.Small
+            textStyle.color: Color.create(backend.secondaryText)
+            text: {
+                var active = backend.downloads[backend.activeThreadId] || ({});
+                var labels = [];
+                for (var id in active) {
+                    if (typeof active[id] !== "number") continue;
+                    if (!backend.hasMessageRow(id)) {
+                        labels.push(active[id] >= 0 ? msgList.downloadPercentText(active[id]) : "…");
+                    }
+                }
+                if (!labels.length) return "";
+                if (labels.length === 1 && labels[0] === "…") return backend.i18n.downloading;
+                return msgList.downloadProgressText(labels.join(" · "));
+            }
+        }
+
         Container {
             visible: backend.busy
             horizontalAlignment: HorizontalAlignment.Fill
@@ -1377,6 +1390,7 @@ Page {
                 }
                 msgList.pausedGifIds = next;
             }
+            property variant downloads: backend.downloads[backend.activeThreadId] || ({})
             property string pendingVideoId: chatPage.pendingVideoMsgId
             property real bubbleMaxW: Math.round(chatPage.pageWidth * 5.0 / 9.0)
             property real bbmBubbleW: Math.round(chatPage.pageWidth * 0.82)
@@ -1388,6 +1402,20 @@ Page {
                 orientation: LayoutOrientation.BottomToTop
             }
             dataModel: backend.messagesModel
+
+            function downloadPercentText(percent) {
+                return backend.i18n.downloadPercent.replace("%1", percent);
+            }
+
+            function downloadProgressText(label) {
+                return backend.i18n.downloadProgress.replace("%1", label);
+            }
+
+            function downloadStatusText(percent) {
+                if (typeof percent !== "number" || percent < 0)
+                    return backend.i18n.downloading;
+                return msgList.downloadProgressText(msgList.downloadPercentText(percent));
+            }
 
             function startBulkSelect(indexPath) {
                 chatPage.enterBulkSelect(indexPath);
@@ -1858,8 +1886,9 @@ Page {
                                     topMargin: ui.du(0.4)
                                     bottomMargin: ui.du(0.6)
                                     textStyle {
-                                        base: pollRow.ListItem.view.emojiStyle
-                                        fontSize: FontSize.Medium
+                                        base: pollRow.ListItem.view ? pollRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                        fontSize: FontSize.PercentageValue
+                                        fontSizeValue: backend.messageFontPercent
                                         fontWeight: FontWeight.Bold
                                         color: Color.create(backend.incomingText)
                                     }
@@ -1918,8 +1947,9 @@ Page {
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
-                                                base: pollRow.ListItem.view.emojiStyle
-                                                fontSize: FontSize.Small
+                                                base: pollRow.ListItem.view ? pollRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.messageFontPercent
                                                 fontWeight: (ListItemData.poll_options && ListItemData.poll_options.length > 0 && ListItemData.poll_options[0].selected) ? FontWeight.Bold : FontWeight.Normal
                                                 color: Color.create(backend.incomingText)
                                             }
@@ -2007,8 +2037,9 @@ Page {
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
-                                                base: pollRow.ListItem.view.emojiStyle
-                                                fontSize: FontSize.Small
+                                                base: pollRow.ListItem.view ? pollRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.messageFontPercent
                                                 fontWeight: (ListItemData.poll_options && ListItemData.poll_options.length > 1 && ListItemData.poll_options[1].selected) ? FontWeight.Bold : FontWeight.Normal
                                                 color: Color.create(backend.incomingText)
                                             }
@@ -2096,8 +2127,9 @@ Page {
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
-                                                base: pollRow.ListItem.view.emojiStyle
-                                                fontSize: FontSize.Small
+                                                base: pollRow.ListItem.view ? pollRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.messageFontPercent
                                                 fontWeight: (ListItemData.poll_options && ListItemData.poll_options.length > 2 && ListItemData.poll_options[2].selected) ? FontWeight.Bold : FontWeight.Normal
                                                 color: Color.create(backend.incomingText)
                                             }
@@ -2185,8 +2217,9 @@ Page {
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
-                                                base: pollRow.ListItem.view.emojiStyle
-                                                fontSize: FontSize.Small
+                                                base: pollRow.ListItem.view ? pollRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.messageFontPercent
                                                 fontWeight: (ListItemData.poll_options && ListItemData.poll_options.length > 3 && ListItemData.poll_options[3].selected) ? FontWeight.Bold : FontWeight.Normal
                                                 color: Color.create(backend.incomingText)
                                             }
@@ -2283,6 +2316,9 @@ Page {
                     type: "msg"
                     Container {
                         id: msgRow
+                        property variant downloadPct: msgRow.ListItem.view && msgRow.ListItem.view.downloads ? msgRow.ListItem.view.downloads[ListItemData.id] : undefined
+                        property string downloadLabel: msgRow.ListItem.view
+                            ? msgRow.ListItem.view.downloadStatusText(msgRow.downloadPct) : backend.i18n.downloading
                         horizontalAlignment: HorizontalAlignment.Fill
                         leftPadding: backend.bbmStyle ? ui.du(2.4) : ui.du(1.4)
                         rightPadding: backend.bbmStyle ? ui.du(2.4) : ui.du(1.4)
@@ -2447,6 +2483,14 @@ Page {
                             id: bubbleWrap
                             property bool isBbmMediaCard: backend.bbmStyle && ListItemData.kind != "sticker" && ((ListItemData.image_url && ListItemData.image_url.length > 0) || !!ListItemData.is_video || (!ListItemData.is_audio && (ListItemData.kind == "file" || (ListItemData.file_name && ListItemData.file_name.length > 0) || (ListItemData.file_path && ListItemData.file_path.length > 0))))
                             property bool isBbmSpecialCard: bubbleWrap.isBbmMediaCard || !!ListItemData.is_gif || !!ListItemData.is_audio || ListItemData.kind == "call" || ListItemData.kind == "location" || ListItemData.kind == "poll"
+                            // Keep the photo and its caption in one message row, with the
+                            // outgoing bubble painted only behind the caption and receipt.
+                            property bool separatePhoto: !backend.bbmStyle && !!ListItemData.is_self
+                                && !!ListItemData.image_url && !!ListItemData.text
+                                && !ListItemData.is_video && !ListItemData.is_audio && !ListItemData.is_gif
+                                && ListItemData.kind != "sticker" && ListItemData.kind != "file"
+                                && ListItemData.kind != "call" && ListItemData.kind != "poll"
+                                && ListItemData.kind != "unsent"
                             property bool noBubbleBg: (ListItemData.kind == "sticker") || (!backend.bbmStyle && !!ListItemData.photo_only && !(ListItemData.reply_to_id && ListItemData.reply_to_id.length > 0) && !(ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0))
                             property bool hasTail: !ListItemData.grouped_below && !ListItemData.photo_only
                             property bool bbmCard: backend.bbmStyle && ListItemData.kind != "sticker"
@@ -2465,8 +2509,28 @@ Page {
                                 }
                             ]
 
+                            ImageView {
+                                visible: bubbleWrap.separatePhoto
+                                imageSource: bubbleWrap.separatePhoto ? ListItemData.image_url : ""
+                                loadEffect: ImageViewLoadEffect.None
+                                scalingMethod: ScalingMethod.AspectFit
+                                horizontalAlignment: HorizontalAlignment.Right
+                                bottomMargin: ui.du(0.45)
+                                preferredWidth: bubbleWrap.separatePhoto && msgRow.ListItem.view ? msgRow.ListItem.view.photoDispW(ListItemData.image_w, ListItemData.image_h) : 0
+                                preferredHeight: bubbleWrap.separatePhoto && msgRow.ListItem.view ? msgRow.ListItem.view.photoDispH(ListItemData.image_w, ListItemData.image_h) : 0
+                                gestureHandlers: [
+                                    TapHandler {
+                                        onTapped: {
+                                            if (msgRow.ListItem.view) {
+                                                msgRow.ListItem.view.openPhoto(ListItemData.image_url);
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+
                             Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
+                                horizontalAlignment: bubbleWrap.separatePhoto ? HorizontalAlignment.Right : HorizontalAlignment.Fill
                                 layout: DockLayout {
                                 }
 
@@ -2663,8 +2727,9 @@ Page {
                                                 topMargin: 0
                                                 bottomMargin: ui.du(0.55)
                                                 textStyle {
-                                                    base: msgRow.ListItem.view.emojiStyle
-                                                    fontSize: backend.fontSizeLevel == 0 ? FontSize.Small : (backend.fontSizeLevel == 2 ? FontSize.Large : (backend.fontSizeLevel == 3 ? FontSize.XLarge : (backend.fontSizeLevel == 4 ? FontSize.XXLarge : FontSize.Medium)))
+                                                    base: msgRow.ListItem.view ? msgRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                    fontSize: FontSize.PercentageValue
+                                                    fontSizeValue: backend.messageFontPercent
                                                     color: Color.create(backend.incomingText)
                                                 }
                                             }
@@ -2741,7 +2806,7 @@ Page {
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
-                                                base: msgRow.ListItem.view.emojiStyle
+                                                base: msgRow.ListItem.view ? msgRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
                                                 fontSize: FontSize.XSmall
                                                 color: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#E8F3FF") : Color.create(backend.secondaryText)
                                             }
@@ -2868,7 +2933,7 @@ Page {
                                             }
                                         }
                                         Label {
-                                            text: ListItemData.is_video ? ((ListItemData.file_path && ListItemData.file_path.length > 0) ? (ListItemData.is_self ? backend.i18n.videoSent : backend.i18n.videoReceived) : backend.i18n.downloading) : (ListItemData.is_self ? backend.i18n.imageSent : backend.i18n.imageReceived)
+                                            text: ListItemData.is_video ? ((ListItemData.file_path && ListItemData.file_path.length > 0) ? (ListItemData.is_self ? backend.i18n.videoSent : backend.i18n.videoReceived) : msgRow.downloadLabel) : (ListItemData.is_self ? backend.i18n.imageSent : backend.i18n.imageReceived)
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
@@ -2881,7 +2946,7 @@ Page {
                                 }
 
                                 Container {
-                                    visible: !bubbleWrap.bbmCard && ((ListItemData.image_url && ListItemData.image_url.length > 0) || !!ListItemData.is_video)
+                                    visible: !bubbleWrap.bbmCard && !bubbleWrap.separatePhoto && ((ListItemData.image_url && ListItemData.image_url.length > 0) || !!ListItemData.is_video)
                                     bottomPadding: ListItemData.photo_only ? 0 : ui.du(0.5)
                                     layout: DockLayout {
                                     }
@@ -2911,7 +2976,7 @@ Page {
                                     ]
                                     Container {
                                         visible: !!ListItemData.is_video && !gifAnim.hasAnimation && (!ListItemData.image_url || ListItemData.image_url.length === 0)
-                                        preferredWidth: Math.min(ui.du(34.0), Math.max(ui.du(20.0), msgRow.ListItem.view.bubbleMaxW - ui.du(3.0)))
+                                        preferredWidth: Math.min(ui.du(34.0), Math.max(ui.du(20.0), (msgRow.ListItem.view ? msgRow.ListItem.view.bubbleMaxW : ui.du(36.0)) - ui.du(3.0)))
                                         preferredHeight: ui.du(20.0)
                                         background: Color.create("#1C1E21")
                                     }
@@ -2925,7 +2990,7 @@ Page {
                                     }
                                     ImageView {
                                         visible: !gifAnim.hasAnimation && ListItemData.image_url && ListItemData.image_url.length > 0
-                                        imageSource: ListItemData.image_url
+                                        imageSource: bubbleWrap.separatePhoto ? "" : ListItemData.image_url
                                         loadEffect: ImageViewLoadEffect.None
                                         scalingMethod: ScalingMethod.AspectFit
                                         preferredWidth: msgRow.ListItem.view.photoDispW(ListItemData.image_w, ListItemData.image_h)
@@ -3255,7 +3320,7 @@ Page {
                                             }
                                         }
                                         Label {
-                                            text: (ListItemData.file_path && ListItemData.file_path.length > 0) ? (ListItemData.is_self ? backend.i18n.fileSent : backend.i18n.fileReceived) : backend.i18n.downloading
+                                            text: (ListItemData.file_path && ListItemData.file_path.length > 0) ? (ListItemData.is_self ? backend.i18n.fileSent : backend.i18n.fileReceived) : msgRow.downloadLabel
                                             topMargin: 0
                                             bottomMargin: 0
                                             textStyle {
@@ -3319,7 +3384,7 @@ Page {
                                             horizontalAlignment: HorizontalAlignment.Fill
                                             Button {
                                                 horizontalAlignment: HorizontalAlignment.Fill
-                                                text: ListItemData.file_path && ListItemData.file_path.length > 0 ? backend.i18n.open : backend.i18n.downloading
+                                                text: ListItemData.file_path && ListItemData.file_path.length > 0 ? backend.i18n.open : msgRow.downloadLabel
                                                 enabled: ListItemData.file_path && ListItemData.file_path.length > 0
                                                 focusPolicy: FocusPolicy.None
                                                 onClicked: {
@@ -3415,8 +3480,9 @@ Page {
                                         topMargin: 0
                                         bottomMargin: 0
                                         textStyle {
-                                            base: msgRow.ListItem.view.emojiStyle
-                                            fontSize: ListItemData.is_emoji_only ? FontSize.XXLarge : (backend.fontSizeLevel == 0 ? FontSize.Small : (backend.fontSizeLevel == 2 ? FontSize.Large : (backend.fontSizeLevel == 3 ? FontSize.XLarge : (backend.fontSizeLevel == 4 ? FontSize.XXLarge : FontSize.Medium))))
+                                            base: msgRow.ListItem.view ? msgRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                            fontSize: FontSize.PercentageValue
+                                            fontSizeValue: backend.messageFontPercent * (ListItemData.is_emoji_only ? 1.6 : 1)
                                             color: Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : backend.incomingText)
                                         }
                                     }
@@ -3506,7 +3572,7 @@ Page {
                                                     text: msgRow.ListItem.view.truncText(ListItemData.link_title, bubbleWrap.bbmCard ? 65 : 110)
                                                     multiline: true
                                                     textStyle {
-                                                        base: msgRow.ListItem.view.emojiStyle
+                                                        base: msgRow.ListItem.view ? msgRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
                                                         fontSize: FontSize.Small
                                                         fontWeight: FontWeight.Bold
                                                         color: Color.create((ListItemData.is_self && !bubbleWrap.bbmCard) ? "#FFFFFF" : backend.incomingText)
@@ -3523,7 +3589,7 @@ Page {
                                                     text: msgRow.ListItem.view.truncText(ListItemData.link_desc, bubbleWrap.bbmCard ? 70 : 140)
                                                     multiline: true
                                                     textStyle {
-                                                        base: msgRow.ListItem.view.emojiStyle
+                                                        base: msgRow.ListItem.view ? msgRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
                                                         fontSize: FontSize.XSmall
                                                         color: (ListItemData.is_self && !bubbleWrap.bbmCard) ? Color.create("#D6EAFF") : Color.create(backend.secondaryText)
                                                     }
@@ -3548,14 +3614,30 @@ Page {
                                     }
                                 }
 
+                                Label {
+                                    visible: typeof msgRow.downloadPct === "number" && (ListItemData.is_audio || (!ListItemData.file_name && ListItemData.kind != "file") || (!bubbleWrap.bbmCard && ListItemData.is_video))
+                                    text: msgRow.downloadLabel
+                                    horizontalAlignment: HorizontalAlignment.Right
+                                    textStyle.fontSize: FontSize.XSmall
+                                    textStyle.color: ListItemData.is_self && !bubbleWrap.noBubbleBg && !bubbleWrap.bbmCard ? Color.White : Color.create(backend.secondaryText)
+                                }
+
                                 Container {
-                                    visible: (!bubbleWrap.bbmCard && (ListItemData.show_time || ListItemData.send_failed)) || (bubbleWrap.bbmCard && ListItemData.send_failed)
+                                    visible: !!ListItemData.media_sending || (!bubbleWrap.bbmCard && (ListItemData.show_time || ListItemData.send_failed)) || (bubbleWrap.bbmCard && ListItemData.send_failed)
                                     horizontalAlignment: HorizontalAlignment.Right
                                     topPadding: ui.du(0.3)
                                     layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                if (ListItemData.send_failed)
+                                                    backend.retryFailedMessage(ListItemData.id);
+                                            }
+                                        }
+                                    ]
                                     Label {
                                         verticalAlignment: VerticalAlignment.Center
-                                        text: ListItemData.timeLabel + ((!bubbleWrap.bbmCard && ListItemData.is_self && !ListItemData.send_failed && ListItemData.receipt_status && ListItemData.receipt_status.length > 0) ? (" · " + ListItemData.receipt_status) : "")
+                                        text: ListItemData.media_sending ? ListItemData.receipt_status : ListItemData.timeLabel + ((!bubbleWrap.bbmCard && ListItemData.is_self && !ListItemData.send_failed && ListItemData.receipt_status && ListItemData.receipt_status.length > 0) ? (" · " + ListItemData.receipt_status) : "")
                                         textStyle {
                                             fontSize: FontSize.XXSmall
                                             color: ListItemData.send_failed ? Color.create("#FCA5A5") : ((ListItemData.is_self && !bubbleWrap.noBubbleBg && !bubbleWrap.bbmCard) ? Color.create("#D6EAFF") : Color.create(backend.secondaryText))
@@ -3630,7 +3712,7 @@ Page {
                                         text: ListItemData.react_fallback || ""
                                         textFormat: TextFormat.Plain
                                         textStyle {
-                                            base: msgRow.ListItem.view.emojiStyle
+                                            base: msgRow.ListItem.view ? msgRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
                                             fontSize: FontSize.Medium
                                             color: Color.create(backend.primaryText)
                                         }
@@ -3736,7 +3818,7 @@ Page {
                             // Hyperberry-style BBM foot: accent bar + diagonal tail (last row of group only)
                             Container {
                                 visible: bubbleWrap.bbmCard && !ListItemData.grouped_below
-                                preferredWidth: msgRow.ListItem.view.bbmBubbleW
+                                preferredWidth: msgRow.ListItem.view ? msgRow.ListItem.view.bbmBubbleW : ui.du(36.0)
                                 horizontalAlignment: HorizontalAlignment.Fill
                                 layout: DockLayout {
                                 }
@@ -3747,7 +3829,7 @@ Page {
                                     loadEffect: ImageViewLoadEffect.None
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     verticalAlignment: VerticalAlignment.Top
-                                    preferredWidth: msgRow.ListItem.view.bbmBubbleW
+                                    preferredWidth: msgRow.ListItem.view ? msgRow.ListItem.view.bbmBubbleW : ui.du(36.0)
                                     preferredHeight: ui.du(0.9)
                                 }
                                 ImageView {
@@ -3757,7 +3839,7 @@ Page {
                                     loadEffect: ImageViewLoadEffect.None
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     verticalAlignment: VerticalAlignment.Top
-                                    preferredWidth: msgRow.ListItem.view.bbmBubbleW
+                                    preferredWidth: msgRow.ListItem.view ? msgRow.ListItem.view.bbmBubbleW : ui.du(36.0)
                                     preferredHeight: ui.du(0.9)
                                 }
                                 ImageView {
@@ -3880,7 +3962,7 @@ Page {
                                             text: ListItemData.react_fallback || ""
                                             textFormat: TextFormat.Plain
                                             textStyle {
-                                                base: msgRow.ListItem.view.emojiStyle
+                                                base: msgRow.ListItem.view ? msgRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
                                                 fontSize: FontSize.Medium
                                                 color: Color.create(backend.primaryText)
                                             }
@@ -4691,20 +4773,16 @@ Page {
                         orientation: LayoutOrientation.LeftToRight
                     }
 
-                    TextField {
+                    MessageComposer {
                         id: composer
                         layoutProperties: StackLayoutProperties {
                             spaceQuota: 1
                         }
                         verticalAlignment: VerticalAlignment.Center
                         hintText: backend.i18n.messageHint
-                        inputMode: TextFieldInputMode.Chat
                         minHeight: backend.bbmStyle ? ui.du(10.0) : ui.du(6.2)
-                        backgroundVisible: false
-                        focusHighlightEnabled: false
                         focusRetentionPolicyFlags: FocusRetentionPolicy.LoseToFocusable
                         textStyle.base: chatPage.emojiStyle
-                        textStyle.color: Color.create(backend.primaryText)
                         onTextChanging: {
                             chatPage.draftText = text;
                             var nonEmpty = text.trim().length > 0;
@@ -4716,8 +4794,6 @@ Page {
                             chatPage.updateMentionSuggestions(text);
                         }
                         input {
-                            submitKey: SubmitKey.Send
-                            submitKeyFocusBehavior: SubmitKeyFocusBehavior.Keep
                             onSubmitted: {
                                 chatPage.submitText();
                             }
@@ -5008,11 +5084,14 @@ Page {
                     }
                 }
                 Label {
-                    horizontalAlignment: HorizontalAlignment.Center
+                    horizontalAlignment: HorizontalAlignment.Fill
                     topMargin: ui.du(0.5)
                     text: backend.i18n.attachCamera
+                    multiline: true
                     textStyle {
-                        fontSize: FontSize.XXSmall
+                        textAlign: TextAlign.Center
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.62
                         color: Color.create(backend.secondaryText)
                     }
                 }
@@ -5053,11 +5132,14 @@ Page {
                     }
                 }
                 Label {
-                    horizontalAlignment: HorizontalAlignment.Center
+                    horizontalAlignment: HorizontalAlignment.Fill
                     topMargin: ui.du(0.5)
                     text: backend.i18n.attachImage
+                    multiline: true
                     textStyle {
-                        fontSize: FontSize.XXSmall
+                        textAlign: TextAlign.Center
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.62
                         color: Color.create(backend.secondaryText)
                     }
                 }
@@ -5098,11 +5180,14 @@ Page {
                     }
                 }
                 Label {
-                    horizontalAlignment: HorizontalAlignment.Center
+                    horizontalAlignment: HorizontalAlignment.Fill
                     topMargin: ui.du(0.5)
                     text: backend.i18n.attachVoice
+                    multiline: true
                     textStyle {
-                        fontSize: FontSize.XXSmall
+                        textAlign: TextAlign.Center
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.62
                         color: Color.create(backend.secondaryText)
                     }
                 }
@@ -5143,11 +5228,14 @@ Page {
                     }
                 }
                 Label {
-                    horizontalAlignment: HorizontalAlignment.Center
+                    horizontalAlignment: HorizontalAlignment.Fill
                     topMargin: ui.du(0.5)
                     text: backend.i18n.attachFile
+                    multiline: true
                     textStyle {
-                        fontSize: FontSize.XXSmall
+                        textAlign: TextAlign.Center
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.62
                         color: Color.create(backend.secondaryText)
                     }
                 }
@@ -5188,11 +5276,14 @@ Page {
                     }
                 }
                 Label {
-                    horizontalAlignment: HorizontalAlignment.Center
+                    horizontalAlignment: HorizontalAlignment.Fill
                     topMargin: ui.du(0.5)
                     text: backend.i18n.attachLocation
+                    multiline: true
                     textStyle {
-                        fontSize: FontSize.XXSmall
+                        textAlign: TextAlign.Center
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.62
                         color: Color.create(backend.secondaryText)
                     }
                 }
@@ -5238,11 +5329,14 @@ Page {
                     }
                 }
                 Label {
-                    horizontalAlignment: HorizontalAlignment.Center
+                    horizontalAlignment: HorizontalAlignment.Fill
                     topMargin: ui.du(0.5)
                     text: backend.i18n.attachPoll
+                    multiline: true
                     textStyle {
-                        fontSize: FontSize.XXSmall
+                        textAlign: TextAlign.Center
+                        fontSize: FontSize.PercentageValue
+                        fontSizeValue: backend.menuFontPercent * 0.62
                         color: Color.create(backend.secondaryText)
                     }
                 }
@@ -5547,23 +5641,27 @@ Page {
             mode: FilePickerMode.PickerMultiple
             title: backend.i18n.pickMediaTitle
             onFileSelected: {
-                var cap = (chatPage.draftText.length > 0 ? chatPage.draftText : composer.text).trim();
-                if (selectedFiles.length === 1) {
-                    var lp = ("" + selectedFiles[0]).toLowerCase();
-                    if (lp.indexOf(".jpg") > 0 || lp.indexOf(".jpeg") > 0 || lp.indexOf(".png") > 0 || lp.indexOf(".webp") > 0 || lp.indexOf(".bmp") > 0) {
-                        backend.openMediaPreview(selectedFiles[0]);
-                        mediaPreviewSheet.captionDraft = cap;
-                        mediaPreviewCaption.text = cap;
-                        mediaPreviewSheet.open();
-                        return;
+                var paths = [];
+                var previewPath = "";
+                for (var i = 0; i < selectedFiles.length; ++i) {
+                    var path = String(selectedFiles[i]);
+                    paths.push(path);
+                    if (!previewPath && /\.(jpe?g|png|webp|bmp)$/i.test(path)) {
+                        previewPath = path;
                     }
-                    backend.sendMedia(selectedFiles[0]);
-                } else if (selectedFiles.length > 1) {
-                    backend.sendMediaBatch(selectedFiles);
                 }
-                if (selectedFiles.length > 0 && cap.length > 0) {
-                    backend.sendMessage(cap);
-                    chatPage.clearComposer();
+                if (paths.length === 0) {
+                    return;
+                }
+                var cap = (chatPage.draftText.length > 0 ? chatPage.draftText : composer.text).trim();
+                if (previewPath) {
+                    mediaPreviewSheet.openSelection(paths, previewPath, cap);
+                    return;
+                }
+                if (paths.length === 1) {
+                    backend.sendMedia(paths[0]);
+                } else {
+                    backend.sendMediaBatch(paths);
                 }
             }
         },
@@ -6145,17 +6243,17 @@ Page {
                                     }
                                     Container {
                                         horizontalAlignment: HorizontalAlignment.Fill
-                                        leftPadding: ui.du(1.8 * fwdRow.ListItem.view.scaleZ)
-                                        rightPadding: ui.du(1.8 * fwdRow.ListItem.view.scaleZ)
-                                        topPadding: ui.du(1.0 * fwdRow.ListItem.view.scaleZ)
-                                        bottomPadding: ui.du(1.0 * fwdRow.ListItem.view.scaleZ)
+                                        leftPadding: ui.du(1.8 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
+                                        rightPadding: ui.du(1.8 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
+                                        topPadding: ui.du(1.0 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
+                                        bottomPadding: ui.du(1.0 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
                                         layout: StackLayout {
                                             orientation: LayoutOrientation.LeftToRight
                                         }
                                         Container {
-                                            preferredWidth: ui.du(6.0 * fwdRow.ListItem.view.scaleZ)
-                                            preferredHeight: ui.du(6.0 * fwdRow.ListItem.view.scaleZ)
-                                            rightMargin: ui.du(1.4 * fwdRow.ListItem.view.scaleZ)
+                                            preferredWidth: ui.du(6.0 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
+                                            preferredHeight: ui.du(6.0 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
+                                            rightMargin: ui.du(1.4 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
                                             verticalAlignment: VerticalAlignment.Center
                                             layout: DockLayout {}
                                             Container {
@@ -6188,8 +6286,8 @@ Page {
                                                 imageSource: ListItemData.avatar_url || ""
                                                 loadEffect: ImageViewLoadEffect.None
                                                 scalingMethod: ScalingMethod.AspectFill
-                                                preferredWidth: ui.du(6.0 * fwdRow.ListItem.view.scaleZ)
-                                                preferredHeight: ui.du(6.0 * fwdRow.ListItem.view.scaleZ)
+                                                preferredWidth: ui.du(6.0 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
+                                                preferredHeight: ui.du(6.0 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
                                                 horizontalAlignment: HorizontalAlignment.Fill
                                                 verticalAlignment: VerticalAlignment.Fill
                                             }
@@ -6218,7 +6316,7 @@ Page {
                                     }
                                     Container {
                                         horizontalAlignment: HorizontalAlignment.Fill
-                                        leftPadding: ui.du(9.2 * fwdRow.ListItem.view.scaleZ)
+                                        leftPadding: ui.du(9.2 * (fwdRow.ListItem.view ? fwdRow.ListItem.view.scaleZ : 1.0))
                                         Container {
                                             horizontalAlignment: HorizontalAlignment.Fill
                                             preferredHeight: ui.px(1)
@@ -6234,31 +6332,59 @@ Page {
         },
         Sheet {
             id: mediaPreviewSheet
+            property variant selectedPaths: []
+            property string targetThreadId: ""
             property string captionDraft: ""
+            property bool singlePhoto: selectedPaths.length === 1
+
+            function openSelection(paths, previewPath, draft) {
+                mediaPreviewSheet.targetThreadId = backend.activeThreadId;
+                mediaPreviewSheet.selectedPaths = paths;
+                backend.openMediaPreview(previewPath);
+                mediaPreviewSheet.captionDraft = paths.length === 1 ? draft : "";
+                mediaPreviewCaption.text = mediaPreviewSheet.captionDraft;
+                photoQuality.selectedIndex = backend.compressImages ? 0 : 1;
+                mediaPreviewSheet.open();
+            }
+
+            function sendSelection() {
+                if (!mediaPreviewSheet.selectedPaths.length || backend.mediaPreviewBusy
+                    || !backend.mediaPreviewPath || mediaPreviewSheet.targetThreadId !== backend.activeThreadId) {
+                    return;
+                }
+                var single = mediaPreviewSheet.singlePhoto;
+                var paths = single ? [backend.mediaPreviewPath] : mediaPreviewSheet.selectedPaths;
+                var cap = single ? mediaPreviewSheet.captionDraft.trim() : "";
+                backend.sendMediaSelection(paths, cap, photoQuality.selectedIndex === 0);
+                if (single && cap.length > 0 && composer.text.trim() === cap) {
+                    chatPage.clearComposer();
+                }
+                mediaPreviewSheet.close();
+            }
+
+            onClosed: {
+                mediaPreviewSheet.selectedPaths = [];
+                mediaPreviewSheet.targetThreadId = "";
+                mediaPreviewCaption.text = "";
+                mediaPreviewSheet.captionDraft = "";
+                backend.openMediaPreview("");
+            }
+
             Page {
                 titleBar: TitleBar {
-                    title: backend.i18n.photoPreviewTitle
+                    title: mediaPreviewSheet.selectedPaths.length > 1
+                        ? mediaPreviewSheet.selectedPaths.length + " " + backend.i18n.selectedCount
+                        : backend.i18n.photoPreviewTitle
                     dismissAction: ActionItem {
                         title: backend.i18n.cancel
-                        onTriggered: {
-                            mediaPreviewSheet.captionDraft = "";
-                            mediaPreviewCaption.text = "";
-                            mediaPreviewSheet.close();
-                        }
+                        onTriggered: { mediaPreviewSheet.close(); }
                     }
                     acceptAction: ActionItem {
                         title: backend.i18n.send
                         enabled: !backend.mediaPreviewBusy && backend.mediaPreviewPath.length > 0
-                        onTriggered: {
-                            var cap = (mediaPreviewSheet.captionDraft.length > 0 ? mediaPreviewSheet.captionDraft : mediaPreviewCaption.text).trim();
-                            backend.sendMediaWithCaption(backend.mediaPreviewPath, cap);
-                            if (cap.length > 0 && composer.text.trim() === cap) {
-                                chatPage.clearComposer();
-                            }
-                            mediaPreviewSheet.captionDraft = "";
-                            mediaPreviewCaption.text = "";
-                            mediaPreviewSheet.close();
-                        }
+                            && mediaPreviewSheet.selectedPaths.length > 0
+                            && backend.activeThreadId === mediaPreviewSheet.targetThreadId
+                        onTriggered: { mediaPreviewSheet.sendSelection(); }
                     }
                 }
                 Container {
@@ -6279,7 +6405,25 @@ Page {
                             verticalAlignment: VerticalAlignment.Fill
                         }
                     }
+                    SegmentedControl {
+                        id: photoQuality
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        leftMargin: ui.du(1.4)
+                        rightMargin: ui.du(1.4)
+                        topMargin: ui.du(0.8)
+                        bottomMargin: ui.du(0.8)
+                        Option {
+                            text: backend.i18n.photoQualityCompress
+                            value: "compressed"
+                        }
+                        Option {
+                            text: backend.i18n.photoQualityKeep
+                            value: "original"
+                            selected: true
+                        }
+                    }
                     Container {
+                        visible: mediaPreviewSheet.singlePhoto
                         horizontalAlignment: HorizontalAlignment.Fill
                         background: Color.create(backend.composerBarBg)
                         leftPadding: ui.du(1.4)

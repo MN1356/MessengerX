@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
@@ -12,10 +13,17 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+)
+
+const (
+	maxDecodeImagePixels     = 16 * 1000 * 1000 // ~64 MiB RGBA worst case
+	maxDecodeGifCanvasPixels = 2 * 1000 * 1000  // ~8 MiB RGBA canvas
+	maxDecodeGifTotalPixels  = 32 * 1000 * 1000 // ~32 MiB paletted frames across all GIF frames
 )
 
 // GifFramesResult holds cached extracted PNG frames for an animated GIF.
@@ -31,10 +39,7 @@ func gifPathKey(cleanPath string) string {
 }
 
 func cleanInputMediaPath(raw string) string {
-	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(s, "file://") {
-		s = strings.TrimPrefix(s, "file://")
-	}
+	s := outgoingLocalPath(raw)
 	if s == "" {
 		return ""
 	}
@@ -70,6 +75,105 @@ func downscaleNearest(src *image.RGBA, maxEdge int) image.Image {
 		}
 	}
 	return dst
+}
+
+// checkGifPixelBudget validates canvas dimensions and total frame*pixel budget before gif.DecodeAll
+// so a small compressed GIF bomb cannot OOM the 85 MiB BB10 daemon.
+func checkGifPixelBudget(f *os.File) error {
+	cfg, err := gif.DecodeConfig(f)
+	if err != nil {
+		return fmt.Errorf("decode gif config: %w", err)
+	}
+	canvasPx := int64(cfg.Width) * int64(cfg.Height)
+	if cfg.Width <= 0 || cfg.Height <= 0 || canvasPx > maxDecodeGifCanvasPixels {
+		return fmt.Errorf("%w: gif dimensions exceed memory limit", ErrBadInput)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	r := bufio.NewReaderSize(f, 4096)
+	var hdr [13]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return err
+	}
+	if hdr[10]&0x80 != 0 {
+		gctSize := 3 * (1 << ((hdr[10] & 0x07) + 1))
+		if _, err := io.CopyN(io.Discard, r, int64(gctSize)); err != nil {
+			return err
+		}
+	}
+	skipSubBlocks := func() error {
+		for {
+			sz, err := r.ReadByte()
+			if err != nil {
+				return err
+			}
+			if sz == 0 {
+				return nil
+			}
+			if _, err := io.CopyN(io.Discard, r, int64(sz)); err != nil {
+				return err
+			}
+		}
+	}
+	var totalPx int64
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return err
+		}
+		switch b {
+		case 0x3B: // Trailer
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+			return nil
+		case 0x21: // Extension
+			if _, err := r.ReadByte(); err != nil {
+				return err
+			}
+			if err := skipSubBlocks(); err != nil {
+				return err
+			}
+		case 0x2C: // Image Descriptor
+			var desc [9]byte
+			if _, err := io.ReadFull(r, desc[:]); err != nil {
+				return err
+			}
+			fw := int64(desc[4]) | int64(desc[5])<<8
+			fh := int64(desc[6]) | int64(desc[7])<<8
+			framePx := fw * fh
+			if framePx <= 0 {
+				framePx = canvasPx
+			}
+			totalPx += framePx
+			if totalPx > maxDecodeGifTotalPixels {
+				return fmt.Errorf("%w: gif frame budget exceeds memory limit", ErrBadInput)
+			}
+			if desc[8]&0x80 != 0 {
+				lctSize := 3 * (1 << ((desc[8] & 0x07) + 1))
+				if _, err := io.CopyN(io.Discard, r, int64(lctSize)); err != nil {
+					return err
+				}
+			}
+			if _, err := r.ReadByte(); err != nil { // LZW min code size
+				return err
+			}
+			if err := skipSubBlocks(); err != nil {
+				return err
+			}
+		default:
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+	_, err = f.Seek(0, io.SeekStart)
+	return err
 }
 
 // ExtractGifFrames decodes an animated GIF into cached PNG frames on disk.
@@ -114,6 +218,10 @@ func (m *Manager) ExtractGifFrames(rawPath string) (*GifFramesResult, error) {
 		return nil, err
 	}
 	defer f.Close()
+
+	if err := checkGifPixelBudget(f); err != nil {
+		return nil, err
+	}
 
 	g, err := gif.DecodeAll(f)
 	if err != nil {
@@ -233,6 +341,17 @@ func (m *Manager) RotateImage90(rawPath string) (string, error) {
 	}
 	defer f.Close()
 
+	cfg, _, cfgErr := image.DecodeConfig(f)
+	if cfgErr != nil {
+		return "", fmt.Errorf("decode image config: %w", cfgErr)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxDecodeImagePixels {
+		return "", fmt.Errorf("%w: image dimensions exceed memory limit", ErrBadInput)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+
 	src, format, err := image.Decode(f)
 	if err != nil {
 		return "", fmt.Errorf("decode image: %w", err)
@@ -245,7 +364,13 @@ func (m *Manager) RotateImage90(rawPath string) (string, error) {
 	dst := image.NewRGBA(image.Rect(0, 0, sh, sw))
 	for y := 0; y < sh; y++ {
 		for x := 0; x < sw; x++ {
-			dst.Set(sh-1-y, x, src.At(b.Min.X+x, b.Min.Y+y))
+			r, g, bl, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			dst.SetRGBA(sh-1-y, x, color.RGBA{
+				R: uint8(r >> 8),
+				G: uint8(g >> 8),
+				B: uint8(bl >> 8),
+				A: uint8(a >> 8),
+			})
 		}
 	}
 

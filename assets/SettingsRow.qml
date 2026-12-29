@@ -10,6 +10,9 @@ Container {
     property bool showDivider: true
     property bool rowEnabled: true
     property bool destructive: false
+    property bool compact: false
+    property bool detailedList: false
+    property string swatchColor: ""
     signal clicked()
 
     horizontalAlignment: HorizontalAlignment.Fill
@@ -29,10 +32,11 @@ Container {
 
     Container {
         horizontalAlignment: HorizontalAlignment.Fill
-        leftPadding: ui.du(2.4)
-        rightPadding: ui.du(2.4)
-        topPadding: ui.du(1.4)
-        bottomPadding: ui.du(1.4)
+        leftPadding: ui.du(root.compact ? 2.0 : 2.4)
+        rightPadding: ui.du(root.compact ? 2.0 : 2.4)
+        minHeight: root.detailedList ? ui.du(11) - ui.px(1) : (root.compact ? ui.du(7.6) : 0)
+        topPadding: ui.du(root.compact ? 1.2 : 1.4)
+        bottomPadding: ui.du(root.compact ? 1.2 : 1.4)
         layout: StackLayout {
             orientation: LayoutOrientation.LeftToRight
         }
@@ -42,9 +46,9 @@ Container {
             filterColor: Color.create(root.destructive ? "#EF4444" : (backend.lightMode ? "#111827" : "#F3F4F6"))
             loadEffect: ImageViewLoadEffect.None
             scalingMethod: ScalingMethod.AspectFit
-            preferredWidth: ui.du(5.2)
-            preferredHeight: ui.du(5.2)
-            rightMargin: ui.du(1.8)
+            preferredWidth: ui.du(root.detailedList ? 7.0 : (root.compact ? 4.8 : 5.2))
+            preferredHeight: preferredWidth
+            rightMargin: ui.du(root.detailedList ? 2.8 : (root.compact ? 1.6 : 1.8))
             verticalAlignment: VerticalAlignment.Center
         }
 
@@ -64,7 +68,8 @@ Container {
                 topMargin: 0
                 bottomMargin: 0
                 textStyle {
-                    fontSize: FontSize.Medium
+                    fontSize: FontSize.PercentageValue
+                    fontSizeValue: backend.menuFontPercent * (root.detailedList ? 1.15 : 1)
                     fontWeight: FontWeight.Normal
                     color: Color.create(root.destructive ? "#EF4444" : backend.primaryText)
                 }
@@ -78,7 +83,8 @@ Container {
                 topMargin: ui.du(0.15)
                 bottomMargin: 0
                 textStyle {
-                    fontSize: FontSize.XSmall
+                    fontSize: FontSize.PercentageValue
+                    fontSizeValue: backend.menuFontPercent * (root.detailedList ? 0.85 : 0.75)
                     color: Color.create(backend.secondaryText)
                 }
             }
@@ -93,6 +99,17 @@ Container {
                 fontSize: FontSize.XSmall
                 color: Color.create(backend.secondaryText)
             }
+        }
+
+        ImageView {
+            visible: root.swatchColor.length > 0
+            imageSource: "asset:///icons/circle.png"
+            filterColor: Color.create(root.swatchColor.length > 0 ? root.swatchColor : "#0084FF")
+            loadEffect: ImageViewLoadEffect.None
+            preferredWidth: ui.du(2.6)
+            preferredHeight: preferredWidth
+            leftMargin: ui.du(0.8)
+            verticalAlignment: VerticalAlignment.Center
         }
 
         Label {
@@ -110,8 +127,8 @@ Container {
     Container {
         visible: root.showDivider
         horizontalAlignment: HorizontalAlignment.Fill
-        leftPadding: ui.du(2.4)
-        rightPadding: ui.du(2.4)
+        leftPadding: root.detailedList ? 0 : ui.du(root.compact ? 2.0 : 2.4)
+        rightPadding: root.detailedList ? 0 : ui.du(root.compact ? 2.0 : 2.4)
         Container {
             horizontalAlignment: HorizontalAlignment.Fill
             preferredHeight: ui.px(1)

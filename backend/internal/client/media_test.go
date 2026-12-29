@@ -117,6 +117,8 @@ func TestApplyReactionLocked(t *testing.T) {
 }
 
 func TestIngestThreadAvatars(t *testing.T) {
+	prevAllow := allowPrivateMediaForTest.Swap(true)
+	t.Cleanup(func() { allowPrivateMediaForTest.Store(prevAllow) })
 	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	img.Set(0, 0, color.RGBA{R: 0, G: 128, B: 255, A: 255})
 	var pngBuf bytes.Buffer
@@ -179,6 +181,8 @@ func TestIngestThreadAvatars(t *testing.T) {
 }
 
 func TestDownloadHTTPImageRelativeFallback(t *testing.T) {
+	prevAllow := allowPrivateMediaForTest.Swap(true)
+	t.Cleanup(func() { allowPrivateMediaForTest.Store(prevAllow) })
 	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	img.Set(0, 0, color.RGBA{R: 12, G: 200, B: 34, A: 255})
 	var pngBuf bytes.Buffer
@@ -378,6 +382,8 @@ func TestExtractWAContentCallsLinksAndEvents(t *testing.T) {
 }
 
 func TestIngestWrappedMessageFilesStickersAndCalls(t *testing.T) {
+	prevAllow := allowPrivateMediaForTest.Swap(true)
+	t.Cleanup(func() { allowPrivateMediaForTest.Store(prevAllow) })
 	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
 	img.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
 	var pngBuf bytes.Buffer
@@ -2062,12 +2068,13 @@ func TestE2EEEditMessageAndCachedUpdate(t *testing.T) {
 	mgr.mu.Lock()
 	gotLive := mgr.messages[200][0].Text
 	gotSnippet := mgr.threads[200].Snippet
-	// Cached message re-synced with edited text should update, except unsent/placeholder guards.
+	// A newer archive edit carries the timestamp of its edit record.
 	mgr.upsertMessageLocked(&Message{
 		ID:          "wa-msg-1",
 		ThreadID:    200,
 		SenderID:    1,
 		Text:        "edited on laptop v2",
+		EditedAtMs:  1700000016000,
 		TimestampMs: 1700000010000,
 		IsSelf:      true,
 	}, false)
@@ -2094,6 +2101,17 @@ func TestE2EEEditMessageAndCachedUpdate(t *testing.T) {
 	}
 	if gotPlaceholderGuard != "edited on laptop v2" {
 		t.Fatalf("expected placeholder not to overwrite edited text, got %q", gotPlaceholderGuard)
+	}
+}
+
+func TestReadOutgoingMediaEncodedLocalURI(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "Tệp 50% báo cáo.txt")
+	if err := os.WriteFile(name, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	uri := (&url.URL{Scheme: "file", Path: name}).String()
+	if _, err := readOutgoingMedia(uri); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -2918,6 +2936,7 @@ func TestIncomingE2EEIncrementsUnreadCount(t *testing.T) {
 	mgr := NewManager(store.New(t.TempDir()), zerolog.Nop(), nil)
 	mgr.mu.Lock()
 	mgr.userID = 1001
+	mgr.loggedIn = true
 	mgr.mu.Unlock()
 
 	makeEvt := func(id string, fromMe bool, text string, ts time.Time) *events.FBMessage {
@@ -3651,9 +3670,9 @@ func TestHistoryScrollDoesNotEvictOrSkipGap(t *testing.T) {
 	}
 	// Evicting via a newer realtime message must advance range.MinTimestampMs to the oldest kept message.
 	mgr.upsertMessageLocked(&Message{
-		ID:          "m-501",
+		ID:          fmt.Sprintf("m-%d", maxMessagesPerChat+1),
 		ThreadID:    tid,
-		TimestampMs: 501000,
+		TimestampMs: (maxMessagesPerChat + 1) * 1000,
 		Text:        "new",
 	}, false)
 	if len(mgr.messages[tid]) != maxMessagesPerChat {

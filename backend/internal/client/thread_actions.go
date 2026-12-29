@@ -624,6 +624,8 @@ func (m *Manager) SetUserBlockStatus(ctx context.Context, userID int64, block bo
 
 // reportPresenceIfVisible reports LightSpeed foreground/background app state (throttled to 45s).
 func (m *Manager) reportPresenceIfVisible() {
+	m.presenceReportMu.Lock()
+	defer m.presenceReportMu.Unlock()
 	m.mu.Lock()
 	if !m.connected || m.cli == nil {
 		m.mu.Unlock()
@@ -647,6 +649,7 @@ func (m *Manager) reportPresenceIfVisible() {
 func (m *Manager) reportLightSpeedPresence(ctx context.Context, foreground bool) error {
 	m.mu.RLock()
 	cli := m.cli
+	gen := m.sessionGen
 	connected := m.connected
 	m.mu.RUnlock()
 	if cli == nil || !connected {
@@ -672,6 +675,10 @@ func (m *Manager) reportLightSpeedPresence(ctx context.Context, foreground bool)
 		pRows = len(resp.LSDeleteThenInsertContactPresence)
 		tRows = len(resp.LSTruncatePresenceDatabase)
 		m.mu.Lock()
+		if m.cli != cli || m.sessionGen != gen || !m.loggedIn {
+			m.mu.Unlock()
+			return ErrNotConnected
+		}
 		m.ingestTableLocked(resp, false)
 		m.mu.Unlock()
 	}
@@ -681,6 +688,8 @@ func (m *Manager) reportLightSpeedPresence(ctx context.Context, foreground bool)
 
 // SetActiveStatus updates whether the user's online/typing presence is shared.
 func (m *Manager) SetActiveStatus(ctx context.Context, visible bool) error {
+	m.presenceReportMu.Lock()
+	defer m.presenceReportMu.Unlock()
 	m.mu.Lock()
 	m.presenceVisible = visible
 	m.lastPresenceReportAt = time.Now()
@@ -1217,6 +1226,7 @@ func (m *Manager) ClearMediaCache() (int64, int, error) {
 	}
 	m.pushEventLocked(Event{Type: "state"})
 	m.mu.Unlock()
+	m.resetLinkPreviews()
 	m.schedulePersistCacheSnapshot()
 	go m.backfillMissingAvatars(false)
 	return bytesBefore, countBefore, nil

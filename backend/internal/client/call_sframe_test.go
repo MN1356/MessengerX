@@ -269,3 +269,55 @@ func TestEncryptDecryptAnnexBVideoAccessUnit(t *testing.T) {
 		t.Fatalf("P-frame round-trip mismatch: ok=%v got=%x", ok, plainP)
 	}
 }
+
+func TestSFrameGHashTableMatchesReference(t *testing.T) {
+	chainKey, err := hex.DecodeString("a685673b5cef5b0f6fb976eac416918f5492ff401665f8fe82d03c3389457f3f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring := newSFrameKeyRing()
+	if err := ring.SetChainKey(1, chainKey); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := ring.getEntry(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h, zero [16]byte
+	entry.blk.Encrypt(h[:], zero[:])
+
+	cases := []struct {
+		name string
+		aad  []byte
+		ct   []byte
+	}{
+		{"empty", nil, nil},
+		{"sub-block", []byte{0x01, 0x02, 0x03}, []byte{0xaa, 0xbb}},
+		{"exact-block", bytes.Repeat([]byte{0x11}, 16), bytes.Repeat([]byte{0x22}, 16)},
+		{"unaligned-multi", bytes.Repeat([]byte{0x01, 0x02, 0x03, 0x04, 0x05}, 7), bytes.Repeat([]byte{0xfe, 0xdc, 0xba}, 19)},
+	}
+	for _, tc := range cases {
+		want := ghash(h, tc.aad, tc.ct)
+		got := ghashWithTable(&entry.ghashTbl, tc.aad, tc.ct)
+		if got != want {
+			t.Fatalf("%s: ghashWithTable=%x want=%x", tc.name, got, want)
+		}
+		var nonce [sframeSaltLen]byte
+		copy(nonce[:], []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+		wantTag := gcmTag(entry.blk, nonce[:], tc.aad, tc.ct)
+		gotTag := entry.gcmTag(nonce[:], tc.aad, tc.ct)
+		if gotTag != wantTag {
+			t.Fatalf("%s: entry.gcmTag=%x want=%x", tc.name, gotTag, wantTag)
+		}
+	}
+	// Round-trip encrypt/decrypt check using cached table path.
+	plain := []byte("hello sframe ghash table")
+	enc, err := ring.EncryptFrame(plain, 1, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, kid, ctr, err := ring.DecryptFrame(enc)
+	if err != nil || kid != 1 || ctr != 42 || !bytes.Equal(dec, plain) {
+		t.Fatalf("round-trip failed: err=%v kid=%d ctr=%d dec=%q", err, kid, ctr, dec)
+	}
+}

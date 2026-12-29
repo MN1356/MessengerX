@@ -4,30 +4,51 @@ Page {
     id: mediaPage
     property variant sheet: null
     property string activeTab: "photos"
-    property int itemCount: 0
+    property bool hasItems: false
+    property bool pageHasMore: false
+    property string beforeTime: ""
+    property string beforeId: ""
+    property string threadId: ""
 
     onCreationCompleted: {
+        mediaPage.threadId = backend.activeThreadId;
         mediaPage.loadTab("photos");
     }
 
     function loadTab(cat) {
         mediaPage.activeTab = cat;
         mediaModel.clear();
-        var items = backend.activeThreadSharedItems(cat);
+        mediaPage.beforeTime = "";
+        mediaPage.beforeId = "";
+        mediaPage.appendPage();
+    }
+
+    function appendPage() {
+        if (backend.activeThreadId !== mediaPage.threadId) {
+            mediaPage.hasItems = mediaModel.size() > 0;
+            mediaPage.pageHasMore = false;
+            return;
+        }
+        var page = backend.activeThreadSharedPage(mediaPage.activeTab, mediaPage.beforeTime, mediaPage.beforeId);
+        var items = page.items || [];
         for (var i = 0; i < items.length; ++i) {
             mediaModel.append(items[i]);
         }
-        mediaPage.itemCount = items.length;
+        mediaPage.beforeTime = page.beforeTime || "";
+        mediaPage.beforeId = page.beforeId || "";
+        mediaPage.hasItems = mediaModel.size() > 0;
+        mediaPage.pageHasMore = !!page.hasMore;
     }
 
     titleBar: TitleBar {
         title: backend.i18n.mediaFilesLinks
+        appearance: TitleBarAppearance.Plain
     }
 
     Container {
         horizontalAlignment: HorizontalAlignment.Fill
         verticalAlignment: VerticalAlignment.Fill
-        background: Color.create(backend.pageBg)
+        background: backend.lightMode ? Color.White : Color.Black
         layout: StackLayout {
             orientation: LayoutOrientation.TopToBottom
         }
@@ -67,7 +88,7 @@ Page {
         }
 
         Container {
-            visible: mediaPage.itemCount == 0
+            visible: !mediaPage.hasItems
             layoutProperties: StackLayoutProperties {
                 spaceQuota: 1
             }
@@ -88,7 +109,7 @@ Page {
 
         ListView {
             id: mediaList
-            visible: mediaPage.itemCount > 0
+            visible: mediaPage.hasItems
             layoutProperties: StackLayoutProperties {
                 spaceQuota: 1
             }
@@ -168,8 +189,8 @@ Page {
                         backend.openUrl(item.link_url);
                     }
                 } else if (item.category === "files") {
-                    if (item.file_path && item.file_path.length > 0) {
-                        backend.openFile(item.file_path, item.file_name, item.file_mime);
+                    if (mediaPage.threadId === backend.activeThreadId && item.id) {
+                        backend.openSharedFile(item.id);
                     }
                 } else {
                     if (mediaPage.sheet && item.image_url && item.image_url.length > 0) {
@@ -330,6 +351,12 @@ Page {
                     }
                 }
             ]
+        }
+        Button {
+            visible: mediaPage.pageHasMore
+            horizontalAlignment: HorizontalAlignment.Center
+            text: backend.i18n.loadMore
+            onClicked: mediaPage.appendPage()
         }
     }
 }

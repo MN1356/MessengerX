@@ -1,21 +1,34 @@
 import bb.cascades 1.4
 import bb.cascades.pickers 1.0
 import bb.system 1.2
+import Messenger 1.0
 
 Sheet {
     id: threadInfoSheet
     property variant emojiStyle
-    property real z: (backend.deviceModel.indexOf("Passport") >= 0 ? 1.16 : 1.0)
+    property real profileAvatarSize: ui.du(11)
     property string fgPrimary: backend.primaryText
     property string fgSecondary: backend.secondaryText
-    property string fgTertiary: backend.lightMode ? "#828282" : "#7D7D7D"
-    property string hairlineColor: backend.dividerColor
     property string iconTone: backend.lightMode ? "#111827" : "#F3F4F6"
-    property string surfaceCircle: backend.lightMode ? "#EFEFEF" : "#262626"
+    property variant pageBackground: backend.lightMode ? Color.White : Color.Black
+    property real actionRowHeight: ui.du(11) - ui.px(1)
+    property variant recentPhotos: []
     property string accentInfo: backend.lightMode ? "#087099" : "#00A8DF"
+    property int groupMemberCount: Math.max(backend.activeThreadParticipants.length, backend.activeThreadMemberCount)
+    property bool showMembers: false
+    property bool showColorPalette: false
 
     property bool showSearch: false
     property int searchCount: 0
+    property string searchThreadId: ""
+    property string searchQuery: ""
+    property string searchBeforeTime: ""
+    property string searchBeforeId: ""
+    property bool moreSearchResults: false
+    property string searchHistoryRequest: ""
+    property int searchHistoryPagesLeft: 0
+    property bool searchHistoryFailed: false
+    property string jumpTargetId: ""
     property string selectedMemberId: ""
     property string selectedMemberName: ""
     property bool selectedMemberAdmin: false
@@ -29,6 +42,11 @@ Sheet {
     onCreationCompleted: {
         backend.activeThreadChanged.connect(threadInfoSheet.syncParticipants);
         threadInfoSheet.syncParticipants();
+        threadInfoSheet.searchThreadId = backend.activeThreadId;
+        threadInfoSheet.refreshChatInfoPhotos();
+        backend.messagesModel.itemsChanged.connect(threadInfoSheet.scheduleChatInfoPhotos);
+        backend.messagesModel.itemUpdated.connect(threadInfoSheet.scheduleChatInfoPhotos);
+        backend.historyPageFinished.connect(threadInfoSheet.searchOlderPageFinished);
         if (backend.activeThreadIsGroup) {
             backend.refreshActiveThreadInfo();
         }
@@ -42,7 +60,30 @@ Sheet {
         }
     }
 
+    function refreshChatInfoPhotos() {
+        if (threadInfoSheet.searchThreadId !== backend.activeThreadId) {
+            threadInfoSheet.recentPhotos = [];
+            return;
+        }
+        threadInfoSheet.recentPhotos = backend.activeThreadPhotoUrls(3);
+    }
+
+    function scheduleChatInfoPhotos() {
+        chatInfoPhotosTimer.start();
+    }
+
+    function toggleChatInfoSearch() {
+        threadInfoSheet.showSearch = !threadInfoSheet.showSearch;
+        if (threadInfoSheet.showSearch) {
+            threadInfoSheet.runSearch(chatSearchField.text);
+            chatSearchField.requestFocus();
+        } else {
+            chatSearchField.loseFocus();
+        }
+    }
+
     function openMediaPage() {
+        threadInfoSheet.showSearch = false;
         var p = threadMediaPageDef.createObject();
         if (!p) {
             return;
@@ -52,12 +93,60 @@ Sheet {
     }
 
     function runSearch(query) {
+        threadInfoSheet.searchQuery = query.trim();
+        threadInfoSheet.searchBeforeTime = "";
+        threadInfoSheet.searchBeforeId = "";
+        threadInfoSheet.moreSearchResults = false;
+        threadInfoSheet.searchHistoryPagesLeft = 0;
+        threadInfoSheet.searchHistoryFailed = false;
+        threadInfoSheet.searchCount = 0;
         searchModel.clear();
-        var items = backend.searchActiveMessages(query);
+        threadInfoSheet.appendSearchResults();
+    }
+
+    function appendSearchResults() {
+        if (threadInfoSheet.searchQuery.length === 0 || threadInfoSheet.searchThreadId !== backend.activeThreadId) {
+            return 0;
+        }
+        var page = backend.searchActiveMessages(threadInfoSheet.searchQuery, threadInfoSheet.searchBeforeTime, threadInfoSheet.searchBeforeId);
+        var items = page.items || [];
         for (var i = 0; i < items.length; ++i) {
             searchModel.append(items[i]);
         }
-        threadInfoSheet.searchCount = items.length;
+        if (items.length > 0) {
+            threadInfoSheet.searchBeforeTime = page.beforeTime;
+            threadInfoSheet.searchBeforeId = page.beforeId;
+            threadInfoSheet.searchCount = searchModel.size();
+        }
+        threadInfoSheet.moreSearchResults = !!page.hasMore;
+        return items.length;
+    }
+
+    function requestOlderSearchPage() {
+        if (threadInfoSheet.searchHistoryPagesLeft <= 0 || threadInfoSheet.searchHistoryRequest.length > 0
+            || threadInfoSheet.searchThreadId !== backend.activeThreadId || !threadInfoSheet.showSearch
+            || threadInfoSheet.searchQuery.length === 0 || backend.busy || !backend.hasMoreHistory || !backend.connected) {
+            return;
+        }
+        threadInfoSheet.searchHistoryPagesLeft--;
+        threadInfoSheet.searchHistoryRequest = backend.loadOlderMessages();
+    }
+
+    function searchOlderPageFinished(requestId, loaded) {
+        if (requestId !== threadInfoSheet.searchHistoryRequest) {
+            return;
+        }
+        threadInfoSheet.searchHistoryRequest = "";
+        if (!threadInfoSheet.showSearch || threadInfoSheet.searchThreadId !== backend.activeThreadId
+            || threadInfoSheet.searchQuery.length === 0) {
+            return;
+        }
+        threadInfoSheet.searchHistoryFailed = !loaded;
+        if (!loaded || threadInfoSheet.appendSearchResults() > 0) {
+            threadInfoSheet.searchHistoryPagesLeft = 0;
+            return;
+        }
+        threadInfoSheet.requestOlderSearchPage();
     }
 
     function memberInitial(name) {
@@ -69,6 +158,13 @@ Sheet {
 
     onClosed: {
         backend.activeThreadChanged.disconnect(threadInfoSheet.syncParticipants);
+        backend.historyPageFinished.disconnect(threadInfoSheet.searchOlderPageFinished);
+        backend.messagesModel.itemsChanged.disconnect(threadInfoSheet.scheduleChatInfoPhotos);
+        backend.messagesModel.itemUpdated.disconnect(threadInfoSheet.scheduleChatInfoPhotos);
+        chatInfoPhotosTimer.stop();
+        if (threadInfoSheet.jumpTargetId.length > 0 && threadInfoSheet.searchThreadId === backend.activeThreadId) {
+            threadInfoSheet.jumpToMessageRequested(threadInfoSheet.jumpTargetId);
+        }
         threadInfoSheet.destroy();
     }
 
@@ -84,19 +180,19 @@ Sheet {
         Page {
             id: mainThreadInfoPage
             titleBar: TitleBar {
-            title: backend.i18n.chatInfo
-            dismissAction: ActionItem {
-                title: backend.i18n.close
-                onTriggered: {
-                    threadInfoSheet.close();
+                title: backend.i18n.chatInfo
+                appearance: TitleBarAppearance.Plain
+                scrollBehavior: TitleBarScrollBehavior.Sticky
+                dismissAction: ActionItem {
+                    title: backend.i18n.close
+                    onTriggered: { threadInfoSheet.close(); }
                 }
             }
-        }
 
         Container {
             horizontalAlignment: HorizontalAlignment.Fill
             verticalAlignment: VerticalAlignment.Fill
-            background: Color.create(backend.pageBg)
+            background: threadInfoSheet.pageBackground
 
             ScrollView {
                 scrollRole: ScrollRole.Main
@@ -106,361 +202,649 @@ Sheet {
 
                 Container {
                     horizontalAlignment: HorizontalAlignment.Fill
-                    background: Color.create(backend.pageBg)
-                    bottomPadding: ui.du(2.4)
+                    bottomPadding: ui.du(4.0)
 
-                    // ── Native BB10 Profile Masthead (Contacts / BBM style) ──
+                    // Conversation header
                     Container {
                         horizontalAlignment: HorizontalAlignment.Fill
-                        leftPadding: ui.du(2.4)
-                        rightPadding: ui.du(2.4)
-                        topPadding: ui.du(2.0)
-                        bottomPadding: ui.du(1.6)
-                        layout: StackLayout {
-                            orientation: LayoutOrientation.TopToBottom
+                        leftPadding: ui.du(2.0)
+                        rightPadding: ui.du(2.0)
+                        topPadding: ui.du(2.4)
+                        bottomPadding: ui.du(2.0)
+                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+
+                        // Avatar
+                        Container {
+                            verticalAlignment: VerticalAlignment.Center
+                            preferredWidth: threadInfoSheet.profileAvatarSize
+                            preferredHeight: threadInfoSheet.profileAvatarSize
+                            minWidth: threadInfoSheet.profileAvatarSize
+                            minHeight: threadInfoSheet.profileAvatarSize
+                            layout: DockLayout {
+                            }
+
+                            Container {
+                                visible: backend.activeThreadAvatarUrl.length == 0
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                verticalAlignment: VerticalAlignment.Fill
+                                layout: DockLayout {
+                                }
+                                ImageView {
+                                    imageSource: "asset:///icons/circle.png"
+                                    filterColor: backend.activeThreadAvatarBg.length > 0 ? Color.create(backend.activeThreadAvatarBg) : Color.create("#0092CC")
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Fill
+                                }
+                                Label {
+                                    horizontalAlignment: HorizontalAlignment.Center
+                                    verticalAlignment: VerticalAlignment.Center
+                                    topMargin: 0
+                                    bottomMargin: 0
+                                    text: backend.activeThreadInitials
+                                    textStyle {
+                                        fontSize: FontSize.PointValue
+                                        fontSizeValue: 13
+                                        fontWeight: FontWeight.Normal
+                                        color: Color.White
+                                    }
+                                }
+                            }
+
+                            ImageView {
+                                visible: backend.activeThreadAvatarUrl.length > 0
+                                imageSource: backend.activeThreadAvatarUrl
+                                loadEffect: ImageViewLoadEffect.None
+                                scalingMethod: ScalingMethod.AspectFill
+                                preferredWidth: threadInfoSheet.profileAvatarSize
+                                preferredHeight: threadInfoSheet.profileAvatarSize
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                verticalAlignment: VerticalAlignment.Fill
+                            }
+
+                            ImageView {
+                                visible: backend.lightMode
+                                imageSource: "asset:///icons/avatar_ring.png"
+                                filterColor: Color.create("#D1D5DB")
+                                loadEffect: ImageViewLoadEffect.None
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                verticalAlignment: VerticalAlignment.Fill
+                            }
+
+                            Container {
+                                visible: backend.activeThreadOnline
+                                horizontalAlignment: HorizontalAlignment.Right
+                                verticalAlignment: VerticalAlignment.Bottom
+                                preferredWidth: ui.du(2.6)
+                                preferredHeight: ui.du(2.6)
+                                layout: DockLayout {
+                                }
+                                ImageView {
+                                    imageSource: "asset:///icons/circle.png"
+                                    filterColor: threadInfoSheet.pageBackground
+                                    loadEffect: ImageViewLoadEffect.None
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    verticalAlignment: VerticalAlignment.Fill
+                                }
+                                ImageView {
+                                    imageSource: "asset:///icons/circle.png"
+                                    filterColor: Color.create("#22C55E")
+                                    loadEffect: ImageViewLoadEffect.None
+                                    preferredWidth: ui.du(1.8)
+                                    preferredHeight: ui.du(1.8)
+                                    horizontalAlignment: HorizontalAlignment.Center
+                                    verticalAlignment: VerticalAlignment.Center
+                                }
+                            }
                         }
+
+                        // Name + Status + Description
+                        Container {
+                            layoutProperties: StackLayoutProperties {
+                                spaceQuota: 1
+                            }
+                            leftPadding: ui.du(1.8)
+                            verticalAlignment: VerticalAlignment.Center
+                            layout: StackLayout {
+                                orientation: LayoutOrientation.TopToBottom
+                            }
+
+                            Label {
+                                topMargin: 0
+                                bottomMargin: 0
+                                text: backend.activeThreadName
+                                textFormat: TextFormat.Plain
+                                multiline: true
+                                textStyle {
+                                    base: SystemDefaults.TextStyles.BigText
+                                    fontWeight: FontWeight.Normal
+                                    color: Color.create(threadInfoSheet.fgPrimary)
+                                }
+                            }
+
+                            Container {
+                                visible: threadStatus.text.length > 0 || backend.activeThreadEncrypted
+                                horizontalAlignment: HorizontalAlignment.Fill
+                                topMargin: ui.du(0.3)
+                                layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+
+                                ImageView {
+                                    visible: backend.activeThreadEncrypted
+                                    imageSource: "asset:///icons/ic_lock.png"
+                                    filterColor: Color.create(threadInfoSheet.accentInfo)
+                                    loadEffect: ImageViewLoadEffect.None
+                                    scalingMethod: ScalingMethod.AspectFit
+                                    preferredWidth: ui.du(2.4)
+                                    preferredHeight: ui.du(2.4)
+                                    rightMargin: threadStatus.text.length > 0 ? ui.du(0.5) : 0
+                                    verticalAlignment: VerticalAlignment.Center
+                                }
+
+                                Label {
+                                    id: threadStatus
+                                    visible: text.length > 0
+                                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                    verticalAlignment: VerticalAlignment.Center
+                                    topMargin: 0
+                                    bottomMargin: 0
+                                    text: backend.activeThreadIsGroup && threadInfoSheet.groupMemberCount > 0
+                                        ? backend.i18n.membersLabel + " (" + threadInfoSheet.groupMemberCount + ")"
+                                        : backend.activeThreadStatusText
+                                    textFormat: TextFormat.Plain
+                                    multiline: true
+                                    textStyle {
+                                        fontSize: FontSize.Small
+                                        color: Color.create(threadInfoSheet.fgSecondary)
+                                    }
+                                }
+                            }
+
+                            Label {
+                                visible: backend.activeThreadDescription.length > 0
+                                topMargin: ui.du(0.25)
+                                bottomMargin: 0
+                                multiline: true
+                                text: backend.activeThreadDescription
+                                textStyle {
+                                    base: SystemDefaults.TextStyles.SmallText
+                                    color: Color.create(threadInfoSheet.fgSecondary)
+                                }
+                            }
+                        }
+                    }
+
+                    Container {
+                        visible: !backend.activeThreadIsGroup
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        leftPadding: ui.du(1.6)
+                        rightPadding: ui.du(1.6)
+                        bottomPadding: ui.du(1.6)
+                        layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+
+                        Button {
+                            text: backend.i18n.search
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            rightMargin: ui.du(0.8)
+                            onClicked: { threadInfoSheet.toggleChatInfoSearch(); }
+                        }
+                        Button {
+                            text: backend.i18n.tabPhotos
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            rightMargin: ui.du(0.8)
+                            onClicked: { threadInfoSheet.openMediaPage(); }
+                        }
+                        Button {
+                            text: backend.activeThreadMuted ? backend.i18n.unmute : backend.i18n.mute
+                            layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                            onClicked: { muteSheet.open(); }
+                        }
+                    }
+
+                    // Inline message search
+                    Container {
+                        visible: threadInfoSheet.showSearch
+                        leftPadding: ui.du(2.0)
+                        rightPadding: ui.du(2.0)
+                        bottomPadding: ui.du(1.6)
+                        horizontalAlignment: HorizontalAlignment.Fill
 
                         Container {
                             horizontalAlignment: HorizontalAlignment.Fill
                             layout: StackLayout {
                                 orientation: LayoutOrientation.LeftToRight
                             }
-
-                            // Avatar
-                            Container {
+                            TextField {
+                                id: chatSearchField
+                                hintText: backend.i18n.searchMessagesHint
                                 verticalAlignment: VerticalAlignment.Center
-                                preferredWidth: ui.du(9.6)
-                                preferredHeight: ui.du(9.6)
-                                layout: DockLayout {
-                                }
-
-                                Container {
-                                    visible: backend.activeThreadAvatarUrl.length == 0
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    verticalAlignment: VerticalAlignment.Fill
-                                    layout: DockLayout {
-                                    }
-                                    ImageView {
-                                        imageSource: "asset:///icons/circle.png"
-                                        filterColor: backend.activeThreadAvatarBg.length > 0 ? Color.create(backend.activeThreadAvatarBg) : Color.create("#0092CC")
-                                        loadEffect: ImageViewLoadEffect.None
-                                        horizontalAlignment: HorizontalAlignment.Fill
-                                        verticalAlignment: VerticalAlignment.Fill
-                                    }
-                                    Label {
-                                        horizontalAlignment: HorizontalAlignment.Center
-                                        verticalAlignment: VerticalAlignment.Center
-                                        topMargin: 0
-                                        bottomMargin: 0
-                                        text: backend.activeThreadInitials
-                                        textStyle {
-                                            fontSize: FontSize.XLarge
-                                            fontWeight: FontWeight.Bold
-                                            color: Color.White
-                                        }
-                                    }
-                                }
-
-                                ImageView {
-                                    visible: backend.activeThreadAvatarUrl.length > 0
-                                    imageSource: backend.activeThreadAvatarUrl
-                                    loadEffect: ImageViewLoadEffect.None
-                                    scalingMethod: ScalingMethod.AspectFill
-                                    preferredWidth: ui.du(9.6)
-                                    preferredHeight: ui.du(9.6)
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    verticalAlignment: VerticalAlignment.Fill
-                                }
-
-                                ImageView {
-                                    visible: backend.lightMode
-                                    imageSource: "asset:///icons/avatar_ring.png"
-                                    filterColor: Color.create("#D1D5DB")
-                                    loadEffect: ImageViewLoadEffect.None
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    verticalAlignment: VerticalAlignment.Fill
-                                }
-
-                                Container {
-                                    visible: backend.activeThreadOnline
-                                    horizontalAlignment: HorizontalAlignment.Right
-                                    verticalAlignment: VerticalAlignment.Bottom
-                                    preferredWidth: ui.du(2.6)
-                                    preferredHeight: ui.du(2.6)
-                                    layout: DockLayout {
-                                    }
-                                    ImageView {
-                                        imageSource: "asset:///icons/circle.png"
-                                        filterColor: Color.create(backend.pageBg)
-                                        loadEffect: ImageViewLoadEffect.None
-                                        horizontalAlignment: HorizontalAlignment.Fill
-                                        verticalAlignment: VerticalAlignment.Fill
-                                    }
-                                    ImageView {
-                                        imageSource: "asset:///icons/circle.png"
-                                        filterColor: Color.create("#22C55E")
-                                        loadEffect: ImageViewLoadEffect.None
-                                        preferredWidth: ui.du(1.8)
-                                        preferredHeight: ui.du(1.8)
-                                        horizontalAlignment: HorizontalAlignment.Center
-                                        verticalAlignment: VerticalAlignment.Center
-                                    }
-                                }
-                            }
-
-                            // Name + Status + Description
-                            Container {
                                 layoutProperties: StackLayoutProperties {
                                     spaceQuota: 1
                                 }
-                                leftPadding: ui.du(1.8)
+                                input.submitKey: SubmitKey.Search
+                                onTextChanging: {
+                                    threadInfoSheet.runSearch(text);
+                                }
+                            }
+                            Container {
+                                preferredWidth: ui.du(6.2)
+                                preferredHeight: ui.du(6.2)
+                                leftMargin: ui.du(0.5)
                                 verticalAlignment: VerticalAlignment.Center
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.TopToBottom
+                                layout: DockLayout {
                                 }
-
-                                Container {
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    layout: StackLayout {
-                                        orientation: LayoutOrientation.LeftToRight
-                                    }
-                                    Label {
-                                        verticalAlignment: VerticalAlignment.Center
-                                        topMargin: 0
-                                        bottomMargin: 0
-                                        text: backend.activeThreadName
-                                        textFormat: TextFormat.Plain
-                                        multiline: true
-                                        textStyle {
-                                            base: SystemDefaults.TextStyles.BigText
-                                            fontWeight: FontWeight.Bold
-                                            color: Color.create(threadInfoSheet.fgPrimary)
+                                gestureHandlers: [
+                                    TapHandler {
+                                        onTapped: {
+                                            chatSearchField.text = "";
+                                            threadInfoSheet.runSearch("");
+                                            threadInfoSheet.showSearch = false;
                                         }
                                     }
-                                    Container {
-                                        visible: backend.activeThreadEncrypted
-                                        leftPadding: ui.du(0.6)
-                                        verticalAlignment: VerticalAlignment.Center
-                                        ImageView {
-                                            imageSource: "asset:///icons/ic_lock.png"
-                                            filterColor: Color.create(threadInfoSheet.accentInfo)
-                                            loadEffect: ImageViewLoadEffect.None
-                                            preferredWidth: ui.du(2.2)
-                                            preferredHeight: ui.du(2.2)
-                                        }
-                                    }
-                                }
-
+                                ]
                                 Label {
-                                    visible: backend.activeThreadStatusText.length > 0
-                                    topMargin: ui.du(0.2)
+                                    text: "\u2715"
+                                    topMargin: 0
                                     bottomMargin: 0
-                                    text: backend.activeThreadStatusText
+                                    horizontalAlignment: HorizontalAlignment.Center
+                                    verticalAlignment: VerticalAlignment.Center
                                     textStyle {
-                                        base: SystemDefaults.TextStyles.SubtitleText
-                                        color: Color.create(threadInfoSheet.fgSecondary)
-                                    }
-                                }
-
-                                Label {
-                                    visible: backend.activeThreadDescription.length > 0
-                                    topMargin: ui.du(0.25)
-                                    bottomMargin: 0
-                                    multiline: true
-                                    text: backend.activeThreadDescription
-                                    textStyle {
-                                        base: SystemDefaults.TextStyles.SmallText
+                                        fontSize: FontSize.Medium
+                                        fontWeight: FontWeight.Normal
                                         color: Color.create(threadInfoSheet.fgSecondary)
                                     }
                                 }
                             }
                         }
 
-                        // Inline Search in Conversation Panel
-                        Container {
-                            visible: threadInfoSheet.showSearch
-                            topPadding: ui.du(1.8 * threadInfoSheet.z)
+                        Label {
+                            visible: threadInfoSheet.searchQuery.length > 0 && threadInfoSheet.searchHistoryRequest.length === 0
+                                && (threadInfoSheet.searchCount === 0 || threadInfoSheet.searchHistoryFailed)
+                            topMargin: ui.du(1.0)
+                            bottomMargin: 0
+                            multiline: true
+                            text: threadInfoSheet.searchHistoryFailed ? backend.i18n.toastHistoryFailed : backend.i18n.noSearchResults
+                            textStyle {
+                                base: SystemDefaults.TextStyles.SmallText
+                                color: Color.create(threadInfoSheet.fgSecondary)
+                            }
+                        }
+
+                        ListView {
+                            id: searchResultsList
+                            property variant emojiStyle: threadInfoSheet.emojiStyle
+                            visible: threadInfoSheet.searchCount > 0
                             horizontalAlignment: HorizontalAlignment.Fill
+                            topMargin: ui.du(0.8)
+                            preferredHeight: ui.du(30)
+                            dataModel: ArrayDataModel {
+                                id: searchModel
+                            }
+                            function openResult(item) {
+                                if (item && item.id && threadInfoSheet.searchThreadId === backend.activeThreadId) {
+                                    threadInfoSheet.jumpTargetId = item.id;
+                                    threadInfoSheet.close();
+                                }
+                            }
+                            listItemComponents: [
+                                ListItemComponent {
+                                    type: ""
+                                    Container {
+                                        id: searchRow
+                                        horizontalAlignment: HorizontalAlignment.Fill
+                                        topPadding: ui.du(0.9)
+                                        bottomPadding: ui.du(0.9)
+                                        gestureHandlers: [
+                                            TapHandler {
+                                                onTapped: {
+                                                    searchRow.ListItem.view.openResult(ListItemData);
+                                                }
+                                            }
+                                        ]
+                                        Label {
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            text: ListItemData.sender_name + "  \u00B7  " + ListItemData.timeLabel
+                                            textStyle {
+                                                base: SystemDefaults.TextStyles.SmallText
+                                                color: Color.create("#00A8DF")
+                                            }
+                                        }
+                                        Label {
+                                            topMargin: ui.du(0.2)
+                                            bottomMargin: 0
+                                            text: ListItemData.text
+                                            textFormat: TextFormat.Plain
+                                            multiline: true
+                                            textStyle {
+                                                base: searchRow.ListItem.view ? searchRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.messageFontPercent
+                                                color: Color.create(backend.primaryText)
+                                            }
+                                        }
+                                        Container {
+                                            topMargin: ui.du(0.8)
+                                            horizontalAlignment: HorizontalAlignment.Fill
+                                            preferredHeight: ui.px(1)
+                                            background: Color.create(backend.lightMode ? "#E6E6E6" : "#242424")
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+
+                        ActivityIndicator {
+                            visible: threadInfoSheet.searchHistoryRequest.length > 0
+                            running: visible
+                            horizontalAlignment: HorizontalAlignment.Center
+                        }
+
+                        Button {
+                            visible: threadInfoSheet.moreSearchResults && threadInfoSheet.searchHistoryRequest.length === 0
+                            horizontalAlignment: HorizontalAlignment.Center
+                            text: backend.i18n.loadMore
+                            onClicked: { threadInfoSheet.appendSearchResults(); }
+                        }
+
+                        Button {
+                            visible: threadInfoSheet.searchQuery.length > 0 && !threadInfoSheet.moreSearchResults
+                                && backend.hasMoreHistory && threadInfoSheet.searchHistoryRequest.length === 0
+                            enabled: backend.connected && !backend.busy && threadInfoSheet.searchThreadId === backend.activeThreadId
+                            horizontalAlignment: HorizontalAlignment.Center
+                            text: backend.i18n.searchOlderHistory
+                            onClicked: {
+                                threadInfoSheet.searchHistoryFailed = false;
+                                threadInfoSheet.searchHistoryPagesLeft = 3;
+                                threadInfoSheet.requestOlderSearchPage();
+                            }
+                        }
+                    }
+
+                    // Group management
+                    Container {
+                        visible: backend.activeThreadIsGroup
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        ChatInfoDivider {}
+
+                        Container {
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+
+                            ChatInfoRow {
+                                iconSource: "asset:///icons/ic_account.png"
+                                title: threadInfoSheet.groupMemberCount > 0
+                                    ? backend.i18n.membersLabel + " (" + threadInfoSheet.groupMemberCount + ")"
+                                    : backend.i18n.membersLabel
+                                description: backend.i18n.chatMembersDescription
+                                showChevron: !threadInfoSheet.showMembers
+                                rowEnabled: backend.activeThreadParticipants.length > 0
+                                onClicked: { threadInfoSheet.showMembers = !threadInfoSheet.showMembers; }
+                            }
 
                             Container {
+                                visible: threadInfoSheet.showMembers && backend.activeThreadParticipants.length > 0
                                 horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout {
-                                    orientation: LayoutOrientation.LeftToRight
-                                }
-                                TextField {
-                                    id: chatSearchField
-                                    hintText: backend.i18n.searchMessagesHint
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layoutProperties: StackLayoutProperties {
-                                        spaceQuota: 1
+                                leftPadding: ui.du(2.0)
+                                rightPadding: ui.du(2.0)
+                                ListView {
+                                    id: membersList
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    preferredHeight: Math.min(ui.du(30.0), ui.du(6.6) * Math.max(1, backend.activeThreadParticipants.length))
+                                    dataModel: participantsModel
+                                    function initialFor(nm) {
+                                        return threadInfoSheet.memberInitial(nm);
                                     }
-                                    input.submitKey: SubmitKey.Search
-                                    onTextChanging: {
-                                        threadInfoSheet.runSearch(text);
+                                    onTriggered: {
+                                        var p = participantsModel.data(indexPath);
+                                        if (p && p.id && !p.is_self) {
+                                            threadInfoSheet.selectedMemberId = "" + p.id;
+                                            threadInfoSheet.selectedMemberName = p.name ? ("" + p.name) : "";
+                                            threadInfoSheet.selectedMemberAdmin = !!p.is_admin;
+                                            memberSheet.open();
+                                        }
                                     }
-                                }
-                                Container {
-                                    preferredWidth: ui.du(6.2)
-                                    preferredHeight: ui.du(6.2)
-                                    leftMargin: ui.du(0.5)
-                                    verticalAlignment: VerticalAlignment.Center
-                                    layout: DockLayout {
-                                    }
-                                    gestureHandlers: [
-                                        TapHandler {
-                                            onTapped: {
-                                                chatSearchField.text = "";
-                                                threadInfoSheet.showSearch = false;
+                                    listItemComponents: [
+                                        ListItemComponent {
+                                            type: ""
+                                            Container {
+                                                id: memberRow
+                                                horizontalAlignment: HorizontalAlignment.Fill
+                                                topPadding: ui.du(0.85)
+                                                bottomPadding: ui.du(0.85)
+                                                layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+
+                                                Container {
+                                                    preferredWidth: ui.du(4.6)
+                                                    preferredHeight: ui.du(4.6)
+                                                    rightMargin: ui.du(1.3)
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                    layout: DockLayout {}
+                                                    ImageView {
+                                                        imageSource: "asset:///icons/circle.png"
+                                                        filterColor: Color.create(backend.lightMode ? "#E5E7EB" : "#282828")
+                                                        loadEffect: ImageViewLoadEffect.None
+                                                        horizontalAlignment: HorizontalAlignment.Fill
+                                                        verticalAlignment: VerticalAlignment.Fill
+                                                    }
+                                                    Label {
+                                                        text: memberRow.ListItem.view.initialFor(ListItemData.name)
+                                                        topMargin: 0
+                                                        bottomMargin: 0
+                                                        horizontalAlignment: HorizontalAlignment.Center
+                                                        verticalAlignment: VerticalAlignment.Center
+                                                        textStyle {
+                                                            fontSize: FontSize.XSmall
+                                                            fontWeight: FontWeight.Normal
+                                                            color: Color.create(backend.primaryText)
+                                                        }
+                                                    }
+                                                }
+
+                                                Label {
+                                                    topMargin: 0
+                                                    bottomMargin: 0
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                                    text: ListItemData.name || ""
+                                                    textFormat: TextFormat.Plain
+                                                    textStyle {
+                                                        fontSize: FontSize.Small
+                                                        fontWeight: FontWeight.Normal
+                                                        color: Color.create(backend.primaryText)
+                                                    }
+                                                }
+
+                                                Label {
+                                                    visible: !!ListItemData.is_admin
+                                                    topMargin: 0
+                                                    bottomMargin: 0
+                                                    verticalAlignment: VerticalAlignment.Center
+                                                    text: backend.i18n.adminBadge
+                                                    textStyle {
+                                                        base: SystemDefaults.TextStyles.SmallText
+                                                        color: Color.create("#00A8DF")
+                                                    }
+                                                }
                                             }
                                         }
                                     ]
-                                    Label {
-                                        text: "\u2715"
-                                        topMargin: 0
-                                        bottomMargin: 0
-                                        horizontalAlignment: HorizontalAlignment.Center
-                                        verticalAlignment: VerticalAlignment.Center
-                                        textStyle {
-                                            fontSize: FontSize.Medium
-                                            fontWeight: FontWeight.Bold
-                                            color: Color.create(threadInfoSheet.fgSecondary)
-                                        }
-                                    }
                                 }
                             }
 
-                            Label {
-                                visible: chatSearchField.text.trim().length > 0 && threadInfoSheet.searchCount == 0
-                                topMargin: ui.du(1.0)
-                                bottomMargin: 0
-                                text: backend.i18n.noSearchResults
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SmallText
-                                    color: Color.create(threadInfoSheet.fgSecondary)
+                            ChatInfoRow {
+                                iconSource: "asset:///icons/ic_account.png"
+                                title: backend.i18n.addMembers
+                                showChevron: true
+                                onClicked: {
+                                    addMembersSearchField.text = "";
+                                    backend.searchContacts("");
+                                    addMembersSheet.open();
                                 }
                             }
 
-                            ListView {
-                                id: searchResultsList
-                                property variant emojiStyle: threadInfoSheet.emojiStyle
-                                visible: threadInfoSheet.searchCount > 0
+                            // Group invite link (custom row for Open button)
+                            Container {
+                                visible: backend.activeThreadInviteLink.length > 0
                                 horizontalAlignment: HorizontalAlignment.Fill
-                                topMargin: ui.du(0.8)
-                                preferredHeight: ui.du(34 * threadInfoSheet.z)
-                                dataModel: ArrayDataModel {
-                                    id: searchModel
-                                }
-                                function openResult(item) {
-                                    if (!item) {
-                                        return;
-                                    }
-                                    if (item.id && item.id.length > 0) {
-                                        threadInfoSheet.jumpToMessageRequested(item.id);
-                                        threadInfoSheet.close();
-                                        return;
-                                    }
-                                    if (item.image_url && item.image_url.length > 0) {
-                                        threadInfoSheet.openImageRequested(item.image_url);
-                                    } else if (item.file_path && item.file_path.length > 0) {
-                                        backend.openFile(item.file_path, item.file_name, item.file_mime);
-                                    } else if (item.link_url && item.link_url.length > 0) {
-                                        backend.openUrl(item.link_url);
-                                    }
-                                }
-                                listItemComponents: [
-                                    ListItemComponent {
-                                        type: ""
-                                        Container {
-                                            id: searchRow
-                                            horizontalAlignment: HorizontalAlignment.Fill
-                                            topPadding: ui.du(0.9)
-                                            bottomPadding: ui.du(0.9)
-                                            gestureHandlers: [
-                                                TapHandler {
-                                                    onTapped: {
-                                                        searchRow.ListItem.view.openResult(ListItemData);
-                                                    }
-                                                }
-                                            ]
-                                            Label {
-                                                topMargin: 0
-                                                bottomMargin: 0
-                                                text: ListItemData.sender_name + "  \u00B7  " + ListItemData.timeLabel
-                                                textStyle {
-                                                    base: SystemDefaults.TextStyles.SmallText
-                                                    color: Color.create("#00A8DF")
-                                                }
-                                            }
-                                            Label {
-                                                topMargin: ui.du(0.2)
-                                                bottomMargin: 0
-                                                text: ListItemData.text
-                                                textFormat: TextFormat.Plain
-                                                multiline: true
-                                                textStyle {
-                                                    base: searchRow.ListItem.view.emojiStyle
-                                                    fontSize: FontSize.Small
-                                                    color: Color.create(backend.primaryText)
-                                                }
-                                            }
-                                            Container {
-                                                topMargin: ui.du(0.8)
-                                                horizontalAlignment: HorizontalAlignment.Fill
-                                                preferredHeight: ui.px(1)
-                                                background: Color.create(backend.lightMode ? "#E6E6E6" : "#242424")
+                                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                                Container {
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    leftPadding: ui.du(2.0)
+                                    rightPadding: ui.du(2.0)
+                                    minHeight: threadInfoSheet.actionRowHeight
+                                    topPadding: ui.du(1.2)
+                                    bottomPadding: ui.du(1.2)
+                                    layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                                    gestureHandlers: [
+                                        TapHandler {
+                                            onTapped: {
+                                                backend.copyText(backend.activeThreadInviteLink);
                                             }
                                         }
+                                    ]
+                                    ImageView {
+                                        imageSource: "asset:///icons/ic_link.png"
+                                        filterColor: Color.create(threadInfoSheet.iconTone)
+                                        loadEffect: ImageViewLoadEffect.None
+                                        scalingMethod: ScalingMethod.AspectFit
+                                        preferredWidth: ui.du(7.0)
+                                        preferredHeight: ui.du(7.0)
+                                        rightMargin: ui.du(2.8)
+                                        verticalAlignment: VerticalAlignment.Center
+                                    }
+                                    Container {
+                                        verticalAlignment: VerticalAlignment.Center
+                                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                                        Label {
+                                            topMargin: 0
+                                            bottomMargin: 0
+                                            text: backend.i18n.inviteLink
+                                            multiline: true
+                                            textStyle {
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.menuFontPercent * 1.15
+                                                fontWeight: FontWeight.Normal
+                                                color: Color.create(threadInfoSheet.fgPrimary)
+                                            }
+                                        }
+                                        Label {
+                                            topMargin: ui.du(0.15)
+                                            bottomMargin: 0
+                                            text: backend.activeThreadInviteLink
+                                            multiline: false
+                                            textStyle {
+                                                fontSize: FontSize.PercentageValue
+                                                fontSizeValue: backend.menuFontPercent * 0.85
+                                                color: Color.create(threadInfoSheet.fgSecondary)
+                                            }
+                                        }
+                                    }
+                                    Button {
+                                        leftMargin: ui.du(0.8)
+                                        text: backend.i18n.openInviteLink
+                                        verticalAlignment: VerticalAlignment.Center
+                                        focusPolicy: FocusPolicy.None
+                                        onClicked: {
+                                            backend.openUrl(backend.activeThreadInviteLink);
+                                        }
+                                    }
+                                }
+                                Container {
+                                    horizontalAlignment: HorizontalAlignment.Fill
+                                    preferredHeight: ui.px(1)
+                                    background: Color.create(backend.dividerColor)
+                                }
+                            }
+                        }
+                    }
+
+                    ChatInfoDivider {}
+
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+
+                        ChatInfoRow {
+                            iconSource: "asset:///icons/ic_attach.png"
+                            title: backend.i18n.mediaFilesLinks
+                            description: backend.i18n.sharedMediaDescription
+                            showDivider: threadInfoSheet.recentPhotos.length === 0
+                            showChevron: true
+                            onClicked: { threadInfoSheet.openMediaPage(); }
+                        }
+
+                        Container {
+                            visible: threadInfoSheet.recentPhotos.length > 0
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            leftPadding: ui.du(2.0)
+                            rightPadding: ui.du(2.0)
+                            topPadding: ui.du(0.4)
+                            bottomPadding: ui.du(1.6)
+                            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
+                            ImageView {
+                                visible: threadInfoSheet.recentPhotos.length > 0
+                                imageSource: threadInfoSheet.recentPhotos[0] || ""
+                                scalingMethod: ScalingMethod.AspectFill
+                                loadEffect: ImageViewLoadEffect.None
+                                preferredWidth: ui.du(9)
+                                preferredHeight: ui.du(9)
+                                rightMargin: ui.du(0.8)
+                                gestureHandlers: [
+                                    TapHandler {
+                                        onTapped: { threadInfoSheet.openImageRequested(threadInfoSheet.recentPhotos[0]); }
+                                    }
+                                ]
+                            }
+                            ImageView {
+                                visible: threadInfoSheet.recentPhotos.length > 1
+                                imageSource: threadInfoSheet.recentPhotos[1] || ""
+                                scalingMethod: ScalingMethod.AspectFill
+                                loadEffect: ImageViewLoadEffect.None
+                                preferredWidth: ui.du(9)
+                                preferredHeight: ui.du(9)
+                                rightMargin: ui.du(0.8)
+                                gestureHandlers: [
+                                    TapHandler {
+                                        onTapped: { threadInfoSheet.openImageRequested(threadInfoSheet.recentPhotos[1]); }
+                                    }
+                                ]
+                            }
+                            ImageView {
+                                visible: threadInfoSheet.recentPhotos.length > 2
+                                imageSource: threadInfoSheet.recentPhotos[2] || ""
+                                scalingMethod: ScalingMethod.AspectFill
+                                loadEffect: ImageViewLoadEffect.None
+                                preferredWidth: ui.du(9)
+                                preferredHeight: ui.du(9)
+                                gestureHandlers: [
+                                    TapHandler {
+                                        onTapped: { threadInfoSheet.openImageRequested(threadInfoSheet.recentPhotos[2]); }
                                     }
                                 ]
                             }
                         }
                     }
 
-                    // ── Section 1: Customization & Media ─────────────────
-                    Container {
-                        horizontalAlignment: HorizontalAlignment.Fill
-                        leftPadding: ui.du(2.4)
-                        rightPadding: ui.du(2.4)
-                        topPadding: ui.du(2.0)
-                        layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
-                        Label {
-                            text: backend.i18n.moreActions.toUpperCase()
-                            bottomMargin: ui.du(0.7)
-                            textStyle {
-                                fontSize: FontSize.XSmall
-                                fontWeight: FontWeight.Normal
-                                color: Color.create(backend.secondaryText)
-                            }
-                        }
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            preferredHeight: ui.px(1)
-                            background: Color.create(backend.dividerColor)
-                        }
-                    }
+                    ChatInfoDivider {}
 
                     Container {
                         horizontalAlignment: HorizontalAlignment.Fill
                         layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
 
-                        // Chat Bubble Accent Color (circular swatches + active checkmark)
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            leftPadding: ui.du(2.4)
-                            rightPadding: ui.du(2.4)
-                            topPadding: ui.du(1.4)
-                            bottomPadding: ui.du(1.4)
+                        ChatInfoRow {
+                            iconSource: "asset:///icons/ic_theme.png"
+                            title: backend.i18n.chatColor
+                            swatchColor: backend.activeThreadAccentColor || "#0084FF"
+                            showChevron: !threadInfoSheet.showColorPalette
+                            onClicked: { threadInfoSheet.showColorPalette = !threadInfoSheet.showColorPalette; }
+                        }
 
-                            Label {
-                                topMargin: 0
-                                bottomMargin: 0
-                                text: backend.i18n.chatColor
-                                textStyle {
-                                    fontSize: FontSize.Medium
-                                    fontWeight: FontWeight.Normal
-                                    color: Color.create(threadInfoSheet.fgPrimary)
-                                }
-                            }
+                        Container {
+                            visible: threadInfoSheet.showColorPalette
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            leftPadding: ui.du(2.0)
+                            rightPadding: ui.du(2.0)
+                            bottomPadding: ui.du(1.2)
 
                             // Row 1: 6 Messenger theme swatches
                             Container {
@@ -472,8 +856,8 @@ Sheet {
 
                                 // Swatch 1: #0084FF
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#0084FF"); } } ]
@@ -497,8 +881,8 @@ Sheet {
 
                                 // Swatch 2: #4F46E5
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#4F46E5"); } } ]
@@ -522,8 +906,8 @@ Sheet {
 
                                 // Swatch 3: #7C3AED
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#7C3AED"); } } ]
@@ -547,8 +931,8 @@ Sheet {
 
                                 // Swatch 4: #EC4899
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#EC4899"); } } ]
@@ -572,8 +956,8 @@ Sheet {
 
                                 // Swatch 5: #E11D48
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#E11D48"); } } ]
@@ -597,8 +981,8 @@ Sheet {
 
                                 // Swatch 6: #F97316
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#F97316"); } } ]
                                     ImageView {
@@ -630,8 +1014,8 @@ Sheet {
 
                                 // Swatch 7: #F59E0B
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#F59E0B"); } } ]
@@ -655,8 +1039,8 @@ Sheet {
 
                                 // Swatch 8: #10B981
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#10B981"); } } ]
@@ -680,8 +1064,8 @@ Sheet {
 
                                 // Swatch 9: #14B8A6
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#14B8A6"); } } ]
@@ -705,8 +1089,8 @@ Sheet {
 
                                 // Swatch 10: #06B6D4
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#06B6D4"); } } ]
@@ -730,8 +1114,8 @@ Sheet {
 
                                 // Swatch 11: #9333EA
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     rightMargin: ui.du(1.2)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#9333EA"); } } ]
@@ -755,8 +1139,8 @@ Sheet {
 
                                 // Swatch 12: #475569
                                 Container {
-                                    preferredWidth: ui.du(5.0)
-                                    preferredHeight: ui.du(5.0)
+                                    preferredWidth: ui.du(4.6)
+                                    preferredHeight: ui.du(4.6)
                                     layout: DockLayout {}
                                     gestureHandlers: [ TapHandler { onTapped: { backend.setThreadAccentColor(backend.activeThreadId, "#475569"); } } ]
                                     ImageView {
@@ -779,17 +1163,6 @@ Sheet {
                             }
                         }
 
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            leftPadding: ui.du(2.4)
-                            rightPadding: ui.du(2.4)
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                preferredHeight: ui.px(1)
-                                background: Color.create(threadInfoSheet.hairlineColor)
-                            }
-                        }
-
                         // Quick reaction emoji (custom row for emojiStyle preview)
                         Container {
                             horizontalAlignment: HorizontalAlignment.Fill
@@ -805,19 +1178,20 @@ Sheet {
                             ]
                             Container {
                                 horizontalAlignment: HorizontalAlignment.Fill
-                                leftPadding: ui.du(2.4)
-                                rightPadding: ui.du(2.4)
-                                topPadding: ui.du(1.4)
-                                bottomPadding: ui.du(1.4)
+                                leftPadding: ui.du(2.0)
+                                rightPadding: ui.du(2.0)
+                                minHeight: threadInfoSheet.actionRowHeight
+                                topPadding: ui.du(1.2)
+                                bottomPadding: ui.du(1.2)
                                 layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
                                 ImageView {
                                     imageSource: "asset:///icons/ic_react.png"
                                     filterColor: Color.create(threadInfoSheet.iconTone)
                                     loadEffect: ImageViewLoadEffect.None
                                     scalingMethod: ScalingMethod.AspectFit
-                                    preferredWidth: ui.du(5.2)
-                                    preferredHeight: ui.du(5.2)
-                                    rightMargin: ui.du(1.8)
+                                    preferredWidth: ui.du(7.0)
+                                    preferredHeight: ui.du(7.0)
+                                    rightMargin: ui.du(2.8)
                                     verticalAlignment: VerticalAlignment.Center
                                 }
                                 Label {
@@ -826,7 +1200,13 @@ Sheet {
                                     verticalAlignment: VerticalAlignment.Center
                                     layoutProperties: StackLayoutProperties { spaceQuota: 1 }
                                     text: backend.i18n.quickEmojiLabel
-                                    textStyle { fontSize: FontSize.Medium; fontWeight: FontWeight.Normal; color: Color.create(threadInfoSheet.fgPrimary) }
+                                    multiline: true
+                                    textStyle {
+                                        fontSize: FontSize.PercentageValue
+                                        fontSizeValue: backend.menuFontPercent * 1.15
+                                        fontWeight: FontWeight.Normal
+                                        color: Color.create(threadInfoSheet.fgPrimary)
+                                    }
                                 }
                                 Label {
                                     topMargin: 0
@@ -848,17 +1228,12 @@ Sheet {
                             }
                             Container {
                                 horizontalAlignment: HorizontalAlignment.Fill
-                                leftPadding: ui.du(2.4)
-                                rightPadding: ui.du(2.4)
-                                Container {
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    preferredHeight: ui.px(1)
-                                    background: Color.create(threadInfoSheet.hairlineColor)
-                                }
+                                preferredHeight: ui.px(1)
+                                background: Color.create(backend.dividerColor)
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             visible: !backend.activeThreadIsGroup
                             iconSource: "asset:///icons/ic_settings.png"
                             title: backend.i18n.setNickname
@@ -870,324 +1245,25 @@ Sheet {
                                 nicknameSheet.open();
                             }
                         }
-
-                        SettingsRow {
-                            iconSource: "asset:///icons/ic_image.png"
-                            title: backend.i18n.mediaFilesLinks
-                            description: backend.activeThreadMediaSummary
-                            showChevron: true
-                            onClicked: {
-                                threadInfoSheet.showSearch = false;
-                                threadInfoSheet.openMediaPage();
-                            }
-                        }
-
-                        SettingsRow {
-                            iconSource: "asset:///icons/ic_history.png"
-                            title: backend.hasMoreHistory ? backend.i18n.loadOlder : backend.i18n.allHistoryLoaded
-                            rowEnabled: !backend.busy && backend.hasMoreHistory
-                            showDivider: false
-                            onClicked: {
-                                threadInfoSheet.close();
-                                backend.loadOlderMessages();
-                            }
-                        }
                     }
 
-                    // ── Section 2: Group Management (group chats only) ───
-                    Container {
-                        visible: backend.activeThreadIsGroup
-                        horizontalAlignment: HorizontalAlignment.Fill
-
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            leftPadding: ui.du(2.4)
-                            rightPadding: ui.du(2.4)
-                            topPadding: ui.du(2.0)
-                            layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                bottomPadding: ui.du(0.7)
-                                layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
-                                Label {
-                                    text: backend.i18n.groupManagement.toUpperCase()
-                                    layoutProperties: StackLayoutProperties { spaceQuota: 1 }
-                                    textStyle {
-                                        fontSize: FontSize.XSmall
-                                        fontWeight: FontWeight.Normal
-                                        color: Color.create(backend.secondaryText)
-                                    }
-                                }
-                                Label {
-                                    visible: Math.max(backend.activeThreadParticipants.length, backend.activeThreadMemberCount) > 0
-                                    text: "" + Math.max(backend.activeThreadParticipants.length, backend.activeThreadMemberCount)
-                                    textStyle {
-                                        fontSize: FontSize.XSmall
-                                        fontWeight: FontWeight.Normal
-                                        color: Color.create(backend.secondaryText)
-                                    }
-                                }
-                            }
-                            Container {
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                preferredHeight: ui.px(1)
-                                background: Color.create(backend.dividerColor)
-                            }
-                        }
-
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
-
-                            SettingsRow {
-                                iconSource: "asset:///icons/ic_info.png"
-                                title: backend.i18n.renameGroup
-                                showChevron: true
-                                onClicked: {
-                                    renameField.text = backend.activeThreadName;
-                                    renameSheet.open();
-                                }
-                            }
-
-                            SettingsRow {
-                                iconSource: "asset:///icons/ic_camera.png"
-                                title: backend.i18n.changeGroupPhoto
-                                onClicked: {
-                                    groupPhotoPicker.open();
-                                }
-                            }
-
-                            SettingsRow {
-                                iconSource: "asset:///icons/ic_account.png"
-                                title: backend.i18n.addMembers
-                                showChevron: true
-                                onClicked: {
-                                    addMembersSearchField.text = "";
-                                    backend.searchContacts("");
-                                    addMembersSheet.open();
-                                }
-                            }
-
-                            // Group invite link (custom row for Open button)
-                            Container {
-                                visible: backend.activeThreadInviteLink.length > 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
-                                Container {
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    leftPadding: ui.du(2.4)
-                                    rightPadding: ui.du(2.4)
-                                    topPadding: ui.du(1.4)
-                                    bottomPadding: ui.du(1.4)
-                                    layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
-                                    gestureHandlers: [
-                                        TapHandler {
-                                            onTapped: {
-                                                backend.copyText(backend.activeThreadInviteLink);
-                                            }
-                                        }
-                                    ]
-                                    ImageView {
-                                        imageSource: "asset:///icons/ic_link.png"
-                                        filterColor: Color.create(threadInfoSheet.iconTone)
-                                        loadEffect: ImageViewLoadEffect.None
-                                        scalingMethod: ScalingMethod.AspectFit
-                                        preferredWidth: ui.du(5.2)
-                                        preferredHeight: ui.du(5.2)
-                                        rightMargin: ui.du(1.8)
-                                        verticalAlignment: VerticalAlignment.Center
-                                    }
-                                    Container {
-                                        verticalAlignment: VerticalAlignment.Center
-                                        layoutProperties: StackLayoutProperties { spaceQuota: 1 }
-                                        Label {
-                                            topMargin: 0
-                                            bottomMargin: 0
-                                            text: backend.i18n.inviteLink
-                                            textStyle { fontSize: FontSize.Medium; fontWeight: FontWeight.Normal; color: Color.create(threadInfoSheet.fgPrimary) }
-                                        }
-                                        Label {
-                                            topMargin: ui.du(0.15)
-                                            bottomMargin: 0
-                                            text: backend.activeThreadInviteLink
-                                            multiline: false
-                                            textStyle { fontSize: FontSize.XSmall; color: Color.create(threadInfoSheet.fgSecondary) }
-                                        }
-                                    }
-                                    Button {
-                                        leftMargin: ui.du(0.8)
-                                        text: backend.i18n.openInviteLink
-                                        verticalAlignment: VerticalAlignment.Center
-                                        focusPolicy: FocusPolicy.None
-                                        onClicked: {
-                                            backend.openUrl(backend.activeThreadInviteLink);
-                                        }
-                                    }
-                                }
-                                Container {
-                                    horizontalAlignment: HorizontalAlignment.Fill
-                                    leftPadding: ui.du(2.4)
-                                    rightPadding: ui.du(2.4)
-                                    Container {
-                                        horizontalAlignment: HorizontalAlignment.Fill
-                                        preferredHeight: ui.px(1)
-                                        background: Color.create(threadInfoSheet.hairlineColor)
-                                    }
-                                }
-                            }
-
-                            SettingsRow {
-                                iconSource: "asset:///icons/ic_refresh.png"
-                                title: backend.i18n.refreshGroupInfo
-                                showDivider: backend.activeThreadParticipants.length > 0
-                                onClicked: {
-                                    backend.refreshActiveThreadInfo();
-                                }
-                            }
-
-                            Container {
-                                visible: backend.activeThreadParticipants.length > 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                leftPadding: ui.du(2.4)
-                                rightPadding: ui.du(2.4)
-                                layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
-                            Label {
-                                visible: backend.activeThreadParticipants.length > 0
-                                topMargin: ui.du(1.2)
-                                bottomMargin: ui.du(0.4)
-                                text: backend.i18n.membersLabel + " (" + backend.activeThreadParticipants.length + ")"
-                                textStyle {
-                                    base: SystemDefaults.TextStyles.SmallText
-                                    fontWeight: FontWeight.Bold
-                                    color: Color.create(threadInfoSheet.fgTertiary)
-                                }
-                            }
-
-                            ListView {
-                                id: membersList
-                                visible: backend.activeThreadParticipants.length > 0
-                                horizontalAlignment: HorizontalAlignment.Fill
-                                preferredHeight: Math.min(ui.du(30.0), ui.du(6.6) * Math.max(1, backend.activeThreadParticipants.length))
-                                dataModel: participantsModel
-                                function initialFor(nm) {
-                                    return threadInfoSheet.memberInitial(nm);
-                                }
-                                onTriggered: {
-                                    var p = participantsModel.data(indexPath);
-                                    if (p && p.id && !p.is_self) {
-                                        threadInfoSheet.selectedMemberId = "" + p.id;
-                                        threadInfoSheet.selectedMemberName = p.name ? ("" + p.name) : "";
-                                        threadInfoSheet.selectedMemberAdmin = !!p.is_admin;
-                                        memberSheet.open();
-                                    }
-                                }
-                                listItemComponents: [
-                                    ListItemComponent {
-                                        type: ""
-                                        Container {
-                                            id: memberRow
-                                            horizontalAlignment: HorizontalAlignment.Fill
-                                            topPadding: ui.du(0.85)
-                                            bottomPadding: ui.du(0.85)
-                                            layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
-
-                                            Container {
-                                                preferredWidth: ui.du(4.6)
-                                                preferredHeight: ui.du(4.6)
-                                                rightMargin: ui.du(1.3)
-                                                verticalAlignment: VerticalAlignment.Center
-                                                layout: DockLayout {}
-                                                ImageView {
-                                                    imageSource: "asset:///icons/circle.png"
-                                                    filterColor: Color.create(backend.lightMode ? "#E5E7EB" : "#282828")
-                                                    loadEffect: ImageViewLoadEffect.None
-                                                    horizontalAlignment: HorizontalAlignment.Fill
-                                                    verticalAlignment: VerticalAlignment.Fill
-                                                }
-                                                Label {
-                                                    text: memberRow.ListItem.view.initialFor(ListItemData.name)
-                                                    topMargin: 0
-                                                    bottomMargin: 0
-                                                    horizontalAlignment: HorizontalAlignment.Center
-                                                    verticalAlignment: VerticalAlignment.Center
-                                                    textStyle {
-                                                        fontSize: FontSize.XSmall
-                                                        fontWeight: FontWeight.Bold
-                                                        color: Color.create(backend.primaryText)
-                                                    }
-                                                }
-                                            }
-
-                                            Label {
-                                                topMargin: 0
-                                                bottomMargin: 0
-                                                verticalAlignment: VerticalAlignment.Center
-                                                layoutProperties: StackLayoutProperties { spaceQuota: 1 }
-                                                text: ListItemData.name || ""
-                                                textFormat: TextFormat.Plain
-                                                textStyle {
-                                                    base: SystemDefaults.TextStyles.SubtitleText
-                                                    color: Color.create(backend.primaryText)
-                                                }
-                                            }
-
-                                            Label {
-                                                visible: !!ListItemData.is_admin
-                                                topMargin: 0
-                                                bottomMargin: 0
-                                                verticalAlignment: VerticalAlignment.Center
-                                                text: backend.i18n.adminBadge
-                                                textStyle {
-                                                    base: SystemDefaults.TextStyles.SmallText
-                                                    color: Color.create("#00A8DF")
-                                                }
-                                            }
-                                        }
-                                    }
-                                ]
-                            }
-                            }
-                        }
-                    }
-
-                    // ── Section 3: Privacy & Support ─────────────────────
-                    Container {
-                        horizontalAlignment: HorizontalAlignment.Fill
-                        leftPadding: ui.du(2.4)
-                        rightPadding: ui.du(2.4)
-                        topPadding: ui.du(2.0)
-                        layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
-                        Label {
-                            text: backend.i18n.privacySupport.toUpperCase()
-                            bottomMargin: ui.du(0.7)
-                            textStyle {
-                                fontSize: FontSize.XSmall
-                                fontWeight: FontWeight.Normal
-                                color: Color.create(backend.secondaryText)
-                            }
-                        }
-                        Container {
-                            horizontalAlignment: HorizontalAlignment.Fill
-                            preferredHeight: ui.px(1)
-                            background: Color.create(backend.dividerColor)
-                        }
-                    }
+                    ChatInfoDivider {}
 
                     Container {
                         horizontalAlignment: HorizontalAlignment.Fill
                         layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             iconSource: backend.activeThreadMuted ? "asset:///icons/ic_mute.png" : "asset:///icons/ic_unmute.png"
                             title: backend.i18n.notificationsLabel
-                            badgeText: backend.activeThreadMuted ? backend.i18n.notificationsMuted : backend.i18n.notificationsOn
+                            description: backend.activeThreadMuted ? backend.i18n.notificationsMuted : backend.i18n.notificationsOn
                             showChevron: true
                             onClicked: {
                                 muteSheet.open();
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             iconSource: "asset:///icons/ic_pin.png"
                             title: backend.activeThreadPinned ? backend.i18n.unpin : backend.i18n.pin
                             onClicked: {
@@ -1195,7 +1271,7 @@ Sheet {
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             iconSource: "asset:///icons/ic_archive.png"
                             title: backend.activeThreadArchived ? backend.i18n.unarchive : backend.i18n.archive
                             onClicked: {
@@ -1203,23 +1279,23 @@ Sheet {
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             iconSource: "asset:///icons/ic_history.png"
                             title: backend.i18n.disappearingMessages
-                            badgeText: backend.activeThreadDisappearingText.length > 0 ? backend.activeThreadDisappearingText : backend.i18n.disappearingOff
+                            description: backend.activeThreadDisappearingText.length > 0 ? backend.activeThreadDisappearingText : backend.i18n.disappearingOff
                             showChevron: true
                             onClicked: {
                                 disappearingSheet.open();
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             iconSource: "asset:///icons/ic_lock.png"
                             title: backend.i18n.e2eeLabel
                             description: backend.activeThreadEncrypted ? (backend.e2eeConnected ? backend.i18n.active : (backend.e2eeStatus.length > 0 ? backend.e2eeStatus : backend.i18n.connectingCall)) : backend.i18n.standardChat
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             visible: backend.activeThreadEncrypted
                             iconSource: "asset:///icons/ic_key.png"
                             title: backend.i18n.encryptedHistory
@@ -1233,7 +1309,7 @@ Sheet {
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             visible: backend.activeThreadEncrypted
                             iconSource: "asset:///icons/ic_refresh.png"
                             title: backend.i18n.reconnectE2eeSession
@@ -1243,17 +1319,17 @@ Sheet {
                             }
                         }
 
-                        SettingsRow {
-                            visible: backend.activeThreadIsGroup
-                            iconSource: "asset:///icons/ic_logout.png"
-                            title: backend.i18n.leaveGroup
-                            destructive: true
+                        ChatInfoRow {
+                            iconSource: "asset:///icons/ic_history.png"
+                            title: backend.hasMoreHistory ? backend.i18n.loadOlder : backend.i18n.allHistoryLoaded
+                            rowEnabled: !backend.busy && backend.hasMoreHistory
                             onClicked: {
-                                leaveGroupDialog.show();
+                                threadInfoSheet.close();
+                                backend.loadOlderMessages();
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             iconSource: "asset:///icons/ic_copy.png"
                             title: backend.i18n.exportChat
                             onClicked: {
@@ -1261,7 +1337,7 @@ Sheet {
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             visible: backend.activeThreadCanCall
                             iconSource: "asset:///icons/ic_lock.png"
                             title: backend.i18n.restrictUser
@@ -1271,7 +1347,51 @@ Sheet {
                             }
                         }
 
-                        SettingsRow {
+                        Container {
+                            visible: backend.activeThreadIsGroup
+                            horizontalAlignment: HorizontalAlignment.Fill
+                            ChatInfoDivider {}
+
+                            ChatInfoRow {
+                                iconSource: "asset:///icons/ic_info.png"
+                                title: backend.i18n.renameGroup
+                                showChevron: true
+                                onClicked: {
+                                    renameField.text = backend.activeThreadName;
+                                    renameSheet.open();
+                                }
+                            }
+
+                            ChatInfoRow {
+                                iconSource: "asset:///icons/ic_camera.png"
+                                title: backend.i18n.changeGroupPhoto
+                                onClicked: {
+                                    groupPhotoPicker.open();
+                                }
+                            }
+
+                            ChatInfoRow {
+                                iconSource: "asset:///icons/ic_refresh.png"
+                                title: backend.i18n.refreshGroupInfo
+                                onClicked: {
+                                    backend.refreshActiveThreadInfo();
+                                }
+                            }
+                        }
+
+                        ChatInfoDivider {}
+
+                        ChatInfoRow {
+                            visible: backend.activeThreadIsGroup
+                            iconSource: "asset:///icons/ic_logout.png"
+                            title: backend.i18n.leaveGroup
+                            destructive: true
+                            onClicked: {
+                                leaveGroupDialog.show();
+                            }
+                        }
+
+                        ChatInfoRow {
                             visible: backend.activeThreadCanCall
                             iconSource: "asset:///icons/ic_lock.png"
                             title: backend.i18n.blockUser
@@ -1281,11 +1401,10 @@ Sheet {
                             }
                         }
 
-                        SettingsRow {
+                        ChatInfoRow {
                             iconSource: "asset:///icons/ic_unsend.png"
                             title: backend.i18n.deleteChat
                             destructive: true
-                            showDivider: false
                             onClicked: {
                                 deleteThreadDialog.show();
                             }
@@ -1300,12 +1419,7 @@ Sheet {
                 title: backend.i18n.search
                 imageSource: "asset:///icons/ic_search.png"
                 ActionBar.placement: ActionBarPlacement.OnBar
-                onTriggered: {
-                    threadInfoSheet.showSearch = !threadInfoSheet.showSearch;
-                    if (threadInfoSheet.showSearch) {
-                        chatSearchField.requestFocus();
-                    }
-                }
+                onTriggered: { threadInfoSheet.toggleChatInfoSearch(); }
             },
             ActionItem {
                 title: backend.i18n.audioCall
@@ -1341,6 +1455,12 @@ Sheet {
     }
 
     attachedObjects: [
+        QTimer {
+            id: chatInfoPhotosTimer
+            interval: 120
+            singleShot: true
+            onTimeout: { threadInfoSheet.refreshChatInfoPhotos(); }
+        },
         ComponentDefinition {
             id: threadMediaPageDef
             source: "ThreadMediaPage.qml"

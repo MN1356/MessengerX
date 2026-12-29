@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -21,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
@@ -39,12 +41,46 @@ const (
 	maxMediaUploadSize   = 25 << 20 // 25 MiB
 )
 
+var allowPrivateMediaForTest atomic.Bool
+
 var mediaHTTP = &http.Client{
 	Timeout: mediaDownloadTimeout,
 	Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-			return d.DialContext(ctx, "tcp4", addr)
+			if allowPrivateMediaForTest.Load() {
+				return d.DialContext(ctx, "tcp4", addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var safeIP net.IP
+			for _, ipAddr := range ips {
+				if ip4 := ipAddr.IP.To4(); ip4 != nil && !isBlockedPreviewIP(ip4) {
+					safeIP = ip4
+					break
+				}
+			}
+			if safeIP == nil {
+				for _, ipAddr := range ips {
+					if !isBlockedPreviewIP(ipAddr.IP) {
+						safeIP = ipAddr.IP
+						break
+					}
+				}
+			}
+			if safeIP == nil {
+				return nil, net.InvalidAddrError("blocked private media IP")
+			}
+			if safeIP.To4() != nil {
+				return d.DialContext(ctx, "tcp4", net.JoinHostPort(safeIP.String(), port))
+			}
+			return d.DialContext(ctx, "tcp", net.JoinHostPort(safeIP.String(), port))
 		},
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 12,
@@ -183,6 +219,10 @@ func writeMediaAtomic(mediaDir, finalName string, data []byte) (string, error) {
 	if mediaDir == "" || finalName == "" || len(data) == 0 {
 		return "", errors.New("empty media payload")
 	}
+	return writeMediaStreamAtomic(mediaDir, finalName, bytes.NewReader(data), int64(len(data)))
+}
+
+func writeMediaStreamAtomic(mediaDir, finalName string, src io.Reader, limit int64) (string, error) {
 	if err := os.MkdirAll(mediaDir, 0o700); err != nil {
 		return "", fmt.Errorf("mkdir media dir: %w", err)
 	}
@@ -192,21 +232,19 @@ func writeMediaAtomic(mediaDir, finalName string, data []byte) (string, error) {
 		return "", fmt.Errorf("create media temp: %w", err)
 	}
 	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("write media temp: %w", err)
+	defer os.Remove(tmpPath)
+	n, writeErr := io.Copy(tmpFile, io.LimitReader(src, limit+1))
+	closeErr := tmpFile.Close()
+	if writeErr != nil {
+		return "", fmt.Errorf("write media temp: %w", writeErr)
 	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("close media temp: %w", err)
+	if n == 0 || n > limit {
+		return "", fmt.Errorf("invalid payload length %d", n)
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("chmod media temp: %w", err)
+	if closeErr != nil {
+		return "", fmt.Errorf("close media temp: %w", closeErr)
 	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("rename media: %w", err)
 	}
 	return finalPath, nil
@@ -342,24 +380,69 @@ func (m *Manager) downloadWAMediaType(
 	if transport.GetIntegral().GetDirectPath() == "" {
 		return ""
 	}
-	dlCtx, cancel := context.WithTimeout(ctx, mediaDownloadTimeout)
-	defer cancel()
-	data, err := e2ee.DownloadFB(dlCtx, transport.GetIntegral(), mediaType)
-	if err != nil {
-		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("Download E2EE media failed")
+	if fl := transport.GetAncillary().GetFileLength(); fl > uint64(maxFileDownloadSize) {
+		m.logger.Warn().Uint64("file_length", fl).Str("key", cacheKey).Msg("Skipping oversized E2EE attachment")
 		return ""
 	}
+	dlCtx, cancel := context.WithTimeout(ctx, mediaDownloadTimeout)
+	defer cancel()
 	var saved string
+	var err error
 	if mediaType == whatsmeow.MediaImage {
-		saved, err = saveMediaBytes(dir, cacheKey, mimeType, data)
+		// Keep the existing image conversion for formats Cascades cannot display.
+		var data []byte
+		data, err = e2ee.DownloadFB(dlCtx, transport.GetIntegral(), mediaType)
+		if err == nil {
+			saved, err = saveMediaBytes(dir, cacheKey, mimeType, data)
+		}
 	} else {
-		saved, err = saveFileBytes(dir, cacheKey, fileName, mimeType, data)
+		saved, err = saveE2EEFileToDisk(dir, cacheKey, fileName, mimeType, func(file *os.File) error {
+			return e2ee.DownloadFBToFile(dlCtx, transport.GetIntegral(), mediaType, file)
+		})
 	}
 	if err != nil {
-		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("Save E2EE media failed")
+		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("Download or save E2EE media failed")
 		return ""
 	}
 	return saved
+}
+
+// The downloader must finish verifying the attachment before it enters the cache.
+func saveE2EEFileToDisk(dir, key, fileName, mimeType string, download func(*os.File) error) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(dir, mediaFileBase(key)+".*.tmp")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if err := download(file); err != nil {
+		return "", err
+	}
+	if st, stErr := file.Stat(); stErr != nil {
+		return "", stErr
+	} else if st.Size() > maxFileDownloadSize {
+		return "", fmt.Errorf("E2EE attachment exceeds %d byte limit", maxFileDownloadSize)
+	}
+
+	var prefix [512]byte
+	n, err := file.ReadAt(prefix[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if n == 0 {
+		return "", errors.New("empty E2EE attachment")
+	}
+	finalPath := filepath.Join(dir, mediaFileBase(key)+extForFile(fileName, mimeType, prefix[:n]))
+	if err := file.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(file.Name(), finalPath); err != nil {
+		return "", err
+	}
+	return finalPath, nil
 }
 
 func isMetaCookieHost(host string) bool {
@@ -370,7 +453,7 @@ func isMetaCookieHost(host string) bool {
 		strings.HasSuffix(h, ".messenger.com")
 }
 
-func (m *Manager) fetchHTTPBytes(ctx context.Context, rawURL, acceptHeader string, maxSize int64) ([]byte, string, error) {
+func (m *Manager) openHTTPMedia(ctx context.Context, rawURL, acceptHeader string) (*http.Response, error) {
 	m.mu.RLock()
 	cli := m.cli
 	m.mu.RUnlock()
@@ -390,17 +473,15 @@ func (m *Manager) fetchHTTPBytes(ctx context.Context, rawURL, acceptHeader strin
 		fetchURL = strings.TrimRight(baseURL, "/") + fetchURL
 	}
 
-	dlCtx, cancel := context.WithTimeout(ctx, mediaDownloadTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, fetchURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("build request: %w", err)
+		return nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("User-Agent", useragent.UserAgent)
 	if acceptHeader != "" {
 		req.Header.Set("Accept", acceptHeader)
 	}
-	if cookieHeader != "" && isMetaCookieHost(req.URL.Hostname()) {
+	if cookieHeader != "" && strings.EqualFold(req.URL.Scheme, "https") && isMetaCookieHost(req.URL.Hostname()) {
 		req.Header.Set("Cookie", cookieHeader)
 		req.Header.Set("Referer", strings.TrimRight(baseURL, "/")+"/")
 	}
@@ -410,7 +491,11 @@ func (m *Manager) fetchHTTPBytes(ctx context.Context, rawURL, acceptHeader strin
 		if len(via) >= 10 {
 			return http.ErrUseLastResponse
 		}
-		if len(via) > 0 && isMetaCookieHost(nextReq.URL.Hostname()) && isMetaCookieHost(via[0].URL.Hostname()) {
+		if len(via) > 0 &&
+			strings.EqualFold(nextReq.URL.Scheme, "https") &&
+			strings.EqualFold(via[0].URL.Scheme, "https") &&
+			isMetaCookieHost(nextReq.URL.Hostname()) &&
+			isMetaCookieHost(via[0].URL.Hostname()) {
 			if c := via[0].Header.Get("Cookie"); c != "" && nextReq.Header.Get("Cookie") == "" {
 				nextReq.Header.Set("Cookie", c)
 			}
@@ -420,18 +505,28 @@ func (m *Manager) fetchHTTPBytes(ctx context.Context, rawURL, acceptHeader strin
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("http status %d", resp.StatusCode)
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("http status %d", resp.StatusCode)
 	}
-	if cli != nil && resp.Request != nil && isMetaCookieHost(resp.Request.URL.Hostname()) {
+	if cli != nil && resp.Request != nil && strings.EqualFold(resp.Request.URL.Scheme, "https") && isMetaCookieHost(resp.Request.URL.Hostname()) {
 		if ck := cli.GetCookies(); ck != nil {
 			ck.UpdateFromResponse(resp)
 			go m.syncCookiesIfChanged()
 		}
 	}
+	trackDownload(ctx, resp)
+	return resp, nil
+}
+
+func (m *Manager) fetchHTTPBytes(ctx context.Context, rawURL, acceptHeader string, maxSize int64) ([]byte, string, error) {
+	resp, err := m.openHTTPMedia(ctx, rawURL, acceptHeader)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
 	if err != nil {
 		return nil, "", err
@@ -578,24 +673,40 @@ func (m *Manager) downloadHTTPFile(ctx context.Context, rawURL, fileName, mimeTy
 	if cached := findCachedFile(dir, cacheKey); cached != "" {
 		return cached
 	}
-	data, respMime, err := m.fetchHTTPBytes(ctx, rawURL, "*/*", maxFileDownloadSize)
+	saved, err := m.streamHTTPFile(ctx, dir, rawURL, fileName, mimeType, cacheKey)
 	if err != nil {
 		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("HTTP file download failed")
-		return ""
-	}
-	if !isValidDownloadedDocument(fileName, mimeType, data) {
-		m.logger.Warn().Str("key", cacheKey).Str("file", fileName).Str("mime", respMime).Int("bytes", len(data)).Msg("Rejected invalid document download response")
-		return ""
-	}
-	if mimeType == "" {
-		mimeType = respMime
-	}
-	saved, err := saveFileBytes(dir, cacheKey, fileName, mimeType, data)
-	if err != nil {
-		m.logger.Warn().Err(err).Str("mime", mimeType).Str("key", cacheKey).Msg("HTTP file save failed")
-		return ""
 	}
 	return saved
+}
+
+func (m *Manager) streamHTTPFile(ctx context.Context, dir, rawURL, fileName, mimeType, cacheKey string) (string, error) {
+	resp, err := m.openHTTPMedia(ctx, rawURL, "*/*")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unexpected file response status %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxFileDownloadSize {
+		return "", fmt.Errorf("file size %d exceeds download limit", resp.ContentLength)
+	}
+
+	if mimeType == "" {
+		mimeType = resp.Header.Get("Content-Type")
+	}
+	// Sniff only the prefix. Keep the attachment out of the daemon heap.
+	body := bufio.NewReader(resp.Body)
+	prefix, err := body.Peek(512)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if !isValidDownloadedDocument(fileName, mimeType, prefix) {
+		return "", errors.New("invalid document download response")
+	}
+	finalName := mediaFileBase(cacheKey) + extForFile(fileName, mimeType, prefix)
+	return writeMediaStreamAtomic(dir, finalName, body, maxFileDownloadSize)
 }
 
 func clamp01(v float64) float64 {
@@ -1189,8 +1300,21 @@ func pathWithinDir(target, dir string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+func outgoingLocalPath(filePath string) string {
+	cleaned := strings.TrimSpace(filePath)
+	if !strings.HasPrefix(cleaned, "file://") {
+		return cleaned
+	}
+	uri, err := url.Parse(cleaned)
+	if err != nil || uri.User != nil || uri.RawQuery != "" || uri.Fragment != "" ||
+		(uri.Host != "" && !strings.EqualFold(uri.Host, "localhost")) || !filepath.IsAbs(uri.Path) {
+		return ""
+	}
+	return uri.Path
+}
+
 func isBlockedOutgoingPath(filePath, blockedDataDir string) bool {
-	cleaned := strings.TrimSpace(strings.TrimPrefix(filePath, "file://"))
+	cleaned := outgoingLocalPath(filePath)
 	if cleaned == "" {
 		return false
 	}
@@ -1211,7 +1335,7 @@ func isBlockedOutgoingPath(filePath, blockedDataDir string) bool {
 }
 
 func readOutgoingMedia(filePath string) (*outgoingMediaData, error) {
-	cleaned := strings.TrimSpace(strings.TrimPrefix(filePath, "file://"))
+	cleaned := outgoingLocalPath(filePath)
 	if cleaned == "" {
 		return nil, fmt.Errorf("%w: file path is required", ErrBadInput)
 	}
@@ -1303,6 +1427,10 @@ func compressOutgoingImage(media *outgoingMediaData) {
 	if media == nil || !media.isImage || media.mimeType == "image/gif" {
 		return
 	}
+	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(media.data))
+	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxDecodeImagePixels {
+		return
+	}
 	src, _, err := image.Decode(bytes.NewReader(media.data))
 	if err != nil {
 		return
@@ -1338,7 +1466,13 @@ func compressOutgoingImage(media *outgoingMediaData) {
 		sy := b.Min.Y + y*sh/dh
 		for x := 0; x < dw; x++ {
 			sx := b.Min.X + x*sw/dw
-			dst.Set(x, y, src.At(sx, sy))
+			r, g, bl, a := src.At(sx, sy).RGBA()
+			dst.SetRGBA(x, y, color.RGBA{
+				R: uint8(r >> 8),
+				G: uint8(g >> 8),
+				B: uint8(bl >> 8),
+				A: uint8(a >> 8),
+			})
 		}
 	}
 	var buf bytes.Buffer
