@@ -50,7 +50,7 @@ jobs:
           fi
 
           if [ -s /tmp/bi/CHANGES.txt ]; then
-            sh /tmp/bi/barinstaller-publish.sh --bar /tmp/bi/MessengerX-release.bar --changelog-file /tmp/bi/CHANGES.txt --wait
+            sh /tmp/bi/barinstaller-publish.sh --package com.NhatLee.MessengerX --bar /tmp/bi/MessengerX-release.bar --changelog-file /tmp/bi/CHANGES.txt --wait
           else
-            sh /tmp/bi/barinstaller-publish.sh --bar /tmp/bi/MessengerX-release.bar --wait
+            sh /tmp/bi/barinstaller-publish.sh --package com.NhatLee.MessengerX --bar /tmp/bi/MessengerX-release.bar --wait
           fi
