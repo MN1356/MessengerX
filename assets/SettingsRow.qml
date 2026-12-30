@@ -41,15 +41,12 @@ Container {
             orientation: LayoutOrientation.LeftToRight
         }
 
-        ImageView {
+        SettingsRowIcon {
             imageSource: root.iconSource
             filterColor: Color.create(root.destructive ? "#EF4444" : (backend.lightMode ? "#111827" : "#F3F4F6"))
-            loadEffect: ImageViewLoadEffect.None
-            scalingMethod: ScalingMethod.AspectFit
-            preferredWidth: ui.du(root.detailedList ? 7.0 : (root.compact ? 4.8 : 5.2))
-            preferredHeight: preferredWidth
+            fixedWidth: root.detailedList ? ui.du(7.0) : (root.compact ? ui.du(4.8) : 0)
+            textHeight: root.detailedList || root.compact ? 0 : textLayout.layoutFrame.height
             rightMargin: ui.du(root.detailedList ? 2.8 : (root.compact ? 1.6 : 1.8))
-            verticalAlignment: VerticalAlignment.Center
         }
 
         Container {
@@ -60,6 +57,9 @@ Container {
             layout: StackLayout {
                 orientation: LayoutOrientation.TopToBottom
             }
+            attachedObjects: [
+                LayoutUpdateHandler { id: textLayout }
+            ]
 
             Label {
                 text: root.title

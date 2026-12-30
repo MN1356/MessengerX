@@ -48,7 +48,7 @@ var (
 )
 
 const (
-	maxBufferedEvents         = 512
+	maxBufferedEvents         = 960
 	maxMessagesPerChat        = 1000
 	maxHistoryMessagesPerChat = 2500
 	connectWaitTimeout        = 15 * time.Second
@@ -339,9 +339,12 @@ type Manager struct {
 	threadReadMs       map[int64]map[int64]int64
 	threadDeliveredMs  map[int64]map[int64]int64
 	threadCustomPic    map[int64]bool
-	lastCommunityRepair map[int64]time.Time
-	lastUnencRefresh   map[int64]time.Time
-	presenceVisible    bool
+	lastCommunityRepair  map[int64]time.Time
+	lastUnencRefresh     map[int64]time.Time
+	permanentMediaFailed map[string]bool
+	lastUIActivity       atomic.Int64
+	headlessConsumerSeen atomic.Bool
+	presenceVisible      bool
 	sendReadReceipts   bool
 	avatarLookupsTried map[int64]bool
 	avatarInFlight       map[string]bool
@@ -392,6 +395,21 @@ type Manager struct {
 	updateDownloading bool
 	updateBaseURL     string
 	updateDownloadDir string
+
+	cacheStatsMu         sync.Mutex
+	cacheStatsDir        string
+	cacheStatsBytes      int64
+	cacheStatsCount      int
+	cacheStatsAt         time.Time
+	cacheStatsRefreshing bool
+
+	storiesMu            sync.Mutex
+	storiesCache         []StoryBucket
+	storiesFetchedAt     time.Time
+	storyBuckets         map[string]*storyBucketCache
+	storiesPageDocID     string
+	storiesPageQueryName string
+	storiesPageArgNames  []string
 }
 
 // NewManager creates a Manager backed by st.
@@ -1390,6 +1408,7 @@ func (m *Manager) disconnectCurrent() {
 	m.e2eeStatus = ""
 	m.sessionGen++
 	m.lastCommunityRepair = nil
+	m.permanentMediaFailed = nil
 	m.downloads = nil
 	m.downloadWakePending = false
 	m.lastDownloadWake = time.Time{}
@@ -1402,6 +1421,7 @@ func (m *Manager) disconnectCurrent() {
 	m.waJournalPaths = nil
 	m.waJournalQueued = nil
 	m.waMediaMu.Unlock()
+	m.resetStoriesCache()
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -1918,12 +1938,23 @@ func (m *Manager) LoadHistory(ctx context.Context, threadID int64) (traceRows []
 
 	if !gotData {
 		timer := time.NewTimer(5 * time.Second)
-		select {
-		case <-waitCh:
-		case <-timer.C:
-		case <-ctx.Done():
+		defer timer.Stop()
+	waitLoop:
+		for {
+			m.mu.Lock()
+			ready := len(page.items) > 0 || page.next.MinTimestampMs != 0
+			m.mu.Unlock()
+			if ready {
+				break
+			}
+			select {
+			case <-waitCh:
+			case <-timer.C:
+				break waitLoop
+			case <-ctx.Done():
+				break waitLoop
+			}
 		}
-		timer.Stop()
 	}
 
 	m.schedulePersistCacheSnapshot()
@@ -3413,6 +3444,26 @@ func (m *Manager) Logs() string {
 // EventStreamID identifies the sequence space for this running daemon.
 func (m *Manager) EventStreamID() string { return m.eventStreamID }
 
+// TouchUIActivity records that an interactive UI client is actively polling the daemon.
+func (m *Manager) TouchUIActivity() {
+	m.lastUIActivity.Store(time.Now().Unix())
+}
+
+// MarkHeadlessConsumer records that the background headless service is polling /events.
+func (m *Manager) MarkHeadlessConsumer() {
+	m.headlessConsumerSeen.Store(true)
+}
+
+func (m *Manager) isUIActive() bool {
+	last := m.lastUIActivity.Load()
+	if last > 0 {
+		return time.Now().Unix()-last <= 180
+	}
+	// If no headless consumer has identified itself yet (e.g., unit tests or standalone UI),
+	// treat UI as active so presence events stay backward-compatible.
+	return !m.headlessConsumerSeen.Load()
+}
+
 // WaitEvents returns events with Seq > sinceSeq, waiting up to timeout if none are ready.
 func (m *Manager) WaitEvents(ctx context.Context, sinceSeq uint64, timeout time.Duration) (uint64, []Event) {
 	// Subscribe before checking the cursor. A concurrent publish either
@@ -3484,13 +3535,26 @@ func (m *Manager) ClaimMessageNotification(seq uint64, threadID int64, messageID
 			event.Message.IsSelf || event.ThreadID != threadID || event.Message.ID != messageID {
 			return false
 		}
-		if thread := m.threads[threadID]; thread != nil && event.Message.TimestampMs <= thread.SelfReadWatermarkMs {
+		if thread := m.threads[threadID]; thread != nil && messageReadByWatermark(event.Message.TimestampMs, thread.SelfReadWatermarkMs, thread.Encrypted) {
 			return false
 		}
 		event.notificationClaimed = true
 		return true
 	}
 	return false
+}
+
+// messageReadByWatermark reports whether msgTsMs is at or before watermarkMs.
+// WhatsApp E2EE timestamps are truncated to whole seconds (.000ms), so when a
+// millisecond Lightspeed watermark falls in the same second, keep the E2EE row unread.
+func messageReadByWatermark(msgTsMs, watermarkMs int64, isE2EE bool) bool {
+	if watermarkMs <= 0 {
+		return false
+	}
+	if isE2EE && msgTsMs > 0 && msgTsMs%1000 == 0 && watermarkMs%1000 != 0 {
+		return msgTsMs < (watermarkMs/1000)*1000
+	}
+	return msgTsMs <= watermarkMs
 }
 
 // On success the caller holds m.mu for the validation and subsequent update.
@@ -3535,7 +3599,8 @@ func (m *Manager) handleEvent(ctx context.Context, source *messagix.Client, rawE
 			}
 		}
 		cli := m.cli
-		m.ingestLightspeedTableLocked(evt, false, messagix.IsUnsolicitedLightspeed(ctx), messagix.IsLightspeedCursorResume(ctx))
+		cursorResume := messagix.IsLightspeedCursorResume(ctx)
+		m.ingestLightspeedTableWithModeLocked(evt, false, messagix.IsUnsolicitedLightspeed(ctx), cursorResume, messagix.IsLightspeedLiveResync(ctx) || cursorResume)
 		m.mu.Unlock()
 		if cli != nil {
 			cli.PostHandlePublishResponse(evt)
@@ -3673,6 +3738,9 @@ func (m *Manager) publishStatusLockedOut() {
 }
 
 func (m *Manager) pushEventLocked(ev Event) {
+	if (ev.Type == "typing" || ev.Type == "media_progress") && !m.isUIActive() {
+		return
+	}
 	if ev.Thread != nil {
 		cp := *ev.Thread
 		cp.PeerNickname = m.resolvePeerNicknameLocked(ev.Thread)
@@ -4645,6 +4713,10 @@ func (m *Manager) ingestTableDeliveryLocked(tbl *table.LSTable, isInitial, push 
 }
 
 func (m *Manager) ingestLightspeedTableLocked(tbl *table.LSTable, isInitial, push, catchup bool) {
+	m.ingestLightspeedTableWithModeLocked(tbl, isInitial, push, catchup, false)
+}
+
+func (m *Manager) ingestLightspeedTableWithModeLocked(tbl *table.LSTable, isInitial, push, catchup, liveResync bool) {
 	if SyncTraceEnabled() {
 		start, seq := time.Now(), m.seq
 		defer func() {
@@ -5101,7 +5173,7 @@ func (m *Manager) ingestLightspeedTableLocked(tbl *table.LSTable, isInitial, pus
 			Msg("[MSG_TRACE] LS table")
 	}
 	m.applyLightspeedSelfReadsLocked(tbl)
-	deliveries := m.lightspeedDeliveryInfoLocked(tbl, (push || catchup) && !isInitial)
+	deliveries := m.lightspeedDeliveryInfoLocked(tbl, (push || catchup || liveResync) && !isInitial)
 	ingest := func(wm *table.WrappedMessage) {
 		if wm == nil || wm.LSInsertMessage == nil {
 			return
@@ -5110,6 +5182,7 @@ func (m *Manager) ingestLightspeedTableLocked(tbl *table.LSTable, isInitial, pus
 		info := deliveries[tid]
 		info.push = push
 		info.catchup = catchup
+		info.liveResync = liveResync
 		m.ingestWrappedMessageDeliveryLocked(wm, isInitial, info)
 	}
 	upserts, inserts := tbl.WrapMessages()
@@ -5346,7 +5419,7 @@ func (m *Manager) applyContactPresenceLocked(contactID int64, online bool, lastA
 			}
 			if th.Online != groupOnline {
 				th.Online = groupOnline
-				if publish {
+				if publish && m.isUIActive() {
 					cp := *th
 					m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
 				}
@@ -5363,7 +5436,7 @@ func (m *Manager) applyContactPresenceLocked(contactID int64, online bool, lastA
 			th.LastActiveMs = lastActiveMs
 			changed = true
 		}
-		if changed && publish {
+		if changed && publish && m.isUIActive() {
 			cp := *th
 			m.pushEventLocked(Event{Type: "thread_update", ThreadID: th.ID, Thread: &cp})
 		}
@@ -6039,19 +6112,31 @@ func (m *Manager) ingestWrappedMessageDeliveryLocked(wm *table.WrappedMessage, i
 	historical := delivery.isOlderRange(msg) || (page != nil && page.older(msg.TimestampMs, msg.ID)) ||
 		(delivery.evictedThrough > 0 && msg.TimestampMs <= delivery.evictedThrough)
 	unread := msg.IsSelf || msg.TimestampMs > delivery.readThrough
-	// Only an identified forward sync may reserve an unseen recent row for
-	// a later push. Startup snapshots and history never reserve a notification.
-	msg.AwaitingLightspeedPush = group && delivery.catchup && !isInitial && !alreadySeen &&
-		!historical && !msg.IsSelf && unread && !wm.IsAdminMessage && msg.Kind != "unsent" &&
-		delivery.previousTail > 0 && msg.TimestampMs > delivery.previousTail
 	live := delivery.push && !wm.IsUpsert
 	if delivery.push && wm.IsUpsert && !historical {
 		if group {
 			live = !wm.IsAdminMessage
-		} else if th != nil {
-			live = msg.TimestampMs > delivery.previousTail && th.UnreadCount > 0 && msg.TimestampMs >= th.LastActivityMs
+		} else if !wm.IsAdminMessage {
+			live = (delivery.previousTail > 0 && msg.TimestampMs > delivery.previousTail) ||
+				(delivery.previousTail == 0 && msg.TimestampMs > 0 && time.Now().UnixMilli()-msg.TimestampMs <= (10*time.Minute).Milliseconds())
 		}
 	}
+	// A live-triggered db=1 resync or reconnect cursor-resume recovers messages
+	// Meta omitted from live pushes; notify for genuinely new unread rows newer
+	// than our cached tail (capped at 30m on cursor-resume to avoid boot floods).
+	if !live && delivery.liveResync && !isInitial && !historical && !alreadySeen && !msg.IsSelf && unread && !wm.IsAdminMessage && msg.Kind != "unsent" {
+		ageMs := time.Now().UnixMilli() - msg.TimestampMs
+		freshForResume := !delivery.catchup || (msg.TimestampMs > 0 && ageMs <= (30*time.Minute).Milliseconds())
+		if freshForResume && ((delivery.previousTail > 0 && msg.TimestampMs > delivery.previousTail) ||
+			(delivery.previousTail == 0 && msg.TimestampMs > 0 && ageMs <= (10*time.Minute).Milliseconds())) {
+			live = true
+		}
+	}
+	// Only an identified forward sync that did not already notify may reserve an
+	// unseen recent row for a later push. Startup snapshots and history never do.
+	msg.AwaitingLightspeedPush = !live && group && delivery.catchup && !isInitial && !alreadySeen &&
+		!historical && !msg.IsSelf && unread && !wm.IsAdminMessage && msg.Kind != "unsent" &&
+		delivery.previousTail > 0 && msg.TimestampMs > delivery.previousTail
 	awaitingPush := false
 	var prefetched *Message
 	if group && alreadySeen && live && !historical {
@@ -6064,12 +6149,12 @@ func (m *Manager) ingestWrappedMessageDeliveryLocked(wm *table.WrappedMessage, i
 			}
 		}
 	}
-	newDelivery := !isInitial && !historical && (!alreadySeen || awaitingPush) && live && msg.Kind != "unsent" && unread
+	newDelivery := !isInitial && !historical && (!alreadySeen || awaitingPush) && live && msg.Kind != "unsent" && unread && !msg.IsSelf
 	if SyncTraceEnabled() && !isInitial {
 		m.logger.Info().Str("ref", syncRef(msg.ID)).Str("chat_ref", syncRef(strconv.FormatInt(threadID, 10))).
 			Bool("upsert", wm.IsUpsert).Bool("historical", historical).Bool("seen", alreadySeen).
 			Bool("group", group).Bool("awaited_push", awaitingPush).
-			Bool("push", delivery.push).Bool("live", live).Bool("self", msg.IsSelf).Bool("notify", newDelivery).
+			Bool("push", delivery.push).Bool("live_resync", delivery.liveResync).Bool("live", live).Bool("self", msg.IsSelf).Bool("notify", newDelivery).
 			Int64("previous_tail_ms", delivery.previousTail).Int64("self_read_through_ms", delivery.readThrough).
 			Int64("age_ms", time.Now().UnixMilli()-msg.TimestampMs).Msg("[SYNC_TRACE] LS delivery decision")
 	}
@@ -6246,8 +6331,9 @@ func (m *Manager) asyncDownloadMessageAttachment(threadID int64, msgID, rawURL, 
 func (m *Manager) asyncDownloadMessageAttachmentForSession(threadID int64, msgID, rawURL, fileName, mimeType, cacheKey, target string, fileSize int64, gen uint64, expectedUID int64) {
 	m.mu.RLock()
 	current := m.sessionGen == gen && m.userID == expectedUID
+	permFailed := m.permanentMediaFailed != nil && m.permanentMediaFailed[cacheKey]
 	m.mu.RUnlock()
-	if !current {
+	if !current || permFailed {
 		return
 	}
 	ctx := context.Background()
@@ -6255,6 +6341,7 @@ func (m *Manager) asyncDownloadMessageAttachmentForSession(threadID int64, msgID
 		ctx = m.lightspeedDownloadContext(ctx, gen, threadID, msgID, target, fileSize)
 	}
 	var localPath string
+	var dlErr error
 	backoffs := []time.Duration{0, 1500 * time.Millisecond, 4 * time.Second}
 	for attempt, wait := range backoffs {
 		if wait > 0 {
@@ -6267,11 +6354,22 @@ func (m *Manager) asyncDownloadMessageAttachmentForSession(threadID int64, msgID
 			}
 		}
 		if target == "file" {
-			localPath = m.downloadHTTPFile(ctx, rawURL, fileName, mimeType, cacheKey)
+			localPath, dlErr = m.downloadHTTPFileErr(ctx, rawURL, fileName, mimeType, cacheKey)
 		} else {
-			localPath = m.downloadHTTPImage(ctx, rawURL, mimeType, cacheKey)
+			localPath, dlErr = m.downloadHTTPImageErr(ctx, rawURL, mimeType, cacheKey)
 		}
 		if localPath != "" {
+			break
+		}
+		if errors.Is(dlErr, errPermanentMedia) {
+			m.mu.Lock()
+			if m.sessionGen == gen && m.userID == expectedUID {
+				if m.permanentMediaFailed == nil || len(m.permanentMediaFailed) >= 512 {
+					m.permanentMediaFailed = make(map[string]bool)
+				}
+				m.permanentMediaFailed[cacheKey] = true
+			}
+			m.mu.Unlock()
 			break
 		}
 		if attempt < len(backoffs)-1 {
@@ -6638,7 +6736,7 @@ func (m *Manager) backfillRepliesToMsgLocked(target *Message, publish bool) {
 }
 
 func (m *Manager) upsertMessageLocked(msg *Message, publish bool, notify ...bool) {
-	shouldNotify := len(notify) > 0 && notify[0]
+	shouldNotify := len(notify) > 0 && notify[0] && !msg.IsSelf
 	m.enrichCallMessageDurationLocked(msg)
 	if page := m.historyFetch[msg.ThreadID]; page != nil {
 		page.add(msg)

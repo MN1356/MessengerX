@@ -752,6 +752,19 @@ func (m *Manager) handleUndecryptableWAMessage(evt *events.UndecryptableMessage)
 	shouldRecover := false
 	if _, exists := m.msgSeen[threadID][evt.Info.ID]; !exists {
 		isSelf := evt.Info.IsFromMe || (senderID != 0 && senderID == m.userID)
+		notify := !isSelf && ts > 0 && time.Now().UnixMilli()-ts <= (10*time.Minute).Milliseconds()
+		if th := m.threads[threadID]; th != nil && !isSelf {
+			notify = notify && !messageReadByWatermark(ts, th.SelfReadWatermarkMs, true) && ts > th.EvictedMessageThroughMs
+		}
+		var nextUnread int64
+		hasUnread := false
+		if notify {
+			nextUnread = 1
+			if th := m.threads[threadID]; th != nil && th.UnreadCount > 0 {
+				nextUnread = th.UnreadCount + 1
+			}
+			hasUnread = true
+		}
 		msg := &Message{
 			ID:          evt.Info.ID,
 			ThreadID:    threadID,
@@ -761,8 +774,8 @@ func (m *Manager) handleUndecryptableWAMessage(evt *events.UndecryptableMessage)
 			TimestampMs: ts,
 			IsSelf:      isSelf,
 		}
-		m.upsertThreadLocked(threadID, "", placeholderText, ts, 0, false, tt, m.contactAvatars[threadID], false)
-		m.upsertMessageLocked(msg, true)
+		m.upsertThreadLocked(threadID, "", placeholderText, ts, nextUnread, hasUnread, tt, m.contactAvatars[threadID], false)
+		m.upsertMessageLocked(msg, true, notify)
 		inserted = true
 	}
 	if m.historyDevice != nil && m.historyDevice.ID != "" {
@@ -1119,9 +1132,9 @@ func (m *Manager) ingestWAMessageForSession(evt *events.FBMessage, gen uint64, e
 	}
 	var nextUnread int64
 	hasUnread := false
-	notify := !alreadySeen
+	notify := !alreadySeen && !isSelf
 	if th := m.threads[threadID]; th != nil && !isSelf {
-		notify = notify && ts > th.SelfReadWatermarkMs && ts > th.EvictedMessageThroughMs
+		notify = notify && !messageReadByWatermark(ts, th.SelfReadWatermarkMs, true) && ts > th.EvictedMessageThroughMs
 	}
 	if !alreadySeen {
 		if isSelf {

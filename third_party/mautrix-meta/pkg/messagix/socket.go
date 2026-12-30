@@ -158,6 +158,14 @@ func IsLightspeedCursorResume(ctx context.Context) bool {
 	return ctx.Value(lightspeedCursorResumeKey{}) == true
 }
 
+type lightspeedLiveResyncKey struct{}
+
+// IsLightspeedLiveResync reports whether a table came from a live-triggered
+// database resync (such as after an empty db=1 sequence stub).
+func IsLightspeedLiveResync(ctx context.Context) bool {
+	return ctx.Value(lightspeedLiveResyncKey{}) == true
+}
+
 func (c *Client) handleFrame(ctx context.Context, frame []byte) error {
 	var prd PublishResponseData
 	err := json.Unmarshal(frame, &prd)
@@ -239,7 +247,7 @@ func (c *Client) handleFrame(ctx context.Context, frame []byte) error {
 			eventCtx = context.WithValue(ctx, unsolicitedLightspeedKey{}, true)
 		}
 		c.HandleEvent(eventCtx, tbl)
-		c.syncManager.handleLiveSyncResets(ctx, tbl)
+		c.syncManager.handleLiveSyncResets(eventCtx, tbl)
 	}
 	return nil
 }

@@ -2,8 +2,10 @@ package client
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"github.com/rs/zerolog"
+	"golang.org/x/image/webp"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
@@ -15,6 +17,8 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 	"image"
+	"image/color"
+	"image/jpeg"
 	"image/png"
 	"messenger-bb10/backend/internal/store"
 	"net/http"
@@ -22,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -645,4 +650,282 @@ func BenchmarkUpsertMessageLocked(b *testing.B) {
 		}, false)
 	}
 	m.mu.Unlock()
+}
+
+func TestAnimatedWebPFirstFrameExtraction(t *testing.T) {
+	// Valid 1x1 lossless VP8L payload (14 bytes).
+	vp8lPayload := []byte{0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00}
+	var vp8lChunk []byte
+	vp8lChunk = append(vp8lChunk, "VP8L"...)
+	vp8lChunk = binary.LittleEndian.AppendUint32(vp8lChunk, uint32(len(vp8lPayload)))
+	vp8lChunk = append(vp8lChunk, vp8lPayload...)
+
+	// Wrap inside an animated WebP container: VP8X (anim bit 0x02) + ANIM + ANMF(16B hdr + VP8L).
+	var vp8x [18]byte
+	copy(vp8x[0:4], "VP8X")
+	binary.LittleEndian.PutUint32(vp8x[4:8], 10)
+	vp8x[8] = 0x02 // animation flag
+
+	var anim [14]byte
+	copy(anim[0:4], "ANIM")
+	binary.LittleEndian.PutUint32(anim[4:8], 6)
+
+	anmfPayload := make([]byte, 16+len(vp8lChunk))
+	copy(anmfPayload[16:], vp8lChunk)
+	var anmfChunk []byte
+	anmfChunk = append(anmfChunk, "ANMF"...)
+	anmfChunk = binary.LittleEndian.AppendUint32(anmfChunk, uint32(len(anmfPayload)))
+	anmfChunk = append(anmfChunk, anmfPayload...)
+
+	bodyLen := 4 + len(vp8x) + len(anim) + len(anmfChunk)
+	var webpAnim []byte
+	webpAnim = append(webpAnim, "RIFF"...)
+	webpAnim = binary.LittleEndian.AppendUint32(webpAnim, uint32(bodyLen))
+	webpAnim = append(webpAnim, "WEBP"...)
+	webpAnim = append(webpAnim, vp8x[:]...)
+	webpAnim = append(webpAnim, anim[:]...)
+	webpAnim = append(webpAnim, anmfChunk...)
+
+	if _, err := webp.Decode(bytes.NewReader(webpAnim)); err == nil {
+		t.Fatal("expected stdlib x/image/webp to reject animated VP8X+ANMF directly")
+	}
+	img, err := decodeWebPImage(webpAnim)
+	if err != nil {
+		t.Fatalf("decodeWebPImage failed on animated WebP: %v", err)
+	}
+	if img.Bounds().Dx() != 1 || img.Bounds().Dy() != 1 {
+		t.Fatalf("unexpected decoded bounds: %v", img.Bounds())
+	}
+	saved, err := saveMediaBytes(t.TempDir(), "anim-webp-sticker", "image/webp", webpAnim)
+	if err != nil || saved == "" {
+		t.Fatalf("saveMediaBytes failed on animated WebP: path=%q err=%v", saved, err)
+	}
+}
+
+func TestPermanentMediaErrorStopsRetry(t *testing.T) {
+	m := newTestManager(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Length", strconv.Itoa(maxFileDownloadSize+1024))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	m.mu.RLock()
+	gen, uid := m.sessionGen, m.userID
+	m.mu.RUnlock()
+	m.asyncDownloadMessageAttachmentForSession(123, "m-big", srv.URL+"/big.mp4", "big.mp4", "video/mp4", "big-key", "file", maxFileDownloadSize+1024, gen, uid)
+	// Second invocation (e.g., on reconnect resync) must be skipped immediately.
+	m.asyncDownloadMessageAttachmentForSession(123, "m-big", srv.URL+"/big.mp4", "big.mp4", "video/mp4", "big-key", "file", maxFileDownloadSize+1024, gen, uid)
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 HTTP attempt for oversized file, got %d", got)
+	}
+}
+
+func TestPresenceSuppressesBackgroundEventsWhenUIInactive(t *testing.T) {
+	m := newTestManager(t)
+	m.MarkHeadlessConsumer()
+	m.mu.Lock()
+	m.threads[202] = &Thread{ID: 202, Name: "Alice", ThreadType: int64(table.ONE_TO_ONE)}
+	m.applyContactPresenceLocked(202, true, 1700000000000, true)
+	evInactive := len(m.events)
+	onlineInMem := m.threads[202].Online
+	m.mu.Unlock()
+
+	if !onlineInMem {
+		t.Fatal("expected thread Online state updated in memory even when UI inactive")
+	}
+	if evInactive != 0 {
+		t.Fatalf("expected 0 thread_update events pushed when UI inactive, got %d", evInactive)
+	}
+
+	m.TouchUIActivity()
+	m.mu.Lock()
+	m.applyContactPresenceLocked(202, false, 1700000005000, true)
+	evActive := len(m.events)
+	m.mu.Unlock()
+
+	if evActive != 1 {
+		t.Fatalf("expected 1 thread_update event pushed when UI active, got %d", evActive)
+	}
+}
+
+func TestSelfMessageNeverNotifies(t *testing.T) {
+	m := newTestManager(t)
+	m.mu.Lock()
+	m.threads[303] = &Thread{ID: 303, Name: "SelfCheck"}
+	m.upsertMessageLocked(&Message{ID: "self-1", ThreadID: 303, IsSelf: true, TimestampMs: 1700000000000, Text: "sent from phone"}, true, true)
+	m.upsertMessageLocked(&Message{ID: "peer-1", ThreadID: 303, IsSelf: false, TimestampMs: 1700000001000, Text: "reply"}, true, true)
+	events := append([]Event(nil), m.events...)
+	m.mu.Unlock()
+
+	var sawSelf, sawPeer bool
+	for _, ev := range events {
+		if ev.Type != "message" || ev.Message == nil {
+			continue
+		}
+		if ev.Message.ID == "self-1" {
+			sawSelf = true
+			if ev.Notify {
+				t.Fatal("self message must never emit Notify=true")
+			}
+		}
+		if ev.Message.ID == "peer-1" {
+			sawPeer = true
+			if !ev.Notify {
+				t.Fatal("peer message should preserve Notify=true")
+			}
+		}
+	}
+	if !sawSelf || !sawPeer {
+		t.Fatalf("missing expected events: sawSelf=%v sawPeer=%v", sawSelf, sawPeer)
+	}
+}
+
+func TestRotateImage90FastPaths(t *testing.T) {
+	m := newTestManager(t)
+	dir := t.TempDir()
+
+	// 2x1 PNG (top-left red, top-right green) rotated 90° CW -> 1x2 (top red, bottom green).
+	nrgba := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	nrgba.SetNRGBA(0, 0, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+	nrgba.SetNRGBA(1, 0, color.NRGBA{R: 0, G: 255, B: 0, A: 128})
+	pngPath := filepath.Join(dir, "in.png")
+	f, err := os.Create(pngPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, nrgba); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	rotPNG, err := m.RotateImage90(pngPath)
+	if err != nil {
+		t.Fatalf("RotateImage90 PNG failed: %v", err)
+	}
+	rf, err := os.Open(rotPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decPNG, _, err := image.Decode(rf)
+	_ = rf.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decPNG.Bounds().Dx() != 1 || decPNG.Bounds().Dy() != 2 {
+		t.Fatalf("expected 1x2 rotated PNG, got %v", decPNG.Bounds())
+	}
+	r0, g0, _, a0 := decPNG.At(0, 0).RGBA()
+	_, g1, _, a1 := decPNG.At(0, 1).RGBA()
+	if r0>>8 < 250 || g0>>8 > 5 || a0>>8 != 255 {
+		t.Fatalf("unexpected rotated (0,0) pixel: r=%d g=%d a=%d", r0>>8, g0>>8, a0>>8)
+	}
+	if g1>>8 < 120 || a1>>8 < 125 || a1>>8 > 132 {
+		t.Fatalf("unexpected rotated (0,1) alpha pixel: g=%d a=%d", g1>>8, a1>>8)
+	}
+
+	// 4x2 JPEG (YCbCr decode path) rotated 90° CW -> 2x4.
+	rgba := image.NewRGBA(image.Rect(0, 0, 4, 2))
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 4; x++ {
+			rgba.SetRGBA(x, y, color.RGBA{R: 10, G: 20, B: 220, A: 255})
+		}
+	}
+	jpgPath := filepath.Join(dir, "in.jpg")
+	jf, err := os.Create(jpgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jpeg.Encode(jf, rgba, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	_ = jf.Close()
+
+	rotJPG, err := m.RotateImage90(jpgPath)
+	if err != nil {
+		t.Fatalf("RotateImage90 JPEG failed: %v", err)
+	}
+	rjf, err := os.Open(rotJPG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decJPG, _, err := image.Decode(rjf)
+	_ = rjf.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decJPG.Bounds().Dx() != 2 || decJPG.Bounds().Dy() != 4 {
+		t.Fatalf("expected 2x4 rotated JPEG, got %v", decJPG.Bounds())
+	}
+}
+
+func TestSaveMediaBytesGeneratesBubbleThumb(t *testing.T) {
+	dir := t.TempDir()
+	// Create a noisy 1200x900 JPEG (>96KB, >720px) so thumbnail generation triggers.
+	big := image.NewRGBA(image.Rect(0, 0, 1200, 900))
+	for y := 0; y < 900; y++ {
+		for x := 0; x < 1200; x++ {
+			big.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*7 + y*13) & 0xff),
+				G: uint8((x*11 ^ y*5) & 0xff),
+				B: uint8((x*3 + y*17) & 0xff),
+				A: 255,
+			})
+		}
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, big, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := saveMediaBytes(dir, "big-photo-1", "image/jpeg", jpgBuf.Bytes())
+	if err != nil {
+		t.Fatalf("saveMediaBytes failed: %v", err)
+	}
+	thumbPath := saved[:len(saved)-len(filepath.Ext(saved))] + "_thumb.jpg"
+	tf, err := os.Open(thumbPath)
+	if err != nil {
+		t.Fatalf("expected sibling bubble thumbnail %q: %v", thumbPath, err)
+	}
+	cfg, _, err := image.DecodeConfig(tf)
+	_ = tf.Close()
+	if err != nil {
+		t.Fatalf("decode thumb config: %v", err)
+	}
+	if cfg.Width != 640 || cfg.Height != 480 {
+		t.Fatalf("expected 640x480 thumb, got %dx%d", cfg.Width, cfg.Height)
+	}
+}
+
+func TestCacheStatsTTLCacheAndClear(t *testing.T) {
+	m := newTestManager(t)
+	if err := os.MkdirAll(m.mediaDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.mediaDir(), "a.bin"), []byte("123456"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.PrewarmCacheStats()
+	b, c := m.CacheStats()
+	if b != 6 || c != 1 {
+		t.Fatalf("CacheStats after prewarm = (%d, %d), want (6, 1)", b, c)
+	}
+	// Adding a file within TTL serves the cached value immediately without re-walking disk.
+	if err := os.WriteFile(filepath.Join(m.mediaDir(), "b.bin"), []byte("1234"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bCached, cCached := m.CacheStats()
+	if bCached != 6 || cCached != 1 {
+		t.Fatalf("expected cached (6, 1) within TTL, got (%d, %d)", bCached, cCached)
+	}
+	// ClearMediaCache must reset cached stats immediately to (0, 0).
+	if _, _, err := m.ClearMediaCache(); err != nil {
+		t.Fatalf("ClearMediaCache: %v", err)
+	}
+	b2, c2 := m.CacheStats()
+	if b2 != 0 || c2 != 0 {
+		t.Fatalf("CacheStats after clear = (%d, %d), want (0, 0)", b2, c2)
+	}
 }

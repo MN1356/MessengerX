@@ -57,6 +57,7 @@ private Q_SLOTS:
     void onLockCallActionPoll();
     void onLedWatchTick();
     void onCallLedTick();
+    void onNotifDeliverTick();
     void onDeviceLockStateChanged(bb::platform::DeviceLockState::Type newState);
     void onNotificationProfileChanged();
     void onWakeProcessStarted();
@@ -73,12 +74,23 @@ private:
     bool isUiForeground() const;
     bool isUiAlive() const;
     bool isDeviceUnlocked() const;
+    bool isDisplayOff() const;
     void bringUiToForegroundForVideo();
     void triggerMessageLed(const QString &threadId = QString());
     void clearMessageLed();
     void triggerCallLed();
     void clearCallLed();
-    void wakeScreenForNotification();
+    bool wakeScreenForNotification();
+    struct PendingMessageNotif {
+        QString threadId;
+        QString title;
+        QString body;
+        qint64 ts;
+        qulonglong traceSeq;
+        qint64 queuedMs;
+        qint64 litMs;
+    };
+    void deliverMessageNotification(const QString &threadId, const QString &title, const QString &body, qint64 ts, qulonglong traceSeq);
     void postMessageNotification(const QString &threadId, const QVariantMap &msg, qulonglong traceSeq);
     void showIncomingCallDialog(const QString &callerName, const QString &callType);
     void showActiveLockCallDialog(const QString &callerName);
@@ -102,6 +114,8 @@ private:
     QTimer *m_lockCallPollTimer;
     QTimer *m_ledWatchTimer;
     QTimer *m_callLedTimer;
+    QTimer *m_notifDeliverTimer;
+    QList<PendingMessageNotif> m_pendingNotifs;
     QNetworkReply *m_eventsReply;
     HubIntegration *m_hub;
     CallAudioPlayer *m_callAudio;

@@ -12,6 +12,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/renderer/html"
+	"github.com/yuin/goldmark/util"
 )
 
 const (
@@ -26,6 +33,7 @@ type UpdateInfo struct {
 	TagName        string `json:"tag_name"`
 	HasUpdate      bool   `json:"has_update"`
 	Changelog      string `json:"changelog,omitempty"`
+	ChangelogHTML  string `json:"changelog_html,omitempty"`
 	AssetName      string `json:"asset_name,omitempty"`
 	AssetSize      int64  `json:"asset_size,omitempty"`
 	DownloadURL    string `json:"download_url,omitempty"`
@@ -57,6 +65,31 @@ type githubReleaseResp struct {
 	Body    string               `json:"body"`
 	HTMLURL string               `json:"html_url"`
 	Assets  []githubReleaseAsset `json:"assets"`
+}
+
+var changelogMarkdown = goldmark.New(
+	goldmark.WithExtensions(extension.GFM),
+	goldmark.WithRendererOptions(
+		html.WithXHTML(),
+		renderer.WithNodeRenderers(util.Prioritized(changelogImageRenderer{}, 100)),
+	),
+)
+
+type changelogImageRenderer struct{}
+
+func (changelogImageRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+	// Show alt text in the settings label without loading inline images.
+	reg.Register(ast.KindImage, func(util.BufWriter, []byte, ast.Node, bool) (ast.WalkStatus, error) {
+		return ast.WalkContinue, nil
+	})
+}
+
+func renderChangelog(markdown string) string {
+	var rendered strings.Builder
+	if err := changelogMarkdown.Convert([]byte(markdown), &rendered); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(rendered.String())
 }
 
 // CompareSemver compares major.minor.patch of current vs latest.
@@ -221,13 +254,15 @@ func (m *Manager) CheckUpdate(ctx context.Context, currentVersion string, force 
 	latestVer := strings.TrimLeft(strings.TrimSpace(rel.TagName), "vV")
 	asset, _ := pickReleaseBARAsset(rel.Assets)
 	destPath := m.targetBARPath(rel.TagName)
+	changelog := strings.TrimSpace(rel.Body)
 
 	info := &UpdateInfo{
 		CurrentVersion: cur,
 		LatestVersion:  latestVer,
 		TagName:        strings.TrimSpace(rel.TagName),
 		HasUpdate:      CompareSemver(cur, latestVer) < 0,
-		Changelog:      strings.TrimSpace(rel.Body),
+		Changelog:      changelog,
+		ChangelogHTML:  renderChangelog(changelog),
 		AssetName:      asset.Name,
 		AssetSize:      asset.Size,
 		DownloadURL:    asset.BrowserDownloadURL,

@@ -26,7 +26,7 @@ func (m *Manager) RunSyncTrace(ctx context.Context) {
 		return
 	}
 	m.logger.Info().Int("cache_limit", maxMessagesPerChat).Int("history_limit", maxHistoryMessagesPerChat).Msg("[SYNC_TRACE] tester enabled")
-	tick := time.NewTicker(time.Minute)
+	tick := time.NewTicker(5 * time.Minute)
 	defer tick.Stop()
 	for {
 		select {

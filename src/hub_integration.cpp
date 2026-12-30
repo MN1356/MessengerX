@@ -698,25 +698,52 @@ QString HubIntegration::formatNotificationBody(const QVariantMap &msg)
     }
     const QString kind = msg.value("kind").toString().trimmed().toLower();
     const QString fileName = msg.value("file_name").toString().trimmed();
+    const QString fileMime = msg.value("file_mime").toString().trimmed().toLower();
+    const QString filePath = msg.value("file_path").toString().trimmed();
+    const QString imgPath = msg.value("image_path").toString().trimmed();
+    const QString lowerName = fileName.toLower();
+    const QString lowerPath = filePath.toLower();
+    const QString lowerImg = imgPath.toLower();
     const QString linkTitle = msg.value("link_title").toString().trimmed();
     const QString linkUrl = msg.value("link_url").toString().trimmed();
-    const bool hasImg = !msg.value("image_path").toString().isEmpty() || !msg.value("image_url").toString().isEmpty();
-    const bool hasFile = !msg.value("file_path").toString().isEmpty();
-    const bool isVideo = msg.value("is_video").toBool();
-    const bool isGif = msg.value("is_gif").toBool();
+    const bool hasImg = !imgPath.isEmpty() || !msg.value("image_url").toString().isEmpty();
+    const bool hasFile = !filePath.isEmpty();
+    const bool isGif = msg.value("is_gif").toBool()
+        || kind == QLatin1String("gif")
+        || fileMime == QLatin1String("image/gif")
+        || lowerImg.endsWith(QLatin1String(".gif"))
+        || lowerName.endsWith(QLatin1String(".gif"))
+        || lowerPath.endsWith(QLatin1String(".gif"));
+    const bool isVideo = !isGif && (msg.value("is_video").toBool()
+        || kind == QLatin1String("video")
+        || fileMime.startsWith(QLatin1String("video/"))
+        || lowerName.endsWith(QLatin1String(".mp4")) || lowerName.endsWith(QLatin1String(".mov"))
+        || lowerName.endsWith(QLatin1String(".m4v")) || lowerName.endsWith(QLatin1String(".3gp"))
+        || lowerName.endsWith(QLatin1String(".webm")) || lowerName.endsWith(QLatin1String(".mkv"))
+        || lowerPath.endsWith(QLatin1String(".mp4")) || lowerPath.endsWith(QLatin1String(".mov"))
+        || lowerPath.endsWith(QLatin1String(".m4v")) || lowerPath.endsWith(QLatin1String(".3gp"))
+        || lowerPath.endsWith(QLatin1String(".webm")) || lowerPath.endsWith(QLatin1String(".mkv")));
+    const bool isAudio = !isVideo && (kind == QLatin1String("voice") || kind == QLatin1String("audio")
+        || fileMime.startsWith(QLatin1String("audio/"))
+        || lowerName.endsWith(QLatin1String(".ogg")) || lowerName.endsWith(QLatin1String(".opus"))
+        || lowerName.endsWith(QLatin1String(".m4a")) || lowerName.endsWith(QLatin1String(".mp3"))
+        || lowerName.endsWith(QLatin1String(".wav")) || lowerName.endsWith(QLatin1String(".aac"))
+        || lowerPath.endsWith(QLatin1String(".ogg")) || lowerPath.endsWith(QLatin1String(".opus"))
+        || lowerPath.endsWith(QLatin1String(".m4a")) || lowerPath.endsWith(QLatin1String(".mp3"))
+        || lowerPath.endsWith(QLatin1String(".wav")) || lowerPath.endsWith(QLatin1String(".aac")));
     const bool hasLink = !linkTitle.isEmpty() || !linkUrl.isEmpty();
 
     if (kind == QLatin1String("sticker")) {
         return QString::fromLatin1("[Sticker]");
     }
-    if (kind == QLatin1String("gif") || isGif) {
+    if (isGif) {
         return text.isEmpty() ? QString::fromLatin1("[GIF]") : (QString::fromLatin1("[GIF] ") + text);
     }
-    if (kind == QLatin1String("video") || isVideo) {
+    if (isVideo) {
         return text.isEmpty() ? QString::fromLatin1("[Video]") : (QString::fromLatin1("[Video] ") + text);
     }
-    if (kind == QLatin1String("voice") || kind == QLatin1String("audio")) {
-        if (kind == QLatin1String("voice") || fileName.isEmpty() || fileName.toLower().startsWith(QLatin1String("voice"))) {
+    if (isAudio) {
+        if (kind == QLatin1String("voice") || fileName.isEmpty() || lowerName.startsWith(QLatin1String("voice"))) {
             return QString::fromLatin1("[Voice message]");
         }
         return QString::fromLatin1("[Audio] ") + fileName;

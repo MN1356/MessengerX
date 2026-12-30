@@ -24,8 +24,10 @@ var TesterSyncTrace string
 
 const (
 	SyncResponseTimeout           = 30 * time.Second
-	NonPrimarySyncResponseTimeout = 6 * time.Second
+	NonPrimarySyncResponseTimeout = 12 * time.Second
 	liveResyncCooldown            = 60 * time.Second
+	stubResyncDebounce            = 2 * time.Second
+	stubResyncCooldown            = 10 * time.Second
 )
 
 type SyncManager struct {
@@ -43,9 +45,14 @@ type SyncManager struct {
 	threadRangeChanged    chan struct{}
 	initialThreadFetchGen map[int64]uint64
 
-	resyncMu       sync.Mutex
-	lastResync     map[int64]time.Time
-	resyncInFlight map[int64]bool
+	resyncMu         sync.Mutex
+	lastResync       map[int64]time.Time
+	resyncInFlight   map[int64]bool
+	stubResyncTimer  *time.Timer
+	stubResyncQueued bool
+	stubResyncCtx    context.Context
+	stubResyncSock   *dgw.Socket
+	stubResyncDelay  time.Duration
 }
 
 func (c *Client) newSyncManager() *SyncManager {
@@ -141,6 +148,12 @@ func (sm *SyncManager) syncSocketData(ctx context.Context, db int64, cb func(), 
 }
 
 func (c *Client) clearSocketSyncWaiters() {
+	if c.syncManager != nil {
+		c.syncManager.cancelPendingStubResync()
+	}
+	if c.socketSyncWaiters == nil {
+		return
+	}
 	for _, ch := range c.socketSyncWaiters.SwapData(nil) {
 		close(ch)
 	}
@@ -325,6 +338,10 @@ func (sm *SyncManager) dispatchSocketSyncTable(ctx context.Context, tbl *table.L
 }
 
 func (sm *SyncManager) canStartResync(databaseID int64, now time.Time) bool {
+	return sm.canStartResyncWithCooldown(databaseID, now, liveResyncCooldown)
+}
+
+func (sm *SyncManager) canStartResyncWithCooldown(databaseID int64, now time.Time, cooldown time.Duration) bool {
 	sm.resyncMu.Lock()
 	defer sm.resyncMu.Unlock()
 	if sm.resyncInFlight == nil {
@@ -336,7 +353,7 @@ func (sm *SyncManager) canStartResync(databaseID int64, now time.Time) bool {
 	if sm.resyncInFlight[databaseID] {
 		return false
 	}
-	if last, ok := sm.lastResync[databaseID]; ok && now.Sub(last) < liveResyncCooldown {
+	if last, ok := sm.lastResync[databaseID]; ok && now.Sub(last) < cooldown {
 		return false
 	}
 	sm.resyncInFlight[databaseID] = true
@@ -347,14 +364,148 @@ func (sm *SyncManager) canStartResync(databaseID int64, now time.Time) bool {
 func (sm *SyncManager) finishResync(databaseID int64) {
 	sm.resyncMu.Lock()
 	delete(sm.resyncInFlight, databaseID)
+	var qCtx context.Context
+	var qSock *dgw.Socket
+	if databaseID == 1 && sm.stubResyncQueued {
+		qCtx = sm.stubResyncCtx
+		qSock = sm.stubResyncSock
+		sm.stubResyncQueued = false
+		sm.stubResyncCtx = nil
+		sm.stubResyncSock = nil
+	}
+	sm.resyncMu.Unlock()
+	if qCtx != nil && qCtx.Err() == nil && sm.client != nil && sm.client.socket == qSock {
+		sm.scheduleStubResync(qCtx)
+	}
+}
+
+func (sm *SyncManager) cancelPendingStubResync() {
+	if sm == nil {
+		return
+	}
+	sm.resyncMu.Lock()
+	if sm.stubResyncTimer != nil {
+		sm.stubResyncTimer.Stop()
+		sm.stubResyncTimer = nil
+	}
+	sm.stubResyncQueued = false
+	sm.stubResyncCtx = nil
+	sm.stubResyncSock = nil
 	sm.resyncMu.Unlock()
 }
 
+func isEmptyMailboxSequenceStub(tbl *table.LSTable) bool {
+	if tbl == nil || len(tbl.LSUpsertSequenceId) == 0 {
+		return false
+	}
+	hasAdvancedDB1 := false
+	for _, b := range tbl.GetLSExecuteFirstBlockForSyncTransactionV4() {
+		if b != nil && b.DatabaseID == 1 && b.NextCursor != "" && b.NextCursor != b.CurrentCursor {
+			hasAdvancedDB1 = true
+			break
+		}
+	}
+	if !hasAdvancedDB1 {
+		return false
+	}
+	hasCoreContent := len(tbl.LSInsertMessage) > 0 ||
+		len(tbl.LSUpsertMessage) > 0 ||
+		len(tbl.LSDeleteThenInsertMessage) > 0 ||
+		len(tbl.LSEditMessage) > 0 ||
+		len(tbl.LSDeleteMessage) > 0 ||
+		len(tbl.LSDeleteThenInsertThread) > 0 ||
+		len(tbl.LSUpdateOrInsertThread) > 0 ||
+		len(tbl.LSUpdateThreadSnippet) > 0 ||
+		len(tbl.LSUpsertReaction) > 0 ||
+		len(tbl.LSDeleteReaction) > 0 ||
+		len(tbl.LSInsertNewMessageRange) > 0 ||
+		len(tbl.LSUpdateExistingMessageRange) > 0 ||
+		len(tbl.LSDeleteThread) > 0
+	if hasCoreContent {
+		return false
+	}
+	// If Meta explicitly sent LSDisableSyncForSyncGroup (e.g. sg=10) with an
+	// advancing db=1 cursor and zero message/thread/reaction ops, treat it as a
+	// mailbox stub even if a read receipt or typing indicator rode along.
+	if len(tbl.LSDisableSyncForSyncGroup) > 0 {
+		return true
+	}
+	return len(tbl.LSUpdateReadReceipt) == 0 &&
+		len(tbl.LSMarkThreadRead) == 0 &&
+		len(tbl.LSMarkThreadReadV2) == 0 &&
+		len(tbl.LSUpdateTypingIndicator) == 0
+}
+
+func (sm *SyncManager) scheduleStubResync(ctx context.Context) {
+	if sm == nil || sm.client == nil || sm.client.socket == nil {
+		return
+	}
+	sock := sm.client.socket
+	sm.resyncMu.Lock()
+	if sm.resyncInFlight[1] {
+		sm.stubResyncQueued = true
+		sm.stubResyncCtx = ctx
+		sm.stubResyncSock = sock
+		sm.resyncMu.Unlock()
+		return
+	}
+	delay := stubResyncDebounce
+	if sm.stubResyncDelay > 0 {
+		delay = sm.stubResyncDelay
+	}
+	if last, ok := sm.lastResync[1]; ok {
+		if rem := stubResyncCooldown - time.Since(last); rem > delay {
+			delay = rem
+		}
+	}
+	if sm.stubResyncTimer != nil {
+		sm.stubResyncTimer.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		sm.resyncMu.Lock()
+		if sm.stubResyncTimer == timer {
+			sm.stubResyncTimer = nil
+		}
+		sm.resyncMu.Unlock()
+		if ctx.Err() != nil || sm.client == nil || sm.client.socket != sock {
+			return
+		}
+		sm.triggerDatabaseResyncWithCooldown(ctx, 1, "empty_mailbox_sequence_stub", true, stubResyncCooldown, true)
+	})
+	sm.stubResyncTimer = timer
+	sm.resyncMu.Unlock()
+}
+
+func resyncQueryMetadata(databaseID int64, storeMeta *socket.QueryMetadata, clearCursor bool) *socket.QueryMetadata {
+	// When sending sync params for db=1, always use MailBox params rather than
+	// whatever channel (e.g. 3/E2EE) Meta stamped on an earlier transaction.
+	syncCh := storeMeta.SyncChannel
+	if databaseID == 1 {
+		syncCh = socket.MailBox
+	}
+	db := &socket.QueryMetadata{
+		DatabaseID:     databaseID,
+		SendSyncParams: true,
+		SyncChannel:    syncCh,
+	}
+	if !clearCursor && storeMeta.LastAppliedCursor != nil {
+		cur := *storeMeta.LastAppliedCursor
+		db.LastAppliedCursor = &cur
+	}
+	return db
+}
+
 func (sm *SyncManager) triggerDatabaseResync(ctx context.Context, databaseID int64, reason string, clearCursor bool) {
+	liveResync := reason == "disable_sync_for_sync_group" || reason == "no_transactions_on_cursor_resume"
+	sm.triggerDatabaseResyncWithCooldown(ctx, databaseID, reason, clearCursor, liveResyncCooldown, liveResync)
+}
+
+func (sm *SyncManager) triggerDatabaseResyncWithCooldown(ctx context.Context, databaseID int64, reason string, clearCursor bool, cooldown time.Duration, liveResync bool) {
 	if databaseID != 1 {
 		return
 	}
-	if !sm.canStartResync(databaseID, time.Now()) {
+	if !sm.canStartResyncWithCooldown(databaseID, time.Now(), cooldown) {
 		return
 	}
 	sock := sm.client.socket
@@ -366,32 +517,29 @@ func (sm *SyncManager) triggerDatabaseResync(ctx context.Context, databaseID int
 		sm.finishResync(databaseID)
 		return
 	}
-	db := &socket.QueryMetadata{
-		DatabaseID:     databaseID,
-		SendSyncParams: true,
-		SyncChannel:    storeMeta.SyncChannel,
-	}
-	if !clearCursor && storeMeta.LastAppliedCursor != nil {
-		cur := *storeMeta.LastAppliedCursor
-		db.LastAppliedCursor = &cur
-	}
+	db := resyncQueryMetadata(databaseID, storeMeta, clearCursor)
 	if TesterSyncTrace == "enabled" {
 		sm.client.Logger.Info().
 			Int64("db", databaseID).
 			Str("reason", reason).
 			Bool("clear_cursor", clearCursor).
+			Bool("live_resync", liveResync).
 			Msg("[SYNC_TRACE] LS auto-resync")
 	} else {
 		sm.client.Logger.Debug().
 			Int64("db", databaseID).
 			Str("reason", reason).
 			Bool("clear_cursor", clearCursor).
+			Bool("live_resync", liveResync).
 			Msg("Triggering LightSpeed auto-resync")
 	}
 	go func() {
 		defer sm.finishResync(databaseID)
 		resyncCtx, cancel := context.WithTimeout(ctx, SyncResponseTimeout)
 		defer cancel()
+		if liveResync {
+			resyncCtx = context.WithValue(resyncCtx, lightspeedLiveResyncKey{}, true)
+		}
 		if err := sm.recursivelySyncSocketData(resyncCtx, databaseID, db, stream, sock); err != nil {
 			sm.client.Logger.Err(err).
 				Int64("database_id", databaseID).
@@ -402,6 +550,12 @@ func (sm *SyncManager) triggerDatabaseResync(ctx context.Context, databaseID int
 }
 
 func (sm *SyncManager) handleLiveSyncResets(ctx context.Context, tbl *table.LSTable) {
+	// Only cancel a pending stub resync when a sync/resync response delivers
+	// messages; an unsolicited live push for an unrelated 1:1 chat must not
+	// cancel recovery for a group whose message was omitted into a stub.
+	if !IsUnsolicitedLightspeed(ctx) && len(tbl.LSInsertMessage)+len(tbl.LSUpsertMessage)+len(tbl.LSDeleteThenInsertMessage) > 0 {
+		sm.cancelPendingStubResync()
+	}
 	for _, block := range tbl.GetLSExecuteFirstBlockForSyncTransactionV4() {
 		if block.SyncStatus != table.SyncStatusResync || !shouldRecurseDatabase[block.DatabaseID] {
 			continue
@@ -413,25 +567,36 @@ func (sm *SyncManager) handleLiveSyncResets(ctx context.Context, tbl *table.LSTa
 			sm.client.Logger.Info().Int64("db", block.DatabaseID).Int64("txn_seq", block.CurrentSeqID).Msg("[SYNC_TRACE] LS reset")
 		}
 		stream, _ := sm.streams.Get(block.DatabaseID)
+		syncCh := socket.SyncChannel(block.SyncChannel)
+		if block.DatabaseID == 1 && block.SendSyncParams {
+			syncCh = socket.MailBox
+		}
 		db := &socket.QueryMetadata{
 			LastAppliedCursor: &block.NextCursor,
 			SendSyncParams:    block.SendSyncParams,
-			SyncChannel:       socket.SyncChannel(block.SyncChannel),
+			SyncChannel:       syncCh,
 		}
-		go func() {
-			err := sm.recursivelySyncSocketData(ctx, block.DatabaseID, db, stream, sm.client.socket)
+		resyncCtx := ctx
+		if block.DatabaseID == 1 {
+			resyncCtx = context.WithValue(ctx, lightspeedLiveResyncKey{}, true)
+		}
+		go func(rctx context.Context, dbID int64, qm *socket.QueryMetadata) {
+			err := sm.recursivelySyncSocketData(rctx, dbID, qm, stream, sm.client.socket)
 			if err != nil {
 				sm.client.Logger.Err(err).
-					Int64("database_id", block.DatabaseID).
+					Int64("database_id", dbID).
 					Msg("Failed to resync database after live sync reset")
 			}
-		}()
+		}(resyncCtx, block.DatabaseID, db)
 	}
 	for _, dis := range tbl.LSDisableSyncForSyncGroup {
 		if dis != nil && dis.SyncGroup == 1 {
 			sm.triggerDatabaseResync(ctx, 1, "disable_sync_for_sync_group", true)
-			break
+			return
 		}
+	}
+	if IsUnsolicitedLightspeed(ctx) && isEmptyMailboxSequenceStub(tbl) {
+		sm.scheduleStubResync(ctx)
 	}
 }
 

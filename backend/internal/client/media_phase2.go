@@ -283,7 +283,8 @@ func (m *Manager) ExtractGifFrames(rawPath string) (*GifFramesResult, error) {
 			frameName := fmt.Sprintf("f%02d.png", len(framePaths))
 			scaled := downscaleNearest(canvas, maxGifEdge)
 			var buf bytes.Buffer
-			if encErr := png.Encode(&buf, scaled); encErr == nil {
+			enc := png.Encoder{CompressionLevel: png.BestSpeed}
+			if encErr := enc.Encode(&buf, scaled); encErr == nil {
 				if outFile, wErr := writeMediaAtomic(outDir, frameName, buf.Bytes()); wErr == nil {
 					framePaths = append(framePaths, outFile)
 				}
@@ -362,15 +363,68 @@ func (m *Manager) RotateImage90(rawPath string) (string, error) {
 		return "", fmt.Errorf("%w: empty image", ErrBadInput)
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, sh, sw))
-	for y := 0; y < sh; y++ {
-		for x := 0; x < sw; x++ {
-			r, g, bl, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			dst.SetRGBA(sh-1-y, x, color.RGBA{
-				R: uint8(r >> 8),
-				G: uint8(g >> 8),
-				B: uint8(bl >> 8),
-				A: uint8(a >> 8),
-			})
+	switch s := src.(type) {
+	case *image.RGBA:
+		for y := 0; y < sh; y++ {
+			rowOff := s.PixOffset(b.Min.X, b.Min.Y+y)
+			dx := (sh - 1 - y) * 4
+			for x := 0; x < sw; x++ {
+				si := rowOff + x*4
+				di := x*dst.Stride + dx
+				dst.Pix[di+0] = s.Pix[si+0]
+				dst.Pix[di+1] = s.Pix[si+1]
+				dst.Pix[di+2] = s.Pix[si+2]
+				dst.Pix[di+3] = s.Pix[si+3]
+			}
+		}
+	case *image.NRGBA:
+		for y := 0; y < sh; y++ {
+			rowOff := s.PixOffset(b.Min.X, b.Min.Y+y)
+			dx := (sh - 1 - y) * 4
+			for x := 0; x < sw; x++ {
+				si := rowOff + x*4
+				di := x*dst.Stride + dx
+				a := uint32(s.Pix[si+3])
+				if a == 255 {
+					dst.Pix[di+0] = s.Pix[si+0]
+					dst.Pix[di+1] = s.Pix[si+1]
+					dst.Pix[di+2] = s.Pix[si+2]
+					dst.Pix[di+3] = 255
+				} else if a > 0 {
+					dst.Pix[di+0] = uint8((uint32(s.Pix[si+0]) * a) / 255)
+					dst.Pix[di+1] = uint8((uint32(s.Pix[si+1]) * a) / 255)
+					dst.Pix[di+2] = uint8((uint32(s.Pix[si+2]) * a) / 255)
+					dst.Pix[di+3] = uint8(a)
+				}
+			}
+		}
+	case *image.YCbCr:
+		for y := 0; y < sh; y++ {
+			sy := b.Min.Y + y
+			dx := (sh - 1 - y) * 4
+			for x := 0; x < sw; x++ {
+				sx := b.Min.X + x
+				yi := s.YOffset(sx, sy)
+				ci := s.COffset(sx, sy)
+				r, g, bl := color.YCbCrToRGB(s.Y[yi], s.Cb[ci], s.Cr[ci])
+				di := x*dst.Stride + dx
+				dst.Pix[di+0] = r
+				dst.Pix[di+1] = g
+				dst.Pix[di+2] = bl
+				dst.Pix[di+3] = 255
+			}
+		}
+	default:
+		for y := 0; y < sh; y++ {
+			for x := 0; x < sw; x++ {
+				r, g, bl, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				dst.SetRGBA(sh-1-y, x, color.RGBA{
+					R: uint8(r >> 8),
+					G: uint8(g >> 8),
+					B: uint8(bl >> 8),
+					A: uint8(a >> 8),
+				})
+			}
 		}
 	}
 
@@ -387,7 +441,8 @@ func (m *Manager) RotateImage90(rawPath string) (string, error) {
 	}
 	var encErr error
 	if ext == ".png" {
-		encErr = png.Encode(outF, dst)
+		enc := png.Encoder{CompressionLevel: png.BestSpeed}
+		encErr = enc.Encode(outF, dst)
 	} else {
 		encErr = jpeg.Encode(outF, dst, &jpeg.Options{Quality: 90})
 	}

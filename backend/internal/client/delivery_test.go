@@ -328,3 +328,50 @@ func TestBumpMessageValidation(t *testing.T) {
 		t.Fatalf("expected ErrBadInput for non-E2EE thread, got %v", err)
 	}
 }
+
+func TestFreshUndecryptableWAMessageNotifiesOnce(t *testing.T) {
+	mgr := newTestManager(t)
+	const waKey int64 = 888
+	nowSec := time.Now().Truncate(time.Second)
+
+	mgr.handleUndecryptableWAMessage(&events.UndecryptableMessage{
+		Info: waTypes.MessageInfo{
+			MessageSource: waTypes.MessageSource{
+				Chat:   waTypes.JID{User: "888", Server: waTypes.MessengerServer},
+				Sender: waTypes.JID{User: "201", Server: waTypes.MessengerServer},
+			},
+			ID:        "mid-fresh-undec",
+			Timestamp: nowSec,
+		},
+	})
+	// Self-sent undecryptable must never notify.
+	mgr.handleUndecryptableWAMessage(&events.UndecryptableMessage{
+		Info: waTypes.MessageInfo{
+			MessageSource: waTypes.MessageSource{
+				Chat:     waTypes.JID{User: "888", Server: waTypes.MessengerServer},
+				Sender:   waTypes.JID{User: "1", Server: waTypes.MessengerServer},
+				IsFromMe: true,
+			},
+			ID:        "mid-self-undec",
+			Timestamp: nowSec.Add(time.Second),
+		},
+	})
+
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	notifs := 0
+	for _, ev := range mgr.events {
+		if ev.Type == "message" && ev.Notify {
+			if ev.Message == nil || ev.Message.ID != "mid-fresh-undec" {
+				t.Fatalf("unexpected undecryptable notification: %+v", ev.Message)
+			}
+			notifs++
+		}
+	}
+	if notifs != 1 {
+		t.Fatalf("got %d notifications, want 1", notifs)
+	}
+	if th := mgr.threads[waKey]; th == nil || th.UnreadCount != 1 {
+		t.Fatalf("expected unread_count=1 for fresh undecryptable message, got %+v", th)
+	}
+}

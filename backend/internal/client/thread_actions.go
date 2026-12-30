@@ -1134,15 +1134,14 @@ func dirStatsRecursive(dir string) (int64, int) {
 	var totalBytes int64
 	var fileCount int
 	for _, entry := range entries {
-		full := filepath.Join(dir, entry.Name())
-		info, statErr := os.Stat(full)
-		if statErr != nil {
-			continue
-		}
-		if info.IsDir() {
-			subBytes, subCount := dirStatsRecursive(full)
+		if entry.IsDir() {
+			subBytes, subCount := dirStatsRecursive(filepath.Join(dir, entry.Name()))
 			totalBytes += subBytes
 			fileCount += subCount
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr != nil {
 			continue
 		}
 		totalBytes += info.Size()
@@ -1151,13 +1150,74 @@ func dirStatsRecursive(dir string) (int64, int) {
 	return totalBytes, fileCount
 }
 
+const cacheStatsTTL = 60 * time.Second
+
+// PrewarmCacheStats populates the cached media directory size in the background
+// so opening Settings on BB10 does not stall on walking thousands of eMMC files.
+func (m *Manager) PrewarmCacheStats() {
+	dir := m.mediaDir()
+	if dir == "" {
+		return
+	}
+	m.cacheStatsMu.Lock()
+	if m.cacheStatsRefreshing || (m.cacheStatsDir == dir && !m.cacheStatsAt.IsZero() && time.Since(m.cacheStatsAt) < cacheStatsTTL) {
+		m.cacheStatsMu.Unlock()
+		return
+	}
+	m.cacheStatsRefreshing = true
+	m.cacheStatsMu.Unlock()
+
+	totalBytes, fileCount := dirStatsRecursive(dir)
+	m.cacheStatsMu.Lock()
+	m.cacheStatsDir = dir
+	m.cacheStatsBytes = totalBytes
+	m.cacheStatsCount = fileCount
+	m.cacheStatsAt = time.Now()
+	m.cacheStatsRefreshing = false
+	m.cacheStatsMu.Unlock()
+}
+
 // CacheStats returns the total bytes and file count inside the downloaded media cache directory.
 func (m *Manager) CacheStats() (int64, int) {
 	dir := m.mediaDir()
 	if dir == "" {
 		return 0, 0
 	}
-	return dirStatsRecursive(dir)
+	m.cacheStatsMu.Lock()
+	if m.cacheStatsDir == dir && !m.cacheStatsAt.IsZero() {
+		b, c := m.cacheStatsBytes, m.cacheStatsCount
+		stale := time.Since(m.cacheStatsAt) >= cacheStatsTTL
+		needRefresh := stale && !m.cacheStatsRefreshing
+		if needRefresh {
+			m.cacheStatsRefreshing = true
+		}
+		m.cacheStatsMu.Unlock()
+		if needRefresh {
+			go func(d string) {
+				tb, fc := dirStatsRecursive(d)
+				m.cacheStatsMu.Lock()
+				if m.cacheStatsDir == d || m.cacheStatsDir == "" {
+					m.cacheStatsDir = d
+					m.cacheStatsBytes = tb
+					m.cacheStatsCount = fc
+					m.cacheStatsAt = time.Now()
+				}
+				m.cacheStatsRefreshing = false
+				m.cacheStatsMu.Unlock()
+			}(dir)
+		}
+		return b, c
+	}
+	m.cacheStatsMu.Unlock()
+
+	totalBytes, fileCount := dirStatsRecursive(dir)
+	m.cacheStatsMu.Lock()
+	m.cacheStatsDir = dir
+	m.cacheStatsBytes = totalBytes
+	m.cacheStatsCount = fileCount
+	m.cacheStatsAt = time.Now()
+	m.cacheStatsMu.Unlock()
+	return totalBytes, fileCount
 }
 
 // ClearMediaCache deletes downloaded media/avatar cache files and returns freed bytes and file count.
@@ -1170,6 +1230,12 @@ func (m *Manager) ClearMediaCache() (int64, int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			m.cacheStatsMu.Lock()
+			m.cacheStatsDir = dir
+			m.cacheStatsBytes = 0
+			m.cacheStatsCount = 0
+			m.cacheStatsAt = time.Now()
+			m.cacheStatsMu.Unlock()
 			return 0, 0, nil
 		}
 		return 0, 0, err
@@ -1177,6 +1243,13 @@ func (m *Manager) ClearMediaCache() (int64, int, error) {
 	for _, entry := range entries {
 		_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
 	}
+	m.cacheStatsMu.Lock()
+	m.cacheStatsDir = dir
+	m.cacheStatsBytes = 0
+	m.cacheStatsCount = 0
+	m.cacheStatsAt = time.Now()
+	m.cacheStatsMu.Unlock()
+	m.resetStoriesCache()
 	m.mu.Lock()
 	savedThreadURLs := make(map[int64]string, len(m.threadAvatarURL))
 	for tid, u := range m.threadAvatarURL {
@@ -1225,6 +1298,7 @@ func (m *Manager) ClearMediaCache() (int64, int, error) {
 		}
 	}
 	m.pushEventLocked(Event{Type: "state"})
+	m.permanentMediaFailed = nil
 	m.mu.Unlock()
 	m.resetLinkPreviews()
 	m.schedulePersistCacheSnapshot()

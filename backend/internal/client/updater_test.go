@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +38,8 @@ func TestCompareSemver(t *testing.T) {
 
 func TestCheckAndDownloadUpdate(t *testing.T) {
 	mockBAR := []byte("MOCK-BB10-BAR-ARCHIVE-PAYLOAD-1234567890")
+	const changelog = "### What's new\n\n- **Bug fixes** for `chat`\n- [Details](https://example.com/notes)\n\n" +
+		"![Screenshot](https://example.com/screenshot.png) and <b>literal input</b>."
 	var apiHits int
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +54,7 @@ func TestCheckAndDownloadUpdate(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(githubReleaseResp{
 				TagName: "v0.1.3",
-				Body:    "- Bug fixes\n- Update check",
+				Body:    changelog,
 				HTMLURL: srv.URL + "/releases/tag/v0.1.3",
 				Assets: []githubReleaseAsset{
 					{
@@ -90,13 +93,28 @@ func TestCheckAndDownloadUpdate(t *testing.T) {
 	if !info.HasUpdate || info.LatestVersion != "0.1.3" || info.AssetName != "MessengerX-release.bar" {
 		t.Fatalf("unexpected UpdateInfo: %+v", info)
 	}
+	if info.Changelog != changelog {
+		t.Fatalf("raw changelog changed: %q", info.Changelog)
+	}
+	for _, expected := range []string{
+		"<h3>What's new</h3>", "<ul>", "<li><strong>Bug fixes</strong> for <code>chat</code></li>",
+		`<a href="https://example.com/notes">Details</a>`, "Screenshot and",
+	} {
+		if !strings.Contains(info.ChangelogHTML, expected) {
+			t.Errorf("changelog HTML missing %q: %q", expected, info.ChangelogHTML)
+		}
+	}
+	if strings.Contains(info.ChangelogHTML, "<img") || strings.Contains(info.ChangelogHTML, "<b>") {
+		t.Errorf("changelog HTML contains inline images or raw markup: %q", info.ChangelogHTML)
+	}
 
 	// Second non-forced check should hit 304 Not Modified and reuse cache.
 	info304, err := m.CheckUpdate(ctx, "0.1.2.218", false)
 	if err != nil {
 		t.Fatalf("CheckUpdate 304: %v", err)
 	}
-	if apiHits != 2 || !info304.HasUpdate || info304.LatestVersion != "0.1.3" {
+	if apiHits != 2 || !info304.HasUpdate || info304.LatestVersion != "0.1.3" ||
+		info304.ChangelogHTML != info.ChangelogHTML {
 		t.Fatalf("unexpected 304 result (hits=%d): %+v", apiHits, info304)
 	}
 

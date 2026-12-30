@@ -95,6 +95,10 @@ type Service interface {
 	RefreshThreadInfo(ctx context.Context, threadID int64) (*client.Thread, error)
 	CacheStats() (int64, int)
 	ClearMediaCache() (int64, int, error)
+	Stories(ctx context.Context, force bool) ([]client.StoryBucket, error)
+	StoryBucketCards(ctx context.Context, bucketID string, force bool) (*client.StoryBucket, []client.StoryCard, error)
+	DownloadStoryMedia(ctx context.Context, bucketID, cardID string) (*client.StoryCard, error)
+	HydrateStoryPreviews(ctx context.Context, bucketIDs []string) ([]client.StoryPreviewInfo, error)
 }
 
 // NewHandler returns an http.Handler serving all daemon REST and long-poll endpoints without auth.
@@ -161,6 +165,10 @@ func NewHandlerWithToken(svc Service, authToken string) http.Handler {
 	mux.HandleFunc("POST /threads/{id}/refresh-info", h.refreshThreadInfo)
 	mux.HandleFunc("GET /cache/stats", h.cacheStats)
 	mux.HandleFunc("POST /cache/clear", h.clearCache)
+	mux.HandleFunc("GET /stories", h.stories)
+	mux.HandleFunc("POST /stories/previews", h.storyPreviews)
+	mux.HandleFunc("GET /stories/{id}", h.storyBucket)
+	mux.HandleFunc("POST /stories/{id}/media", h.storyMedia)
 	mux.HandleFunc("POST /e2ee/reconnect", h.reconnectE2EE)
 	mux.HandleFunc("POST /reconnect", h.reconnect)
 	mux.HandleFunc("POST /e2ee/pin", h.restorePIN)
@@ -1444,6 +1452,16 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 		}
 		timeoutSec = v
 	}
+	switch q.Get("consumer") {
+	case "headless":
+		if tracker, ok := h.svc.(interface{ MarkHeadlessConsumer() }); ok {
+			tracker.MarkHeadlessConsumer()
+		}
+	case "":
+		if tracker, ok := h.svc.(interface{ TouchUIActivity() }); ok {
+			tracker.TouchUIActivity()
+		}
+	}
 	var streamID string
 	if source, ok := h.svc.(interface{ EventStreamID() string }); ok {
 		streamID = source.EventStreamID()
@@ -1474,6 +1492,73 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func (h *handler) stories(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+	buckets, err := h.svc.Stories(r.Context(), force)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	if buckets == nil {
+		buckets = []client.StoryBucket{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stories": buckets})
+}
+
+func (h *handler) storyPreviews(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BucketIDs []string `json:"bucket_ids"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req) != nil {
+		writeErr(w, http.StatusBadRequest, "invalid story previews request")
+		return
+	}
+	items, err := h.svc.HydrateStoryPreviews(r.Context(), req.BucketIDs)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	if items == nil {
+		items = []client.StoryPreviewInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"previews": items})
+}
+
+func (h *handler) storyBucket(w http.ResponseWriter, r *http.Request) {
+	bucketID := strings.TrimSpace(r.PathValue("id"))
+	if bucketID == "" {
+		writeErr(w, http.StatusBadRequest, "missing story bucket id")
+		return
+	}
+	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+	bucket, cards, err := h.svc.StoryBucketCards(r.Context(), bucketID, force)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	if cards == nil {
+		cards = []client.StoryCard{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bucket": bucket, "cards": cards})
+}
+
+func (h *handler) storyMedia(w http.ResponseWriter, r *http.Request) {
+	bucketID := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		CardID string `json:"card_id"`
+	}
+	if bucketID == "" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil || strings.TrimSpace(req.CardID) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid story media request")
+		return
+	}
+	card, err := h.svc.DownloadStoryMedia(r.Context(), bucketID, req.CardID)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"card": card})
 }
 
 func (h *handler) claimMessageNotification(w http.ResponseWriter, r *http.Request) {

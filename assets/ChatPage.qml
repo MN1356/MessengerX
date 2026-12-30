@@ -55,7 +55,7 @@ Page {
                 chatPage.closeReactBar();
                 chatPage.emojiPickerOpen = false;
                 chatPage.attachMenuOpen = false;
-                locationSheet.open();
+                chatPage.openLocationSheet();
             }
         },
         ActionItem {
@@ -65,12 +65,7 @@ Page {
                 chatPage.closeReactBar();
                 chatPage.emojiPickerOpen = false;
                 chatPage.attachMenuOpen = false;
-                pollQuestionField.text = "";
-                pollOpt1Field.text = "";
-                pollOpt2Field.text = "";
-                pollOpt3Field.text = "";
-                pollOpt4Field.text = "";
-                createPollSheet.open();
+                chatPage.openCreatePollSheet();
             }
         },
         ActionItem {
@@ -124,9 +119,56 @@ Page {
     property string pendingVideoMsgId: ""
     property bool quickLikeHolding: false
     property int quickLikeLevel: 0
+    property int openSheetCount: 0
+    property bool reusable: false
     property bool cleanedUp: false
 
     signal backRequested()
+
+    function openLocationSheet() {
+        var sheet = locationSheetDef.createObject();
+        chatPage.openSheetCount = chatPage.openSheetCount + 1;
+        sheet.open();
+    }
+
+    function openCreatePollSheet() {
+        var sheet = createPollSheetDef.createObject();
+        chatPage.openSheetCount = chatPage.openSheetCount + 1;
+        sheet.open();
+    }
+
+    function onBackRequestedStop() {
+        if (chatPage.reusable) {
+            chatPage.stopVoiceInline();
+        } else {
+            chatPage.cleanup();
+        }
+    }
+
+    function resetForReuse() {
+        chatPage.stopVoiceInline();
+        quickLikeTimer.stop();
+        chatPage.quickLikeHolding = false;
+        chatPage.quickLikeLevel = 0;
+        chatPage.closeReactBar();
+        chatPage.emojiPickerOpen = false;
+        chatPage.attachMenuOpen = false;
+        chatPage.mentionOpen = false;
+        chatPage.pendingMentions = [];
+        chatPage.editTargetId = "";
+        chatPage.editTargetText = "";
+        chatPage.showScrollBottomBtn = false;
+        chatPage.pendingVideoMsgId = "";
+        chatPage.openSheetCount = 0;
+        if (chatPage.bulkSelectMode) {
+            chatPage.exitBulkSelect();
+        }
+        composer.text = "";
+        chatPage.draftText = "";
+        chatPage.hasDraftText = false;
+        chatPage.boundThreadId = "";
+        msgList.scrollToPosition(ScrollPosition.Beginning, ScrollAnimation.None);
+    }
 
     function cleanup() {
         if (chatPage.cleanedUp) {
@@ -134,17 +176,45 @@ Page {
         }
         chatPage.cleanedUp = true;
         chatPage.stopVoiceInline();
-        chatPage.backRequested.disconnect(chatPage.cleanup);
+        chatPage.backRequested.disconnect(chatPage.onBackRequestedStop);
         backend.messageSent.disconnect(chatPage.scrollToNewestOnSend);
         backend.audioPrepared.disconnect(chatPage.startPreparedVoice);
         backend.messagesModel.itemUpdated.disconnect(chatPage.checkPendingVideo);
         backend.messagesModel.itemsChanged.disconnect(chatPage.checkPendingVideo);
-        if (typeof emojiPicker !== "undefined" && emojiPicker && emojiPicker.cleanup) {
-            emojiPicker.cleanup();
+        if (emojiPickerHost.pickerObj && emojiPickerHost.pickerObj.cleanup) {
+            emojiPickerHost.pickerObj.cleanup();
         }
         quickLikeTimer.stop();
         chatPage.quickLikeHolding = false;
         chatPage.quickLikeLevel = 0;
+    }
+
+    function onEmojiPicked(emoji) {
+        composer.text = composer.text + emoji;
+        chatPage.draftText = composer.text;
+        chatPage.hasDraftText = composer.text.trim().length > 0;
+    }
+
+    function onGifPicked(gifUrl) {
+        chatPage.emojiPickerOpen = false;
+        backend.sendGif(gifUrl);
+    }
+
+    function onEmojiBackspace() {
+        var t = composer.text;
+        if (t && t.length > 0) {
+            var cut = 1;
+            var last = t.charCodeAt(t.length - 1);
+            if (last >= 0xDC00 && last <= 0xDFFF && t.length >= 2) {
+                var prev = t.charCodeAt(t.length - 2);
+                if (prev >= 0xD800 && prev <= 0xDBFF) {
+                    cut = 2;
+                }
+            }
+            composer.text = t.substring(0, t.length - cut);
+            chatPage.draftText = composer.text;
+            chatPage.hasDraftText = composer.text.trim().length > 0;
+        }
     }
 
     function scrollToNewestOnSend() {
@@ -152,7 +222,7 @@ Page {
     }
 
     onCreationCompleted: {
-        chatPage.backRequested.connect(chatPage.cleanup);
+        chatPage.backRequested.connect(chatPage.onBackRequestedStop);
         backend.messageSent.connect(chatPage.scrollToNewestOnSend);
         backend.audioPrepared.connect(chatPage.startPreparedVoice);
         backend.messagesModel.itemUpdated.connect(chatPage.checkPendingVideo);
@@ -173,21 +243,21 @@ Page {
     shortcuts: [
         Shortcut {
             key: "t"
-            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen && !mediaPreviewSheet.opened && !locationSheet.opened
+            enabled: !composer.focused && chatPage.openSheetCount === 0 && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen
             onTriggered: {
                 msgList.scrollToPosition(ScrollPosition.Beginning, ScrollAnimation.Smooth);
             }
         },
         Shortcut {
             key: "b"
-            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen && !mediaPreviewSheet.opened && !locationSheet.opened
+            enabled: !composer.focused && chatPage.openSheetCount === 0 && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen
             onTriggered: {
                 msgList.scrollToPosition(ScrollPosition.End, ScrollAnimation.Smooth);
             }
         },
         Shortcut {
             key: "r"
-            enabled: !composer.focused && !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen && !mediaPreviewSheet.opened && !locationSheet.opened
+            enabled: !composer.focused && chatPage.openSheetCount === 0 && !chatPage.bulkSelectMode && !chatPage.emojiPickerOpen
             onTriggered: {
                 composer.requestFocus();
             }
@@ -410,12 +480,13 @@ Page {
                 "selected": !!opt.selected
             });
         }
-        addPollOptionField.text = "";
-        pollVoteSheet.open();
+        var sheet = pollVoteSheetDef.createObject();
+        chatPage.openSheetCount = chatPage.openSheetCount + 1;
+        sheet.open();
     }
 
-    function addPendingPollOption() {
-        var txt = addPollOptionField.text.trim();
+    function addPendingPollOption(rawText) {
+        var txt = rawText ? ("" + rawText).trim() : "";
         if (txt.length === 0) {
             return;
         }
@@ -424,7 +495,6 @@ Page {
         for (var i = 0; i < cnt; i++) {
             var ex = pollOptionsModel.value(i);
             if (ex && ex.text && ("" + ex.text).trim().toLowerCase() === low) {
-                addPollOptionField.text = "";
                 return;
             }
         }
@@ -459,7 +529,6 @@ Page {
                 "selected": it.selected
             });
         }
-        addPollOptionField.text = "";
     }
 
     function cancelEdit() {
@@ -511,9 +580,10 @@ Page {
         }
         chatPage.bulkForwardIds = [];
         chatPage.forwardTargetId = "" + messageId;
-        forwardSearchField.text = "";
         chatPage.rebuildForwardModel("");
-        forwardSheet.open();
+        var sheet = forwardSheetDef.createObject();
+        chatPage.openSheetCount = chatPage.openSheetCount + 1;
+        sheet.open();
     }
 
     function getSelectedMessages() {
@@ -609,9 +679,10 @@ Page {
         }
         chatPage.bulkForwardIds = ids;
         chatPage.forwardTargetId = "";
-        forwardSearchField.text = "";
         chatPage.rebuildForwardModel("");
-        forwardSheet.open();
+        var sheet = forwardSheetDef.createObject();
+        chatPage.openSheetCount = chatPage.openSheetCount + 1;
+        sheet.open();
     }
 
     function bulkUnsendSelected() {
@@ -730,7 +801,9 @@ Page {
         var list = backend.messageReactionDetails(msgId);
         if (list && list.length > 0) {
             reactionDetailsModel.append(list);
-            reactionDetailsSheet.open();
+            var sheet = reactionDetailsSheetDef.createObject();
+            chatPage.openSheetCount = chatPage.openSheetCount + 1;
+            sheet.open();
         }
     }
 
@@ -747,8 +820,10 @@ Page {
     }
 
     function stopVoiceInline() {
-        voicePlayer.stop();
-        voicePlayer.reset();
+        if (chatPage.playingAudioPath.length > 0 || chatPage.voiceIsPlaying) {
+            voicePlayer.stop();
+            voicePlayer.reset();
+        }
         chatPage.playingAudioPath = "";
         chatPage.playingAudioTitle = "";
         chatPage.voiceIsPlaying = false;
@@ -1370,7 +1445,7 @@ Page {
             property real audioProgress: chatPage.voiceProgress
             property string audioLiveTime: chatPage.voiceLiveTime
             property double audioSpeedVal: chatPage.audioSpeed
-            property bool gifPlaybackActive: !forwardSheet.opened && !createPollSheet.opened && !pollVoteSheet.opened && !mediaPreviewSheet.opened && !locationSheet.opened && !chatPage.emojiPickerOpen
+            property bool gifPlaybackActive: chatPage.openSheetCount === 0 && !chatPage.emojiPickerOpen
             property variant pausedGifIds: ({})
             function toggleGifPaused(msgId) {
                 if (!msgId || msgId.length === 0) {
@@ -2383,7 +2458,7 @@ Page {
                                         }
                                     },
                                     ActionItem {
-                                        title: backend.i18n.copyText
+                                        title: backend.i18n.copy
                                         imageSource: "asset:///icons/ic_copy.png"
                                         enabled: ListItemData.kind != "unsent" && ((ListItemData.text && ListItemData.text.length > 0) || (ListItemData.link_url && ListItemData.link_url.length > 0))
                                         onTriggered: {
@@ -2470,14 +2545,11 @@ Page {
                             }
                         }
 
-                        // Native BB10 9-slice speech bubble + floating bottom-right Messenger reaction pill
+                        // Give the reaction badge its own space below the bubble and timestamp.
                         Container {
-                            layout: DockLayout {
+                            layout: StackLayout {
+                                orientation: LayoutOrientation.TopToBottom
                             }
-
-                            Container {
-                                bottomPadding: (!bubbleWrap.bbmCard && ListItemData.reactionsText && ListItemData.reactionsText.length > 0) ? ui.du(2.5) : 0
-                                rightPadding: (!bubbleWrap.bbmCard && ListItemData.reactionsText && ListItemData.reactionsText.length > 0) ? ui.du(0.6) : 0
 
                         Container {
                             id: bubbleWrap
@@ -2492,7 +2564,9 @@ Page {
                                 && ListItemData.kind != "call" && ListItemData.kind != "poll"
                                 && ListItemData.kind != "unsent"
                             property bool noBubbleBg: (ListItemData.kind == "sticker") || (!backend.bbmStyle && !!ListItemData.photo_only && !(ListItemData.reply_to_id && ListItemData.reply_to_id.length > 0) && !(ListItemData.reply_to_text && ListItemData.reply_to_text.length > 0))
+                            property bool hasReactions: !!ListItemData.reactionsText
                             property bool hasTail: !ListItemData.grouped_below && !ListItemData.photo_only
+                                && (backend.bbmStyle || !ListItemData.is_self || !bubbleWrap.hasReactions)
                             property bool bbmCard: backend.bbmStyle && ListItemData.kind != "sticker"
                             minWidth: bubbleWrap.bbmCard ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmBubbleW : ui.du(70)) : 0
                             maxWidth: bubbleWrap.bbmCard ? (msgRow.ListItem.view ? msgRow.ListItem.view.bbmBubbleW : ui.du(70)) : (msgRow.ListItem.view ? msgRow.ListItem.view.bubbleMaxW : ui.du(60))
@@ -2511,7 +2585,7 @@ Page {
 
                             ImageView {
                                 visible: bubbleWrap.separatePhoto
-                                imageSource: bubbleWrap.separatePhoto ? ListItemData.image_url : ""
+                                imageSource: bubbleWrap.separatePhoto ? (ListItemData.thumb_url || ListItemData.image_url) : ""
                                 loadEffect: ImageViewLoadEffect.None
                                 scalingMethod: ScalingMethod.AspectFit
                                 horizontalAlignment: HorizontalAlignment.Right
@@ -2867,7 +2941,7 @@ Page {
                                         }
                                         ImageView {
                                             visible: !bbmGifAnim.hasAnimation && ListItemData.image_url && ListItemData.image_url.length > 0
-                                            imageSource: ListItemData.image_url || ""
+                                            imageSource: (ListItemData.thumb_url || ListItemData.image_url) || ""
                                             loadEffect: ImageViewLoadEffect.None
                                             scalingMethod: ScalingMethod.AspectFill
                                             horizontalAlignment: HorizontalAlignment.Fill
@@ -2990,7 +3064,7 @@ Page {
                                     }
                                     ImageView {
                                         visible: !gifAnim.hasAnimation && ListItemData.image_url && ListItemData.image_url.length > 0
-                                        imageSource: bubbleWrap.separatePhoto ? "" : ListItemData.image_url
+                                        imageSource: bubbleWrap.separatePhoto ? "" : (ListItemData.thumb_url || ListItemData.image_url)
                                         loadEffect: ImageViewLoadEffect.None
                                         scalingMethod: ScalingMethod.AspectFit
                                         preferredWidth: msgRow.ListItem.view.photoDispW(ListItemData.image_w, ListItemData.image_h)
@@ -3647,7 +3721,7 @@ Page {
 
                                 // In-bubble reaction chip for BBM mode (self-measuring, expands card height cleanly)
                                 Container {
-                                    visible: bubbleWrap.bbmCard && ListItemData.reactionsText && ListItemData.reactionsText.length > 0
+                                    visible: bubbleWrap.bbmCard && bubbleWrap.hasReactions
                                     topMargin: ui.du(0.65)
                                     minHeight: ui.du(5.4)
                                     leftPadding: ui.du(0.8)
@@ -3866,13 +3940,12 @@ Page {
                                 }
                             }
                         }
-                            }
 
-                            // Floating bottom-right crisp PNG reaction badge
+                            // Keep the badge just below the bubble's right edge.
                             Container {
-                                visible: !bubbleWrap.bbmCard && ListItemData.reactionsText && ListItemData.reactionsText.length > 0
+                                visible: !bubbleWrap.bbmCard && bubbleWrap.hasReactions
                                 horizontalAlignment: HorizontalAlignment.Right
-                                verticalAlignment: VerticalAlignment.Bottom
+                                topMargin: ui.px(1)
                                 layout: DockLayout {
                                 }
                                 gestureHandlers: [
@@ -5249,7 +5322,7 @@ Page {
                     TapHandler {
                         onTapped: {
                             chatPage.attachMenuOpen = false;
-                            locationSheet.open();
+                            chatPage.openLocationSheet();
                         }
                     }
                 ]
@@ -5297,12 +5370,7 @@ Page {
                     TapHandler {
                         onTapped: {
                             chatPage.attachMenuOpen = false;
-                            pollQuestionField.text = "";
-                            pollOpt1Field.text = "";
-                            pollOpt2Field.text = "";
-                            pollOpt3Field.text = "";
-                            pollOpt4Field.text = "";
-                            createPollSheet.open();
+                            chatPage.openCreatePollSheet();
                         }
                     }
                 ]
@@ -5350,32 +5418,20 @@ Page {
             background: Color.create(backend.dividerColor)
         }
 
-        EmojiPicker {
-            id: emojiPicker
+        Container {
+            id: emojiPickerHost
+            property variant pickerObj: null
             visible: chatPage.emojiPickerOpen && !backend.voiceRecording && !backend.voicePreviewReady
-            onPicked: {
-                composer.text = composer.text + emoji;
-                chatPage.draftText = composer.text;
-                chatPage.hasDraftText = composer.text.trim().length > 0;
-            }
-            onGifPicked: {
-                chatPage.emojiPickerOpen = false;
-                backend.sendGif(gifUrl);
-            }
-            onBackspaceRequested: {
-                var t = composer.text;
-                if (t && t.length > 0) {
-                    var cut = 1;
-                    var last = t.charCodeAt(t.length - 1);
-                    if (last >= 0xDC00 && last <= 0xDFFF && t.length >= 2) {
-                        var prev = t.charCodeAt(t.length - 2);
-                        if (prev >= 0xD800 && prev <= 0xDBFF) {
-                            cut = 2;
-                        }
-                    }
-                    composer.text = t.substring(0, t.length - cut);
-                    chatPage.draftText = composer.text;
-                    chatPage.hasDraftText = composer.text.trim().length > 0;
+            horizontalAlignment: HorizontalAlignment.Fill
+            layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+            onVisibleChanged: {
+                if (visible && !pickerObj) {
+                    var p = emojiPickerDef.createObject();
+                    p.picked.connect(chatPage.onEmojiPicked);
+                    p.gifPicked.connect(chatPage.onGifPicked);
+                    p.backspaceRequested.connect(chatPage.onEmojiBackspace);
+                    emojiPickerHost.add(p);
+                    pickerObj = p;
                 }
             }
         }
@@ -5591,6 +5647,10 @@ Page {
 
     attachedObjects: [
         ComponentDefinition {
+            id: emojiPickerDef
+            source: "EmojiPicker.qml"
+        },
+        ComponentDefinition {
             id: pinSheetDef
             source: "PinSheet.qml"
         },
@@ -5655,7 +5715,9 @@ Page {
                 }
                 var cap = (chatPage.draftText.length > 0 ? chatPage.draftText : composer.text).trim();
                 if (previewPath) {
-                    mediaPreviewSheet.openSelection(paths, previewPath, cap);
+                    var previewSheet = mediaPreviewSheetDef.createObject();
+                    chatPage.openSheetCount = chatPage.openSheetCount + 1;
+                    previewSheet.openSelection(paths, previewPath, cap);
                     return;
                 }
                 if (paths.length === 1) {
@@ -5702,8 +5764,16 @@ Page {
                 chatPage.moreTargetId = "";
             }
         },
-        Sheet {
-            id: reactionDetailsSheet
+        ComponentDefinition {
+            id: reactionDetailsSheetDef
+            Sheet {
+                id: reactionDetailsSheet
+                onClosed: {
+                    if (chatPage.openSheetCount > 0) {
+                        chatPage.openSheetCount = chatPage.openSheetCount - 1;
+                    }
+                    reactionDetailsSheet.destroy();
+                }
             Page {
                 titleBar: TitleBar {
                     title: backend.i18n.reactionsTitle
@@ -5734,6 +5804,7 @@ Page {
                         scrollRole: ScrollRole.Main
                         horizontalAlignment: HorizontalAlignment.Fill
                         layoutProperties: StackLayoutProperties { spaceQuota: 1 }
+                        property variant emojiStyle: chatPage.emojiStyle
                         dataModel: reactionDetailsModel
                         onTriggered: {
                             var item = reactionDetailsModel.data(indexPath);
@@ -5746,6 +5817,9 @@ Page {
                             ListItemComponent {
                                 type: ""
                                 Container {
+                                    id: reactionDetailsRow
+                                    property string emoji: ListItemData.emoji || ""
+                                    property string emojiImage: emoji.length > 0 ? backend.emojiAssetUrl(emoji) : ""
                                     horizontalAlignment: HorizontalAlignment.Fill
                                     leftPadding: ui.du(2.0)
                                     rightPadding: ui.du(2.0)
@@ -5763,11 +5837,26 @@ Page {
                                             color: Color.create(backend.primaryText)
                                         }
                                     }
-                                    Label {
+                                    ImageView {
+                                        visible: reactionDetailsRow.emojiImage.length > 0
+                                        imageSource: reactionDetailsRow.emojiImage
+                                        loadEffect: ImageViewLoadEffect.None
+                                        scalingMethod: ScalingMethod.AspectFit
+                                        preferredWidth: ui.du(4.6)
+                                        preferredHeight: ui.du(4.6)
                                         verticalAlignment: VerticalAlignment.Center
-                                        text: ListItemData.emoji || ""
+                                    }
+                                    Label {
+                                        visible: reactionDetailsRow.emoji.length > 0 && reactionDetailsRow.emojiImage.length === 0
+                                        verticalAlignment: VerticalAlignment.Center
+                                        topMargin: 0
+                                        bottomMargin: 0
+                                        text: reactionDetailsRow.emoji
+                                        textFormat: TextFormat.Plain
                                         textStyle {
-                                            fontSize: FontSize.Large
+                                            base: reactionDetailsRow.ListItem.view ? reactionDetailsRow.ListItem.view.emojiStyle : SystemDefaults.TextStyles.BodyText
+                                            fontSize: FontSize.Medium
+                                            color: Color.create(backend.primaryText)
                                         }
                                     }
                                 }
@@ -5775,6 +5864,7 @@ Page {
                         ]
                     }
                 }
+            }
             }
         },
         ArrayDataModel {
@@ -5794,11 +5884,19 @@ Page {
         ArrayDataModel {
             id: pollOptionsModel
         },
-        Sheet {
-            id: createPollSheet
-            onOpened: {
-                pollQuestionField.requestFocus();
-            }
+        ComponentDefinition {
+            id: createPollSheetDef
+            Sheet {
+                id: createPollSheet
+                onOpened: {
+                    pollQuestionField.requestFocus();
+                }
+                onClosed: {
+                    if (chatPage.openSheetCount > 0) {
+                        chatPage.openSheetCount = chatPage.openSheetCount - 1;
+                    }
+                    createPollSheet.destroy();
+                }
             Page {
                 titleBar: TitleBar {
                     title: backend.i18n.createPoll
@@ -5870,9 +5968,18 @@ Page {
                     }
                 }
             }
+            }
         },
-        Sheet {
-            id: pollVoteSheet
+        ComponentDefinition {
+            id: pollVoteSheetDef
+            Sheet {
+                id: pollVoteSheet
+                onClosed: {
+                    if (chatPage.openSheetCount > 0) {
+                        chatPage.openSheetCount = chatPage.openSheetCount - 1;
+                    }
+                    pollVoteSheet.destroy();
+                }
             Page {
                 id: pollVotePage
                 titleBar: TitleBar {
@@ -6135,7 +6242,8 @@ Page {
                             hintText: backend.i18n.addPollOption
                             input.submitKey: SubmitKey.Done
                             input.onSubmitted: {
-                                chatPage.addPendingPollOption();
+                                chatPage.addPendingPollOption(addPollOptionField.text);
+                                addPollOptionField.text = "";
                             }
                         }
                         Container {
@@ -6148,7 +6256,8 @@ Page {
                             gestureHandlers: [
                                 TapHandler {
                                     onTapped: {
-                                        chatPage.addPendingPollOption();
+                                        chatPage.addPendingPollOption(addPollOptionField.text);
+                                        addPollOptionField.text = "";
                                     }
                                 }
                             ]
@@ -6175,12 +6284,21 @@ Page {
                     }
                 }
             }
+            }
         },
         ArrayDataModel {
             id: forwardModel
         },
-        Sheet {
-            id: forwardSheet
+        ComponentDefinition {
+            id: forwardSheetDef
+            Sheet {
+                id: forwardSheet
+                onClosed: {
+                    if (chatPage.openSheetCount > 0) {
+                        chatPage.openSheetCount = chatPage.openSheetCount - 1;
+                    }
+                    forwardSheet.destroy();
+                }
             Page {
                 titleBar: TitleBar {
                     title: backend.i18n.forwardTo
@@ -6329,9 +6447,12 @@ Page {
                     }
                 }
             }
+            }
         },
-        Sheet {
-            id: mediaPreviewSheet
+        ComponentDefinition {
+            id: mediaPreviewSheetDef
+            Sheet {
+                id: mediaPreviewSheet
             property variant selectedPaths: []
             property string targetThreadId: ""
             property string captionDraft: ""
@@ -6368,6 +6489,10 @@ Page {
                 mediaPreviewCaption.text = "";
                 mediaPreviewSheet.captionDraft = "";
                 backend.openMediaPreview("");
+                if (chatPage.openSheetCount > 0) {
+                    chatPage.openSheetCount = chatPage.openSheetCount - 1;
+                }
+                mediaPreviewSheet.destroy();
             }
 
             Page {
@@ -6449,9 +6574,18 @@ Page {
                     }
                 }
             }
+            }
         },
-        Sheet {
-            id: locationSheet
+        ComponentDefinition {
+            id: locationSheetDef
+            Sheet {
+                id: locationSheet
+                onClosed: {
+                    if (chatPage.openSheetCount > 0) {
+                        chatPage.openSheetCount = chatPage.openSheetCount - 1;
+                    }
+                    locationSheet.destroy();
+                }
             Page {
                 titleBar: TitleBar {
                     title: backend.i18n.attachLocation
@@ -6477,6 +6611,7 @@ Page {
                         gestureHandlers: [ TapHandler { onTapped: { backend.startLiveLocation(30); locationSheet.close(); } } ]
                     }
                 }
+            }
             }
         }
     ]

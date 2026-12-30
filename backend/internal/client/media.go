@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -40,6 +41,8 @@ const (
 	maxFileDownloadSize  = 25 << 20  // 25 MiB
 	maxMediaUploadSize   = 25 << 20 // 25 MiB
 )
+
+var errPermanentMedia = errors.New("permanent media error")
 
 var allowPrivateMediaForTest atomic.Bool
 
@@ -239,6 +242,9 @@ func writeMediaStreamAtomic(mediaDir, finalName string, src io.Reader, limit int
 		return "", fmt.Errorf("write media temp: %w", writeErr)
 	}
 	if n == 0 || n > limit {
+		if n > limit {
+			return "", fmt.Errorf("%w: payload length %d exceeds limit %d", errPermanentMedia, n, limit)
+		}
 		return "", fmt.Errorf("invalid payload length %d", n)
 	}
 	if closeErr != nil {
@@ -257,6 +263,114 @@ func imageHasAlpha(img image.Image) bool {
 	return true
 }
 
+// extractFirstWebPFrame extracts the first static VP8/VP8L frame (with optional ALPH chunk)
+// from an animated/extended VP8X+ANMF WebP container so golang.org/x/image/webp can decode it.
+func extractFirstWebPFrame(data []byte) []byte {
+	if len(data) < 20 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return nil
+	}
+	pos := 12
+	for pos+8 <= len(data) {
+		fourCC := string(data[pos : pos+4])
+		chunkSize := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		payloadStart := pos + 8
+		payloadEnd := payloadStart + chunkSize
+		if chunkSize < 0 || payloadEnd > len(data) {
+			break
+		}
+		if fourCC == "ANMF" && chunkSize > 16 {
+			anmf := data[payloadStart:payloadEnd]
+			var alphChunk []byte
+			subPos := 16
+			for subPos+8 <= len(anmf) {
+				subCC := string(anmf[subPos : subPos+4])
+				subLen := int(binary.LittleEndian.Uint32(anmf[subPos+4 : subPos+8]))
+				subEnd := subPos + 8 + subLen
+				if subLen < 0 || subEnd > len(anmf) {
+					break
+				}
+				paddedEnd := subEnd
+				if subLen%2 == 1 && paddedEnd < len(anmf) {
+					paddedEnd++
+				}
+				rawChunk := anmf[subPos:paddedEnd]
+				switch subCC {
+				case "ALPH":
+					alphChunk = rawChunk
+				case "VP8L":
+					out := make([]byte, 12+len(rawChunk))
+					copy(out[0:4], "RIFF")
+					binary.LittleEndian.PutUint32(out[4:8], uint32(4+len(rawChunk)))
+					copy(out[8:12], "WEBP")
+					copy(out[12:], rawChunk)
+					return out
+				case "VP8 ":
+					if len(alphChunk) > 0 {
+						// Build minimal VP8X (alpha flag 0x10) + ALPH + VP8 using ANMF's 24-bit width-1/height-1.
+						var vp8x [18]byte
+						copy(vp8x[0:4], "VP8X")
+						binary.LittleEndian.PutUint32(vp8x[4:8], 10)
+						vp8x[8] = 0x10
+						copy(vp8x[12:18], anmf[6:12])
+						total := 4 + len(vp8x) + len(alphChunk) + len(rawChunk)
+						out := make([]byte, 8+total)
+						copy(out[0:4], "RIFF")
+						binary.LittleEndian.PutUint32(out[4:8], uint32(total))
+						copy(out[8:12], "WEBP")
+						off := 12
+						off += copy(out[off:], vp8x[:])
+						off += copy(out[off:], alphChunk)
+						copy(out[off:], rawChunk)
+						return out
+					}
+					out := make([]byte, 12+len(rawChunk))
+					copy(out[0:4], "RIFF")
+					binary.LittleEndian.PutUint32(out[4:8], uint32(4+len(rawChunk)))
+					copy(out[8:12], "WEBP")
+					copy(out[12:], rawChunk)
+					return out
+				}
+				subPos = subEnd + (subLen % 2)
+			}
+			return nil
+		}
+		pos = payloadEnd + (chunkSize % 2)
+	}
+	return nil
+}
+
+func decodeWebPImage(data []byte) (image.Image, error) {
+	img, err := webp.Decode(bytes.NewReader(data))
+	if err == nil {
+		return img, nil
+	}
+	if firstFrame := extractFirstWebPFrame(data); len(firstFrame) > 0 {
+		if fImg, fErr := webp.Decode(bytes.NewReader(firstFrame)); fErr == nil {
+			return fImg, nil
+		}
+	}
+	return nil, err
+}
+
+func transcodeWebPToBB10(data []byte) ([]byte, string, error) {
+	img, err := decodeWebPImage(data)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: decode webp: %w", errPermanentMedia, err)
+	}
+	var out bytes.Buffer
+	if imageHasAlpha(img) {
+		enc := png.Encoder{CompressionLevel: png.BestSpeed}
+		if err := enc.Encode(&out, img); err != nil {
+			return nil, "", fmt.Errorf("encode webp to png: %w", err)
+		}
+		return out.Bytes(), ".png", nil
+	}
+	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 85}); err != nil {
+		return nil, "", fmt.Errorf("encode webp to jpeg: %w", err)
+	}
+	return out.Bytes(), ".jpg", nil
+}
+
 func saveMediaBytes(mediaDir, key, mimeType string, data []byte) (string, error) {
 	if mediaDir == "" || key == "" || len(data) == 0 {
 		return "", errors.New("empty media payload")
@@ -273,47 +387,129 @@ func saveMediaBytes(mediaDir, key, mimeType string, data []byte) (string, error)
 	ext := ".jpg"
 	switch {
 	case strings.Contains(sniffed, "webp"):
-		img, err := webp.Decode(bytes.NewReader(data))
+		var err error
+		data, ext, err = transcodeWebPToBB10(data)
 		if err != nil {
-			return "", fmt.Errorf("decode webp: %w", err)
+			return "", err
 		}
-		var out bytes.Buffer
-		if imageHasAlpha(img) {
-			if err := png.Encode(&out, img); err != nil {
-				return "", fmt.Errorf("encode webp to png: %w", err)
-			}
-			ext = ".png"
-		} else {
-			if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 85}); err != nil {
-				return "", fmt.Errorf("encode webp to jpeg: %w", err)
-			}
-			ext = ".jpg"
-		}
-		data = out.Bytes()
 	case strings.Contains(sniffed, "gif") || strings.Contains(mimeLower, "gif") && !strings.Contains(mimeLower, "webp"):
 		ext = ".gif"
 	case strings.Contains(mimeLower, "webp"):
-		img, err := webp.Decode(bytes.NewReader(data))
+		var err error
+		data, ext, err = transcodeWebPToBB10(data)
 		if err != nil {
-			return "", fmt.Errorf("decode webp: %w", err)
+			return "", err
 		}
-		var out bytes.Buffer
-		if imageHasAlpha(img) {
-			if err := png.Encode(&out, img); err != nil {
-				return "", fmt.Errorf("encode webp to png: %w", err)
-			}
-			ext = ".png"
-		} else {
-			if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 85}); err != nil {
-				return "", fmt.Errorf("encode webp to jpeg: %w", err)
-			}
-			ext = ".jpg"
-		}
-		data = out.Bytes()
 	case strings.Contains(sniffed, "png") || strings.Contains(mimeLower, "png"):
 		ext = ".png"
 	}
-	return writeMediaAtomic(mediaDir, mediaFileBase(key)+ext, data)
+	finalPath, err := writeMediaAtomic(mediaDir, mediaFileBase(key)+ext, data)
+	if err == nil && (ext == ".jpg" || ext == ".png") && len(data) > 96*1024 {
+		maybeWriteBubbleThumb(mediaDir, mediaFileBase(key), data)
+	}
+	return finalPath, err
+}
+
+func downscaleImageFast(src image.Image, maxEdge int) *image.RGBA {
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	if sw <= 0 || sh <= 0 {
+		return image.NewRGBA(image.Rect(0, 0, 1, 1))
+	}
+	dw, dh := sw, sh
+	if sw >= sh {
+		dw = maxEdge
+		dh = (sh * maxEdge) / sw
+	} else {
+		dh = maxEdge
+		dw = (sw * maxEdge) / sh
+	}
+	if dw < 1 {
+		dw = 1
+	}
+	if dh < 1 {
+		dh = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	switch s := src.(type) {
+	case *image.YCbCr:
+		for y := 0; y < dh; y++ {
+			sy := b.Min.Y + (y*sh)/dh
+			dstRow := y * dst.Stride
+			for x := 0; x < dw; x++ {
+				sx := b.Min.X + (x*sw)/dw
+				yi := s.YOffset(sx, sy)
+				ci := s.COffset(sx, sy)
+				r, g, bl := color.YCbCrToRGB(s.Y[yi], s.Cb[ci], s.Cr[ci])
+				di := dstRow + x*4
+				dst.Pix[di+0] = r
+				dst.Pix[di+1] = g
+				dst.Pix[di+2] = bl
+				dst.Pix[di+3] = 255
+			}
+		}
+	case *image.RGBA:
+		for y := 0; y < dh; y++ {
+			rowOff := s.PixOffset(b.Min.X, b.Min.Y+(y*sh)/dh)
+			dstRow := y * dst.Stride
+			for x := 0; x < dw; x++ {
+				si := rowOff + ((x*sw)/dw)*4
+				di := dstRow + x*4
+				dst.Pix[di+0] = s.Pix[si+0]
+				dst.Pix[di+1] = s.Pix[si+1]
+				dst.Pix[di+2] = s.Pix[si+2]
+				dst.Pix[di+3] = s.Pix[si+3]
+			}
+		}
+	default:
+		for y := 0; y < dh; y++ {
+			sy := b.Min.Y + (y*sh)/dh
+			for x := 0; x < dw; x++ {
+				sx := b.Min.X + (x*sw)/dw
+				r, g, bl, a := src.At(sx, sy).RGBA()
+				dst.SetRGBA(x, y, color.RGBA{
+					R: uint8(r >> 8),
+					G: uint8(g >> 8),
+					B: uint8(bl >> 8),
+					A: uint8(a >> 8),
+				})
+			}
+		}
+	}
+	return dst
+}
+
+// maybeWriteBubbleThumb creates a <=640px display thumbnail beside large photos
+// so BB10 Cascades bubbles don't decode multi-megapixel images while scrolling.
+func maybeWriteBubbleThumb(mediaDir, fileBase string, data []byte) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return
+	}
+	if cfg.Width <= 720 && cfg.Height <= 720 {
+		return
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > maxDecodeImagePixels {
+		return
+	}
+	src, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return
+	}
+	thumb := downscaleImageFast(src, 640)
+	var out bytes.Buffer
+	if imageHasAlpha(src) {
+		enc := png.Encoder{CompressionLevel: png.BestSpeed}
+		if err := enc.Encode(&out, thumb); err != nil {
+			return
+		}
+		_, _ = writeMediaAtomic(mediaDir, fileBase+"_thumb.png", out.Bytes())
+		return
+	}
+	if err := jpeg.Encode(&out, thumb, &jpeg.Options{Quality: 82}); err != nil {
+		return
+	}
+	_, _ = writeMediaAtomic(mediaDir, fileBase+"_thumb.jpg", out.Bytes())
 }
 
 func saveFileBytes(mediaDir, key, origName, mimeType string, data []byte) (string, error) {
@@ -590,21 +786,26 @@ func isValidDownloadedDocument(fileName, mimeType string, data []byte) bool {
 }
 
 func (m *Manager) downloadHTTPImage(ctx context.Context, rawURL, mimeType, cacheKey string) string {
+	saved, _ := m.downloadHTTPImageErr(ctx, rawURL, mimeType, cacheKey)
+	return saved
+}
+
+func (m *Manager) downloadHTTPImageErr(ctx context.Context, rawURL, mimeType, cacheKey string) (string, error) {
 	if rawURL == "" || cacheKey == "" {
-		return ""
+		return "", nil
 	}
 	dir := m.mediaDir()
 	if cached := findCachedMedia(dir, cacheKey); cached != "" {
-		return cached
+		return cached, nil
 	}
 	data, respMime, err := m.fetchHTTPBytes(ctx, rawURL, "image/jpeg,image/png,image/gif,image/webp,*/*", maxMediaDownloadSize)
 	if err != nil {
 		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("HTTP image download failed")
-		return ""
+		return "", err
 	}
 	if !looksLikeImageBytes(data) {
 		m.logger.Warn().Str("key", cacheKey).Str("mime", respMime).Int("bytes", len(data)).Msg("Rejected non-image download response")
-		return ""
+		return "", fmt.Errorf("%w: non-image download response", errPermanentMedia)
 	}
 	if mimeType == "" {
 		mimeType = respMime
@@ -612,9 +813,9 @@ func (m *Manager) downloadHTTPImage(ctx context.Context, rawURL, mimeType, cache
 	saved, err := saveMediaBytes(dir, cacheKey, mimeType, data)
 	if err != nil {
 		m.logger.Warn().Err(err).Str("mime", mimeType).Str("key", cacheKey).Msg("HTTP image save failed")
-		return ""
+		return "", err
 	}
-	return saved
+	return saved, nil
 }
 
 func squareAvatarFilePath(mediaDir, key string) string {
@@ -666,18 +867,23 @@ func (m *Manager) downloadCircleAvatar(ctx context.Context, rawURL, cacheKey str
 }
 
 func (m *Manager) downloadHTTPFile(ctx context.Context, rawURL, fileName, mimeType, cacheKey string) string {
+	saved, _ := m.downloadHTTPFileErr(ctx, rawURL, fileName, mimeType, cacheKey)
+	return saved
+}
+
+func (m *Manager) downloadHTTPFileErr(ctx context.Context, rawURL, fileName, mimeType, cacheKey string) (string, error) {
 	if rawURL == "" || cacheKey == "" {
-		return ""
+		return "", nil
 	}
 	dir := m.mediaDir()
 	if cached := findCachedFile(dir, cacheKey); cached != "" {
-		return cached
+		return cached, nil
 	}
 	saved, err := m.streamHTTPFile(ctx, dir, rawURL, fileName, mimeType, cacheKey)
 	if err != nil {
 		m.logger.Warn().Err(err).Str("key", cacheKey).Msg("HTTP file download failed")
 	}
-	return saved
+	return saved, err
 }
 
 func (m *Manager) streamHTTPFile(ctx context.Context, dir, rawURL, fileName, mimeType, cacheKey string) (string, error) {
@@ -690,7 +896,7 @@ func (m *Manager) streamHTTPFile(ctx context.Context, dir, rawURL, fileName, mim
 		return "", fmt.Errorf("unexpected file response status %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxFileDownloadSize {
-		return "", fmt.Errorf("file size %d exceeds download limit", resp.ContentLength)
+		return "", fmt.Errorf("%w: file size %d exceeds download limit", errPermanentMedia, resp.ContentLength)
 	}
 
 	if mimeType == "" {

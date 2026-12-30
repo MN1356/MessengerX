@@ -5,6 +5,7 @@ import "go.mau.fi/mautrix-meta/pkg/messagix/table"
 type lightspeedDeliveryInfo struct {
 	push           bool
 	catchup        bool
+	liveResync     bool
 	olderRanges    []*table.LSInsertNewMessageRange
 	previousTail   int64
 	evictedThrough int64

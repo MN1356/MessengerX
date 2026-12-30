@@ -273,15 +273,9 @@ Page {
                     orientation: LayoutOrientation.LeftToRight
                 }
 
-                ImageView {
+                SettingsRowIcon {
                     imageSource: "asset:///icons/ic_account.png"
-                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(5.2)
-                    preferredHeight: ui.du(5.2)
-                    rightMargin: ui.du(1.8)
-                    verticalAlignment: VerticalAlignment.Center
+                    textHeight: activeStatusTextLayout.layoutFrame.height
                 }
 
                 Container {
@@ -289,6 +283,9 @@ Page {
                     verticalAlignment: VerticalAlignment.Center
                     rightPadding: ui.du(1.4)
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    attachedObjects: [
+                        LayoutUpdateHandler { id: activeStatusTextLayout }
+                    ]
                     Label {
                         text: backend.i18n.activeStatus
                         topMargin: 0
@@ -346,15 +343,9 @@ Page {
                     orientation: LayoutOrientation.LeftToRight
                 }
 
-                ImageView {
+                SettingsRowIcon {
                     imageSource: "asset:///icons/ic_info.png"
-                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(5.2)
-                    preferredHeight: ui.du(5.2)
-                    rightMargin: ui.du(1.8)
-                    verticalAlignment: VerticalAlignment.Center
+                    textHeight: readReceiptsTextLayout.layoutFrame.height
                 }
 
                 Container {
@@ -362,6 +353,9 @@ Page {
                     verticalAlignment: VerticalAlignment.Center
                     rightPadding: ui.du(1.4)
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    attachedObjects: [
+                        LayoutUpdateHandler { id: readReceiptsTextLayout }
+                    ]
                     Label {
                         text: backend.i18n.readReceipts
                         topMargin: 0

@@ -100,6 +100,7 @@ HeadlessService::HeadlessService(QObject *parent)
     , m_lockCallPollTimer(new QTimer(this))
     , m_ledWatchTimer(new QTimer(this))
     , m_callLedTimer(new QTimer(this))
+    , m_notifDeliverTimer(new QTimer(this))
     , m_eventsReply(0)
     , m_hub(new HubIntegration(this))
     , m_callAudio(new CallAudioPlayer(this))
@@ -164,6 +165,8 @@ HeadlessService::HeadlessService(QObject *parent)
     connect(m_ledWatchTimer, SIGNAL(timeout()), this, SLOT(onLedWatchTick()));
     m_callLedTimer->setInterval(1500);
     connect(m_callLedTimer, SIGNAL(timeout()), this, SLOT(onCallLedTick()));
+    m_notifDeliverTimer->setInterval(80);
+    connect(m_notifDeliverTimer, SIGNAL(timeout()), this, SLOT(onNotifDeliverTick()));
     led_cancel("m10_msg");
     led_cancel("m10_call");
 
@@ -213,6 +216,12 @@ void HeadlessService::shutdown()
     m_netReconnectTimer->stop();
     m_ringVibrateTimer->stop();
     m_hmemWatchTimer->stop();
+    m_notifDeliverTimer->stop();
+    for (int i = 0; i < m_pendingNotifs.size(); ++i) {
+        const PendingMessageNotif &it = m_pendingNotifs.at(i);
+        deliverMessageNotification(it.threadId, it.title, it.body, it.ts, it.traceSeq);
+    }
+    m_pendingNotifs.clear();
     m_ledWatchTimer->stop();
     m_callLedTimer->stop();
     clearMessageLed();
@@ -671,7 +680,7 @@ void HeadlessService::pollEvents()
         return;
     }
     m_polling = true;
-    QString path = QString("/events?since=%1&timeout=25").arg(m_sinceSeq);
+    QString path = QString("/events?since=%1&timeout=25&consumer=headless").arg(m_sinceSeq);
     if (!m_eventStreamId.isEmpty())
         path += QString("&stream=") + m_eventStreamId;
     m_eventsReply = getRequest(path);
@@ -960,6 +969,30 @@ void HeadlessService::postMessageNotification(const QString &threadId, const QVa
     const QString body = HubIntegration::formatNotificationBody(msg);
 
     const qint64 ts = msg.value("timestamp_ms").toLongLong();
+    triggerMessageLed(threadId);
+    if (!isDeviceUnlocked() && isDisplayOff() && wakeScreenForNotification()) {
+        // BB10 LockscreenNotification.cpp ignores UDS notifications arriving while
+        // the LCD is still off. Wake the display first and submit UDS once lit
+        // (with a 1.1s hard ceiling so a notification is never dropped).
+        PendingMessageNotif item;
+        item.threadId = threadId;
+        item.title = title;
+        item.body = body;
+        item.ts = ts;
+        item.traceSeq = traceSeq;
+        item.queuedMs = QDateTime::currentMSecsSinceEpoch();
+        item.litMs = 0;
+        m_pendingNotifs.append(item);
+        if (!m_notifDeliverTimer->isActive()) {
+            m_notifDeliverTimer->start();
+        }
+        return;
+    }
+    deliverMessageNotification(threadId, title, body, ts, traceSeq);
+}
+
+void HeadlessService::deliverMessageNotification(const QString &threadId, const QString &title, const QString &body, qint64 ts, qulonglong traceSeq)
+{
     const bool hubOk = (m_hub && m_hub->upsertThreadItem(threadId, title, body, ts, true));
     if (!hubOk) {
         qWarning() << "[Hub] upsertThreadItem failed for" << threadId << "- falling back to system Notification";
@@ -976,8 +1009,70 @@ void HeadlessService::postMessageNotification(const QString &threadId, const QVa
         notif.notify();
     }
     if (traceSeq) qDebug() << "[SYNC_TRACE] notification requested seq=" << traceSeq << "hub_ok=" << hubOk;
-    triggerMessageLed(threadId);
-    wakeScreenForNotification();
+}
+
+void HeadlessService::onNotifDeliverTick()
+{
+    if (m_shuttingDown || m_pendingNotifs.isEmpty()) {
+        m_notifDeliverTimer->stop();
+        return;
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const bool lit = !isDisplayOff();
+    int delivered = 0;
+    while (delivered < m_pendingNotifs.size()) {
+        PendingMessageNotif &item = m_pendingNotifs[delivered];
+        if (lit && item.litMs == 0) {
+            item.litMs = nowMs;
+        }
+        const bool ready = (item.litMs > 0 && (nowMs - item.litMs) >= 160)
+                        || (nowMs - item.queuedMs) >= 1100;
+        if (!ready) {
+            break;
+        }
+        const PendingMessageNotif copy = item;
+        m_pendingNotifs.removeAt(delivered);
+        deliverMessageNotification(copy.threadId, copy.title, copy.body, copy.ts, copy.traceSeq);
+    }
+    if (m_pendingNotifs.isEmpty()) {
+        m_notifDeliverTimer->stop();
+    }
+}
+
+bool HeadlessService::isDisplayOff() const
+{
+    QFile bklt(QLatin1String("/pps/services/backlight/display0/state"));
+    if (bklt.open(QIODevice::ReadOnly)) {
+        const QByteArray raw = bklt.readAll();
+        bklt.close();
+        const int idx = raw.indexOf("CurrentBrightness:n:");
+        if (idx >= 0) {
+            const int valStart = idx + 20;
+            int valEnd = raw.indexOf('\n', valStart);
+            if (valEnd < 0) valEnd = raw.size();
+            bool ok = false;
+            const double val = raw.mid(valStart, valEnd - valStart).trimmed().toDouble(&ok);
+            if (ok) {
+                return val <= 0.5;
+            }
+        }
+    }
+    QFile nav(QLatin1String("/pps/services/navigator/state"));
+    if (nav.open(QIODevice::ReadOnly)) {
+        const QByteArray raw = nav.readAll();
+        nav.close();
+        const int idx = raw.indexOf("idleMode::");
+        if (idx >= 0) {
+            const int valStart = idx + 10;
+            int valEnd = raw.indexOf('\n', valStart);
+            if (valEnd < 0) valEnd = raw.size();
+            const QByteArray val = raw.mid(valStart, valEnd - valStart).trimmed();
+            if (!val.isEmpty()) {
+                return val != "not idle";
+            }
+        }
+    }
+    return false;
 }
 
 static bool isLedAllowed()
@@ -1096,20 +1191,20 @@ void HeadlessService::onLedWatchTick()
     }
 }
 
-void HeadlessService::wakeScreenForNotification()
+bool HeadlessService::wakeScreenForNotification()
 {
     bb::platform::NotificationGlobalSettings gs;
     bb::platform::NotificationApplicationSettings appNotif;
     if (!appNotif.alertsEnabled() || gs.mode() == bb::platform::NotificationMode::AlertsOff) {
-        return;
+        return false;
     }
     if (isDeviceUnlocked()) {
-        return;
+        return false;
     }
     const QString helper = QFile::exists("/base/bin/__root") ? QString("/base/bin/__root")
                          : (QFile::exists("/base/bin/u_root") ? QString("/base/bin/u_root") : QString());
     if (helper.isEmpty()) {
-        return;
+        return false;
     }
     QProcess *proc = new QProcess(this);
     connect(proc, SIGNAL(started()), this, SLOT(onWakeProcessStarted()));
@@ -1121,6 +1216,7 @@ void HeadlessService::wakeScreenForNotification()
     proc->setProcessEnvironment(env);
     QTimer::singleShot(3000, proc, SLOT(kill()));
     proc->start(helper, QStringList());
+    return true;
 }
 
 void HeadlessService::onWakeProcessStarted()

@@ -10,7 +10,25 @@ Container {
     property variant sampleStyle: SystemDefaults.TextStyles.BodyText
     property bool bubbleSample: false
     property bool ready: false
+    property bool expanded: false
     signal levelSelected(int level)
+
+    function levelLabel(level) {
+        var names = [backend.i18n.fontSmall, backend.i18n.fontNormal,
+                     backend.i18n.fontMedium, backend.i18n.fontLarge,
+                     backend.i18n.fontXLarge];
+        return names[level] + " · " + backend.fontPercentForLevel(level) + "%";
+    }
+
+    function selectLevel(level, fromKeyboard) {
+        if (fromKeyboard) {
+            pickerButton.requestFocus();
+        }
+        expanded = false;
+        if (ready && selectedLevel !== level) {
+            levelSelected(level);
+        }
+    }
 
     horizontalAlignment: HorizontalAlignment.Fill
     leftPadding: ui.du(2.4)
@@ -32,17 +50,50 @@ Container {
         }
     }
 
-    DropDown {
+    SettingsFontChoice {
+        id: pickerButton
+        text: picker.levelLabel(picker.selectedLevel)
+        scalePercent: picker.samplePercent
+        showChevron: true
+        expanded: picker.expanded
+        enabled: picker.ready
+        onActivated: picker.expanded = !picker.expanded
+    }
+
+    Container {
+        visible: picker.expanded
         horizontalAlignment: HorizontalAlignment.Fill
-        Option { text: backend.i18n.fontSmall + " · " + backend.fontPercentForLevel(0) + "%"; value: 0; selected: picker.selectedLevel === 0 }
-        Option { text: backend.i18n.fontNormal + " · " + backend.fontPercentForLevel(1) + "%"; value: 1; selected: picker.selectedLevel === 1 }
-        Option { text: backend.i18n.fontMedium + " · " + backend.fontPercentForLevel(2) + "%"; value: 2; selected: picker.selectedLevel === 2 }
-        Option { text: backend.i18n.fontLarge + " · " + backend.fontPercentForLevel(3) + "%"; value: 3; selected: picker.selectedLevel === 3 }
-        Option { text: backend.i18n.fontXLarge + " · " + backend.fontPercentForLevel(4) + "%"; value: 4; selected: picker.selectedLevel === 4 }
-        onSelectedValueChanged: {
-            if (picker.ready && typeof selectedValue === "number" && selectedValue !== picker.selectedLevel) {
-                picker.levelSelected(selectedValue);
-            }
+        topMargin: ui.px(1)
+
+        SettingsFontChoice {
+            text: picker.levelLabel(0)
+            scalePercent: picker.samplePercent
+            indicator: picker.selectedLevel === 0 ? "\u2713" : ""
+            onActivated: picker.selectLevel(0, focused)
+        }
+        SettingsFontChoice {
+            text: picker.levelLabel(1)
+            scalePercent: picker.samplePercent
+            indicator: picker.selectedLevel === 1 ? "\u2713" : ""
+            onActivated: picker.selectLevel(1, focused)
+        }
+        SettingsFontChoice {
+            text: picker.levelLabel(2)
+            scalePercent: picker.samplePercent
+            indicator: picker.selectedLevel === 2 ? "\u2713" : ""
+            onActivated: picker.selectLevel(2, focused)
+        }
+        SettingsFontChoice {
+            text: picker.levelLabel(3)
+            scalePercent: picker.samplePercent
+            indicator: picker.selectedLevel === 3 ? "\u2713" : ""
+            onActivated: picker.selectLevel(3, focused)
+        }
+        SettingsFontChoice {
+            text: picker.levelLabel(4)
+            scalePercent: picker.samplePercent
+            indicator: picker.selectedLevel === 4 ? "\u2713" : ""
+            onActivated: picker.selectLevel(4, focused)
         }
     }
 

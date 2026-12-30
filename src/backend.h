@@ -145,6 +145,14 @@ class Backend : public QObject
     Q_PROPERTY(bb::cascades::DataModel *contactsModel READ contactsModel CONSTANT)
     Q_PROPERTY(int contactsCount READ contactsCount NOTIFY contactsChanged)
     Q_PROPERTY(bool contactSearching READ contactSearching NOTIFY contactSearchingChanged)
+    Q_PROPERTY(bb::cascades::DataModel *storiesModel READ storiesModel CONSTANT)
+    Q_PROPERTY(int storiesCount READ storiesCount NOTIFY storiesChanged)
+    Q_PROPERTY(bool storiesLoading READ storiesLoading NOTIFY storiesChanged)
+    Q_PROPERTY(QString storiesError READ storiesError NOTIFY storiesChanged)
+    Q_PROPERTY(QVariantMap activeStoryBucket READ activeStoryBucket NOTIFY activeStoryChanged)
+    Q_PROPERTY(QVariantList activeStoryCards READ activeStoryCards NOTIFY activeStoryChanged)
+    Q_PROPERTY(bool storyBucketLoading READ storyBucketLoading NOTIFY activeStoryChanged)
+    Q_PROPERTY(bool storyMediaLoading READ storyMediaLoading NOTIFY activeStoryChanged)
     Q_PROPERTY(QString language READ language WRITE setLanguage NOTIFY languageChanged)
     Q_PROPERTY(QVariantMap i18n READ i18n NOTIFY languageChanged)
     Q_PROPERTY(QString pageBg READ pageBg NOTIFY themeChanged)
@@ -196,6 +204,7 @@ class Backend : public QObject
     Q_PROPERTY(bool updateBannerVisible READ updateBannerVisible NOTIFY updateChanged)
     Q_PROPERTY(QString updateVersion READ updateVersion NOTIFY updateChanged)
     Q_PROPERTY(QString updateChangelog READ updateChangelog NOTIFY updateChanged)
+    Q_PROPERTY(QString updateChangelogHtml READ updateChangelogHtml NOTIFY updateChanged)
     Q_PROPERTY(QString updateReleaseUrl READ updateReleaseUrl NOTIFY updateChanged)
     Q_PROPERTY(bool updateDownloading READ updateDownloading NOTIFY updateChanged)
     Q_PROPERTY(int updateProgress READ updateProgress NOTIFY updateChanged)
@@ -242,6 +251,7 @@ public:
     bool updateBannerVisible() const;
     QString updateVersion() const;
     QString updateChangelog() const;
+    QString updateChangelogHtml() const;
     QString updateReleaseUrl() const;
     bool updateDownloading() const;
     int updateProgress() const;
@@ -334,6 +344,14 @@ public:
     bb::cascades::DataModel *contactsModel() const;
     int contactsCount() const;
     bool contactSearching() const;
+    bb::cascades::DataModel *storiesModel() const;
+    int storiesCount() const;
+    bool storiesLoading() const;
+    QString storiesError() const;
+    QVariantMap activeStoryBucket() const;
+    QVariantList activeStoryCards() const;
+    bool storyBucketLoading() const;
+    bool storyMediaLoading() const;
     QString language() const;
     QVariantMap i18n() const;
     QString pageBg() const;
@@ -430,6 +448,11 @@ public:
     Q_INVOKABLE void bulkUnsendMessages(const QStringList &messageIds);
     Q_INVOKABLE QVariantList allThreadsList() const;
     Q_INVOKABLE void searchContacts(const QString &query = QString());
+    Q_INVOKABLE void loadStories(bool force = false);
+    Q_INVOKABLE void resumeStoryPreviews();
+    Q_INVOKABLE void freezeStories();
+    Q_INVOKABLE void openStoryBucket(const QString &bucketId, bool force = false);
+    Q_INVOKABLE void fetchStoryCardMedia(const QString &bucketId, const QString &cardId);
     Q_INVOKABLE void openMetaAI();
     Q_INVOKABLE void toggleArchiveThread(const QString &threadId);
     Q_INVOKABLE void togglePinThread(const QString &threadId);
@@ -599,6 +622,8 @@ Q_SIGNALS:
     void messagePopupChanged();
     void contactsChanged();
     void contactSearchingChanged();
+    void storiesChanged();
+    void activeStoryChanged();
     void openThreadRequested(const QString &threadId, const QString &threadName, bool encrypted);
     void toast(const QString &message);
     void loginSucceeded();
@@ -616,6 +641,7 @@ private Q_SLOTS:
     void onPinFinished();
     void doRefreshThreads();
     void flushThreadsModelRebuild();
+    void flushMessagesModelRebuild();
     void flushDrafts();
     void onThreadsFinished();
     void completeBbmStyleSwitch();
@@ -631,6 +657,10 @@ private Q_SLOTS:
     void onForwardFinished();
     void onContactsFinished();
     void onContactSearchTimeout();
+    void onStoriesFinished();
+    void onStoryPreviewsFinished();
+    void onStoryBucketFinished();
+    void onStoryMediaFinished();
     void onVotePollFinished();
     void onCreatePollFinished();
     void onCreateGroupFinished();
@@ -717,6 +747,10 @@ private:
     void clearNativeLoginState();
     void uploadVoiceFile(const QString &path, int durMs);
     void scheduleThreadsModelRebuild();
+    void scheduleMessagesModelRebuild();
+    void saveActiveThreadToCache();
+    void invalidateThreadCache(const QString &threadId);
+    void clearThreadMsgCache();
     void executeSearchContacts(const QString &query);
     void startGiphySearch(const QString &endpoint, const QString &query, bool isSticker);
     void finishGiphySearch(QNetworkReply *reply, bool isSticker);
@@ -833,6 +867,21 @@ private:
     bool m_threadsRefreshPending;
     QTimer *m_threadsRefreshTimer;
     QTimer *m_threadsRebuildTimer;
+    QTimer *m_messagesRebuildTimer;
+    struct CachedThreadMessages {
+        QList<QVariantMap> rawMessages;
+        QVariantList builtRows;
+        QSet<QString> messageIds;
+        QVariantList participants;
+        bool hasMoreHistory;
+    };
+    QVariantList m_lastBuiltRows;
+    QHash<QString, CachedThreadMessages> m_threadMsgCache;
+    QStringList m_threadMsgCacheOrder;
+    QString m_cachedMentionKey;
+    QStringList m_cachedMentionNames;
+    QHash<QString, QString> m_cachedParticipantAvatars;
+    quint64 m_participantsVersion;
     QTimer *m_globalSearchTimer;
     QTimer *m_draftSaveTimer;
     qulonglong m_sinceSeq;
@@ -912,6 +961,7 @@ private:
     bool m_updateAvailable;
     QString m_updateVersion;
     QString m_updateChangelog;
+    QString m_updateChangelogHtml;
     QString m_updateReleaseUrl;
     bool m_updateDownloading;
     int m_updateProgress;
@@ -986,6 +1036,20 @@ private:
     QString m_pendingContactQuery;
     int m_contactSearchSeq;
     bool m_contactSearching;
+    void pumpStoryPreviewQueue();
+    QStringList m_storyPreviewQueue;
+    bb::cascades::ArrayDataModel *m_storiesModel;
+    QNetworkReply *m_storiesReply;
+    QNetworkReply *m_storyPreviewReply;
+    QNetworkReply *m_storyBucketReply;
+    QNetworkReply *m_storyMediaReply;
+    bool m_storiesActive;
+    bool m_storiesLoading;
+    QString m_storiesError;
+    QVariantMap m_activeStoryBucket;
+    QVariantList m_activeStoryCards;
+    bool m_storyBucketLoading;
+    bool m_storyMediaLoading;
     QList<QVariantMap> m_rawMessages;
     QVariantMap m_downloads;
     QSet<QString> m_messageIds;

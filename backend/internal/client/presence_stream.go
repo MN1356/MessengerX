@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -69,6 +70,7 @@ func (m *Manager) connectPresenceStream() {
 	dialOpts := *cli.GetHTTP().GetWebsocketDialer()
 	ctx, cancel := context.WithCancel(context.Background())
 
+	var established atomic.Bool
 	var sock *dgw.Socket
 	sock = dgw.NewSocket(dgw.SocketOptions{
 		GetCookies: func() string {
@@ -127,6 +129,7 @@ func (m *Manager) connectPresenceStream() {
 				return err
 			}
 			m.logger.Info().Bool("visible", visible).Msg("StreamController presence stream established")
+			established.Store(true)
 			go m.runPresenceContactsLoop(loopCtx, s, stream, visible)
 			return nil
 		},
@@ -145,14 +148,15 @@ func (m *Manager) connectPresenceStream() {
 	m.presenceSock = sock
 	m.mu.Unlock()
 
-	go m.runPresenceStreamLoop(ctx, sock)
+	go m.runPresenceStreamLoop(ctx, sock, &established)
 }
 
-func (m *Manager) runPresenceStreamLoop(ctx context.Context, sock *dgw.Socket) {
+func (m *Manager) runPresenceStreamLoop(ctx context.Context, sock *dgw.Socket, established *atomic.Bool) {
 	backoff := 2 * time.Second
 	for {
 		start := time.Now()
 		err := sock.Connect(ctx)
+		wasEstablished := established != nil && established.Swap(false)
 		m.mu.Lock()
 		if m.presenceSock == sock {
 			m.presenceStream = nil
@@ -161,7 +165,7 @@ func (m *Manager) runPresenceStreamLoop(ctx context.Context, sock *dgw.Socket) {
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(start) > 30*time.Second {
+		if wasEstablished && time.Since(start) > 30*time.Second {
 			backoff = 2 * time.Second
 		}
 		m.logger.Warn().Err(err).Dur("reconnect_in", backoff).Msg("StreamController presence disconnected")
@@ -311,6 +315,7 @@ func (m *Manager) runPresenceContactsLoop(ctx context.Context, sock *dgw.Socket,
 	if !send() {
 		return
 	}
+	lastSent := time.Now()
 	ticker := time.NewTicker(90 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -318,9 +323,14 @@ func (m *Manager) runPresenceContactsLoop(ctx context.Context, sock *dgw.Socket,
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Keep 90s cadence while UI is active; stretch to 15m overnight/background to save battery.
+			if !m.isUIActive() && time.Since(lastSent) < 15*time.Minute {
+				continue
+			}
 			if !send() {
 				return
 			}
+			lastSent = time.Now()
 		}
 	}
 }

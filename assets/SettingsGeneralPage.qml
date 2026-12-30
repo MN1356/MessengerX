@@ -79,15 +79,9 @@ Page {
                     orientation: LayoutOrientation.LeftToRight
                 }
 
-                ImageView {
+                SettingsRowIcon {
                     imageSource: "asset:///icons/ic_theme.png"
-                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(5.2)
-                    preferredHeight: ui.du(5.2)
-                    rightMargin: ui.du(1.8)
-                    verticalAlignment: VerticalAlignment.Center
+                    textHeight: lightModeTextLayout.layoutFrame.height
                 }
 
                 Container {
@@ -95,6 +89,9 @@ Page {
                     verticalAlignment: VerticalAlignment.Center
                     rightPadding: ui.du(1.4)
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    attachedObjects: [
+                        LayoutUpdateHandler { id: lightModeTextLayout }
+                    ]
                     Label {
                         text: backend.i18n.lightMode
                         multiline: true
@@ -169,15 +166,9 @@ Page {
                     orientation: LayoutOrientation.LeftToRight
                 }
 
-                ImageView {
+                SettingsRowIcon {
                     imageSource: "asset:///icons/ic_compact.png"
-                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(5.2)
-                    preferredHeight: ui.du(5.2)
-                    rightMargin: ui.du(1.8)
-                    verticalAlignment: VerticalAlignment.Center
+                    textHeight: compactModeTextLayout.layoutFrame.height
                 }
 
                 Container {
@@ -185,6 +176,9 @@ Page {
                     verticalAlignment: VerticalAlignment.Center
                     rightPadding: ui.du(1.4)
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    attachedObjects: [
+                        LayoutUpdateHandler { id: compactModeTextLayout }
+                    ]
                     Label {
                         text: backend.i18n.compactMode
                         multiline: true
@@ -231,15 +225,9 @@ Page {
                 bottomPadding: ui.du(1.4)
                 layout: StackLayout { orientation: LayoutOrientation.LeftToRight }
 
-                ImageView {
+                SettingsRowIcon {
                     imageSource: "asset:///icons/ic_call_chat.png"
-                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(5.2)
-                    preferredHeight: ui.du(5.2)
-                    rightMargin: ui.du(1.8)
-                    verticalAlignment: VerticalAlignment.Center
+                    textHeight: bbmModeTextLayout.layoutFrame.height
                 }
 
                 Container {
@@ -247,6 +235,9 @@ Page {
                     verticalAlignment: VerticalAlignment.Center
                     rightPadding: ui.du(1.2)
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    attachedObjects: [
+                        LayoutUpdateHandler { id: bbmModeTextLayout }
+                    ]
                     Label {
                         text: backend.i18n.bbmStyle
                         multiline: true
@@ -314,15 +305,9 @@ Page {
                     orientation: LayoutOrientation.LeftToRight
                 }
 
-                ImageView {
+                SettingsRowIcon {
                     imageSource: "asset:///icons/ic_account.png"
-                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(5.2)
-                    preferredHeight: ui.du(5.2)
-                    rightMargin: ui.du(1.8)
-                    verticalAlignment: VerticalAlignment.Center
+                    textHeight: nicknameTextLayout.layoutFrame.height
                 }
 
                 Container {
@@ -330,6 +315,9 @@ Page {
                     verticalAlignment: VerticalAlignment.Center
                     rightPadding: ui.du(1.4)
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    attachedObjects: [
+                        LayoutUpdateHandler { id: nicknameTextLayout }
+                    ]
                     Label {
                         text: backend.i18n.showNicknames
                         multiline: true
@@ -378,15 +366,9 @@ Page {
                     orientation: LayoutOrientation.LeftToRight
                 }
 
-                ImageView {
+                SettingsRowIcon {
                     imageSource: "asset:///icons/ic_image.png"
-                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(5.2)
-                    preferredHeight: ui.du(5.2)
-                    rightMargin: ui.du(1.8)
-                    verticalAlignment: VerticalAlignment.Center
+                    textHeight: compressPhotosTextLayout.layoutFrame.height
                 }
 
                 Container {
@@ -394,6 +376,9 @@ Page {
                     verticalAlignment: VerticalAlignment.Center
                     rightPadding: ui.du(1.4)
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    attachedObjects: [
+                        LayoutUpdateHandler { id: compressPhotosTextLayout }
+                    ]
                     Label {
                         text: backend.i18n.compressPhotos
                         multiline: true
@@ -442,15 +427,9 @@ Page {
                     orientation: LayoutOrientation.LeftToRight
                 }
 
-                ImageView {
+                SettingsRowIcon {
                     imageSource: "asset:///icons/ic_call.png"
-                    filterColor: Color.create(backend.lightMode ? "#111827" : "#F3F4F6")
-                    loadEffect: ImageViewLoadEffect.None
-                    scalingMethod: ScalingMethod.AspectFit
-                    preferredWidth: ui.du(5.2)
-                    preferredHeight: ui.du(5.2)
-                    rightMargin: ui.du(1.8)
-                    verticalAlignment: VerticalAlignment.Center
+                    textHeight: vibrateOnRingTextLayout.layoutFrame.height
                 }
 
                 Container {
@@ -458,6 +437,9 @@ Page {
                     verticalAlignment: VerticalAlignment.Center
                     rightPadding: ui.du(1.4)
                     layout: StackLayout { orientation: LayoutOrientation.TopToBottom }
+                    attachedObjects: [
+                        LayoutUpdateHandler { id: vibrateOnRingTextLayout }
+                    ]
                     Label {
                         text: backend.i18n.vibrateOnRing
                         multiline: true

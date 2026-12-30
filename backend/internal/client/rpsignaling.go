@@ -61,6 +61,7 @@ func (m *Manager) connectRPSignaling() {
 	ctx, cancel := context.WithCancel(context.Background())
 	sessionID := newRTCSessionID()
 
+	var established atomic.Bool
 	var sock *dgw.Socket
 	sock = dgw.NewSocket(dgw.SocketOptions{
 		GetCookies: func() string {
@@ -90,6 +91,7 @@ func (m *Manager) connectRPSignaling() {
 				}
 			}
 			m.mu.Unlock()
+			established.Store(true)
 			m.logger.Info().Bool("rtc_stream_set", streamSet).Msg("RP signaling stream established")
 			return nil
 		},
@@ -110,14 +112,15 @@ func (m *Manager) connectRPSignaling() {
 	m.rtcSessionID = sessionID
 	m.mu.Unlock()
 
-	go m.runRPSignalingLoop(ctx, sock)
+	go m.runRPSignalingLoop(ctx, sock, &established)
 }
 
-func (m *Manager) runRPSignalingLoop(ctx context.Context, sock *dgw.Socket) {
+func (m *Manager) runRPSignalingLoop(ctx context.Context, sock *dgw.Socket, established *atomic.Bool) {
 	backoff := 1 * time.Second
 	for {
 		start := time.Now()
 		err := sock.Connect(ctx)
+		wasEstablished := established != nil && established.Swap(false)
 		var staleCall *activeCallState
 		m.mu.Lock()
 		if m.rtcSock == sock {
@@ -136,7 +139,9 @@ func (m *Manager) runRPSignalingLoop(ctx context.Context, sock *dgw.Socket) {
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(start) > 15*time.Second {
+		// Only reset backoff if the signaling stream actually connected and stayed up;
+		// a 20s offline DNS/TCP dial timeout must keep backing off.
+		if wasEstablished && time.Since(start) > 15*time.Second {
 			backoff = 1 * time.Second
 		}
 		m.logger.Warn().Err(err).Dur("reconnect_in", backoff).Msg("RP signaling disconnected, reconnecting")
@@ -148,10 +153,10 @@ func (m *Manager) runRPSignalingLoop(ctx context.Context, sock *dgw.Socket) {
 			continue
 		case <-time.After(backoff):
 		}
-		if backoff < 6*time.Second {
+		if backoff < 60*time.Second {
 			backoff *= 2
-			if backoff > 6*time.Second {
-				backoff = 6 * time.Second
+			if backoff > 60*time.Second {
+				backoff = 60 * time.Second
 			}
 		}
 	}

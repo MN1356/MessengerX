@@ -119,6 +119,17 @@ func main() {
 		}(startupCtx)
 	}
 
+	go func(ctx context.Context) {
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			mgr.PrewarmCacheStats()
+		}
+	}(startupCtx)
+
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           api.NewHandlerWithToken(mgr, apiToken),

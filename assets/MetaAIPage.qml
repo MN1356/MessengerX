@@ -373,7 +373,7 @@ Page {
                                         ActionSet {
                                             actions: [
                                                 ActionItem {
-                                                    title: backend.i18n.copyText
+                                                    title: backend.i18n.copy
                                                     imageSource: "asset:///icons/ic_copy.png"
                                                     enabled: (ListItemData.text && ListItemData.text.length > 0) || (ListItemData.link_title && ListItemData.link_title.length > 0)
                                                     onTriggered: {

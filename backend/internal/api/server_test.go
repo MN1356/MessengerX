@@ -529,6 +529,18 @@ func (f *fakeService) ClearMediaCache() (int64, int, error) {
 	f.cacheBytes, f.cacheFiles = 0, 0
 	return b, c, nil
 }
+func (f *fakeService) Stories(_ context.Context, _ bool) ([]client.StoryBucket, error) {
+	return []client.StoryBucket{}, nil
+}
+func (f *fakeService) StoryBucketCards(_ context.Context, bucketID string, _ bool) (*client.StoryBucket, []client.StoryCard, error) {
+	return &client.StoryBucket{ID: bucketID}, []client.StoryCard{}, nil
+}
+func (f *fakeService) DownloadStoryMedia(_ context.Context, bucketID, cardID string) (*client.StoryCard, error) {
+	return &client.StoryCard{ID: cardID, BucketID: bucketID}, nil
+}
+func (f *fakeService) HydrateStoryPreviews(_ context.Context, _ []string) ([]client.StoryPreviewInfo, error) {
+	return []client.StoryPreviewInfo{}, nil
+}
 func (f *fakeService) RecentCalls(limit int) []client.CallHistoryEntry {
 	return []client.CallHistoryEntry{}
 }
